@@ -10,7 +10,7 @@ The December 3, 2026 desktop capture from a user running Spotify for Windows 1.3
 
 A November 2026 Mac report on Spotify 1.3.6.1921 identifies the current song at bottom left and the right-hand Now Playing view. Spotify’s June 2026 moderator reply illustrates the desktop playlist picker with small covers beside destination names. Borrow those placements. In yt-rust the right pane keeps the YouTube video visible, and choosing a destination adds the selected occurrences to a writable YouTube playlist. [Mac desktop report](https://community.spotify.com/forum/en/discussion/7562545/dj-mode-like-save-add-to-playlist-button-missing-on-desktop) · [Moderator’s picker screenshot](https://ca.v-cdn.net/6038735/uploads/images/209200i2ECBE733175C85FD/OrderPlaylistsView.jpg) · [Picker discussion](https://community.spotify.com/forum/en/discussion/7480528/change-order-of-playlists-when-you-click-add-to-playlist-on-desktop)
 
-Use SF Pro, SF Symbols and native controls. Artwork provides the main color. Use system green sparingly for the playlist play button, current track and active transport modes.
+Use Inter for text, with SF Symbols and native controls. Artwork provides the main color. Use the mocha accent sparingly. The playlist play button is a brown fill, and the current track and active transport modes are beige.
 
 ## Window layout
 
@@ -55,15 +55,15 @@ Use SF Pro, SF Symbols and native controls. Artwork provides the main color. Use
 
 - **Search pill:** centered on the window, 48 pt tall, up to 480 pt wide, and shrinks with the window.
   - It is an `NSSearchField` with a custom rounded background and a leading magnifier. The placeholder is “Search songs”.
-  - Hover lightens the background. Keyboard focus draws a 2 pt white ring.
+  - Hover lightens the background. Keyboard focus draws a 2 pt ring in the text color.
 - **Account control** (`topbar.account`), at the right edge. It shows the stage of sign-in:
 
 | State | Appearance |
 |---|---|
-| Signed out | White pill button reading “Connect Google Account”. |
+| Signed out | Solid pill button reading “Connect Google Account”. |
 | Signing in | Pill with a spinner and “Waiting for browser…”, plus an adjacent “Cancel” text button. |
 | Connected | 32 pt circle holding the channel’s initial, on a color derived from the channel ID. Clicking it opens a menu with the channel name (disabled) and “Disconnect…”. |
-| Credential expired | White pill “Reconnect”. |
+| Credential expired | Solid pill “Reconnect”. |
 
 - Clicking the search pill, or pressing ⌘F, returns the main panel to the search view and keeps the last query and results. The top bar has no other navigation, and no back or forward buttons.
 
@@ -71,7 +71,7 @@ Use SF Pro, SF Symbols and native controls. Artwork provides the main color. Use
 
 - **Header:**
   - A library glyph button (`library.toggle`) collapses and expands the panel, like ⌃⌘S.
-  - The title “Playlists” is 16 pt bold.
+  - The title “Playlists” is 15 pt semibold.
   - A trailing 32 pt round “+” button (`library.new`) opens New Playlist. It is hidden in the read-only build and disabled when signed out.
 - **Rows** (`library.playlist.<PlaylistId>`):
   - Each row is 64 pt tall: a 48 pt playlist cover, the title (15 pt), and “Playlist · <privacy>” (13 pt, subdued). Read privacy from the playlist summary and omit unavailable metadata.
@@ -79,7 +79,7 @@ Use SF Pro, SF Symbols and native controls. Artwork provides the main color. Use
   - A row highlights on hover. The selected row gets a lighter fill.
   - A trailing small spinner shows while edits to that playlist are pending, and a trailing `lock` marks a playlist that is not writable.
 - **Rail mode:** only the 48 pt tiles show, each with a tooltip and an AX label carrying the playlist name. The “+” button stays at the top.
-- **Card states** (`library.card`, with its button `library.connect`): when there is no playlist list to show, the panel shows one rounded card with a title, a sentence, and a white pill button.
+- **Card states** (`library.card`, with its button `library.connect`): when there is no playlist list to show, the panel shows one rounded card with a title, a sentence, and a solid pill button.
 
 | State | Card title / text | Button |
 |---|---|---|
@@ -97,7 +97,7 @@ Use SF Pro, SF Symbols and native controls. Artwork provides the main color. Use
 - Return submits the query. There is no search-as-you-type (`sendsWholeSearchString = YES`). Esc clears the field text but keeps the current results.
 - ↓ in the field moves focus to the track list and selects row 1.
 - Submitting clears the list immediately and shows a loading state. A response from an older query generation is never displayed.
-- **Results header:** “Songs” at 24 pt bold, with `Results for “<query>”` beneath it at 14 pt, subdued.
+- **Results header:** “Songs” at 22 pt semibold, with `Results for “<query>”` beneath it at 14 pt, subdued.
 - **Continuation:** when the last loaded row scrolls into view, the next page is requested. A centered spinner row sits at the bottom of the list. At most one continuation request is in flight.
 
 ### Track list (shared by search and playlists)
@@ -107,12 +107,12 @@ The track list is an `NSTableView` with custom row and cell views. It has a plai
 | Column | Contents |
 |---|---|
 | `#` (40, right-aligned, subdued) | Search: result index. Playlist: server position, which tells duplicate occurrences apart. On hover: a play button (Play Now). On the current entry’s video: equalizer bars in accent, or a static `speaker.wave.2.fill` when Reduce Motion is on. |
-| Title (flexible, min 180) | A 40 pt recording thumbnail, then the title (15 pt) above the artists (13 pt, subdued, joined with “, ”). On the current entry’s video, the title is in accent. |
+| Title (flexible, min 180) | A 40 pt recording thumbnail, then the title (14 pt medium) above the artists (13 pt, subdued, joined with “, ”). On the current entry’s video, the title is in accent. |
 | Album (flexible, min 120) | 14 pt, subdued, or “—” when absent. Hidden while the main panel is narrower than 560 pt. |
 | Duration (64, right-aligned, header shows a `clock` glyph) | Monospaced digits, or “—” when absent. On hover, a “⋯” button appears before the duration and opens the row’s context menu. |
 
 - Rows are 56 pt tall with a 4 pt radius.
-- Keyboard focus reveals the same row actions as hover. Hovering a row adds a light fill. Selection adds a stronger fill, and the selected title stays white.
+- Keyboard focus reveals the same row actions as hover. Hovering a row adds a light fill. Selection adds a stronger fill, and the selected title stays in the text color.
 - Multiple selection is allowed. Headers do not sort, columns cannot be reordered, and server order is preserved.
 - **Unavailable rows** (private, deleted, or otherwise unplayable) show “Private video” or “Deleted video” in subdued text, with a warning glyph on a neutral tile. There is no hover play button.
   - Play actions are disabled, and double-clicking an unavailable row beeps.
@@ -125,16 +125,16 @@ The track list is an `NSTableView` with custom row and cell views. It has a plai
   - A 160 pt playlist cover sits 20 pt from the title. It shrinks to 112 pt when the main panel is narrower than 600 pt.
   - Next to the tile, top to bottom:
     - The label “Playlist”.
-    - The title in bold, 48 pt (32 pt when narrow), at most 2 lines.
+    - The title in semibold, 40 pt (28 pt when narrow), at most 2 lines.
     - The summary from the current playlist, e.g. “Unlisted · 24 videos” or “Private · 1 video · Read-only”. Use the known item count, which includes unavailable occurrences. Omit the count while it is unknown.
 - **Action row:**
-  - A 56 pt green play button (`content.play`) starts the playlist. Queue loaded playable occurrences in server order and play the first. As later pages arrive, insert their playable occurrences after this batch. Give the button the AX label “Play playlist” and show its loading state during pagination.
+  - A 56 pt accent play button (`content.play`) starts the playlist. Queue loaded playable occurrences in server order and play the first. As later pages arrive, insert their playable occurrences after this batch. Give the button the AX label “Play playlist” and show its loading state during pagination.
   - A trailing ellipsis groups Add to Queue, Reload and Open on YouTube.
 - Selecting a playlist loads its first page. Further pages load on scroll, as in search.
 - **New Playlist** (⌘N, the “+” button, or the bottom item of Add to Playlist) opens a dark sheet aligned to the main panel:
   - Keep sheets, menus and success toasts clear of the playing video. Pause before presenting a native modal if the available geometry would cover the video. Dismissing it leaves playback paused.
   - The sheet has the title “New playlist”, a Name field (required, trimmed, at most 150 characters), and the text “Private — only you can see it.”
-  - It has a “Cancel” text button and a white “Create” pill. Create stays disabled while the name is blank.
+  - It has a “Cancel” text button and a solid “Create” pill. Create stays disabled while the name is blank.
   - While the request is submitting, the Create pill shows a spinner and every control is disabled.
   - On success from ⌘N or “+”, the playlist appears in the library and is selected.
   - On success from Add to Playlist, the selected songs are added to the new playlist and the view does not change.
@@ -144,7 +144,7 @@ The track list is an `NSTableView` with custom row and cell views. It has a plai
   - The library row shows its spinner while the inserts run. When they finish, a toast reads “Added to Drive”, and a visible target playlist reloads.
 - **Remove from Playlist** (Delete key, Song menu, or context menu in a writable playlist) acts on the selected occurrences, identified by their playlist-item IDs:
   - A dark modal asks `Remove “<title>” from “<playlist>”?` (or “Remove 3 songs…”), with the text “This changes the playlist on YouTube.”
-  - It has a white “Remove” pill and a “Cancel” text button. Cancel is the default button and holds the focus ring.
+  - It has a solid “Remove” pill and a “Cancel” text button. Cancel is the default button and holds the focus ring.
   - After confirmation, the rows drop to 40 % opacity with a spinner in the duration cell until the server confirms. Then they disappear, and a toast reads “Removed from Drive”.
   - On failure, the rows are restored and the error banner appears.
 - **Edit serialization:** edits to the same playlist run one after another. The UI does not block further edits. It keeps the spinner until the queue of edits is drained.
@@ -173,18 +173,18 @@ The track list is an `NSTableView` with custom row and cell views. It has a plai
 
 The header and embed stay fixed. At normal height, only the queue card scrolls. The compact-height fallback is specified under Resizing.
 
-1. **Header (56):** “Now playing” at 16 pt bold. On the right:
+1. **Header (56):** “Now playing” at 15 pt semibold. On the right:
    - A “⋯” button with a menu: Add to Playlist, Remove from Queue, and Open on YouTube.
    - A close ✕ button. It hides the panel, which pauses playback.
 2. **Embed:** inset 16 pt on each side, 16:9, on black. It has no corner rounding and nothing overlaps it.
    - The embed’s own controls stay on, and its own full-screen button is off (`fs=0`).
    - Before WebKit starts, a placeholder tile with a `music.note` glyph reads “Nothing playing” or “Press play to start”.
-3. **Title block:** the title at 22 pt bold (one line, tail truncation), with the artists beneath it at 15 pt, subdued. A trailing 32 pt outlined “+” circle opens Add to Playlist.
+3. **Title block:** the title at 20 pt semibold (one line, tail truncation), with the artists beneath it at 14 pt, subdued. A trailing 32 pt outlined “+” circle opens Add to Playlist.
 4. **Notice card:** present only when needed, and pushes the queue card down. It is an inline notice with a warning glyph:
-   - **Blocked embed:** “This video can’t be played here.” with a white “Skip” pill and an “Open on YouTube” text button. The entry stays current, and nothing advances automatically.
+   - **Blocked embed:** “This video can’t be played here.” with a solid “Skip” pill and an “Open on YouTube” text button. The entry stays current, and nothing advances automatically.
    - **WebKit restarted:** “Player restarted. Press play to resume.” The entry is cued at its last observed position, rounded down to whole seconds.
 5. **Queue card:**
-   - A section on the panel surface, separated from metadata by a 1 pt divider. Its header “Queue · N” is 16 pt bold, and it has a trailing “Clear” text button.
+   - A section on the panel surface, separated from metadata by a 1 pt divider. Its header “Queue · N” is 15 pt semibold, and it has a trailing “Clear” text button.
    - A 48 pt queue row contains the title and artist. Use the leading space for the current-entry indicator.
    - The current entry has an accent title, with an equalizer beside the title.
    - Played entries above it use muted text.
@@ -199,12 +199,12 @@ The bar is 72 pt tall on the base color, in three zones.
   - An outlined “+” circle (`bar.add`) opens Add to Playlist.
   - The zone is empty when nothing is current.
 - **Center (40 %, at most 720):**
-  - **Button row:** `shuffle`, `backward.end.fill`, a play/pause button (32 pt white circle with a black glyph), `forward.end.fill`, and `repeat`/`repeat.1`.
+  - **Button row:** `shuffle`, `backward.end.fill`, a play/pause button (32 pt solid circle with a dark glyph), `forward.end.fill`, and `repeat`/`repeat.1`.
   - Active shuffle and repeat are drawn in accent with a 4 pt dot beneath them.
   - Previous is disabled when there is no history. Next is disabled when `Queue` has nothing to advance to.
   - The play/pause glyph reflects the state the embed reports, including clicks on the embed’s own controls.
   - **Progress row:** the elapsed time, a 4 pt track, and the total duration, with the times at 11 pt, subdued, in monospaced digits.
-    - The track fills white. On hover the fill turns accent and a knob appears.
+    - The track fills in the text color. On hover the fill turns accent and a knob appears.
     - Dragging seeks the embed, and the bar does not jump back while it is being dragged.
     - A small spinner replaces the elapsed time while the video buffers.
     - Polling stops while playback is paused.
@@ -241,30 +241,43 @@ Whenever the embed is playing, the Now Playing panel is visible, the embed is at
 
 ## Visual design
 
-The theme is dark only. The window forces `NSAppearance.darkAqua`, so native menus, the menu bar extras of the window, and sheets match.
+The theme is dark only. The window forces `NSAppearance.darkAqua`, so native menus, the menu bar extras of the window, and sheets match. The neutrals carry a slight warm cast, so the mocha accent belongs to the palette rather than sitting on top of it. Every value lives in `macos/ui/theme.rs`. View code calls a token function and never writes a hex value.
 
 | Token | Value | Use |
 |---|---|---|
-| base | #000000 | Window background, panel gaps, top bar, player bar |
-| surface | #121212 | Panels |
-| elevated | #1F1F1F | Cards and search pill |
-| highlight | #2A2A2A | Selected library row, pill hover, notice card |
-| row-hover / row-selected | white 7 % / white 18 % | Track list and queue rows |
-| text | #FFFFFF | Titles |
-| subdued | #B3B3B3 | Artists, metadata, header labels, times |
-| muted | #727272 | Disabled controls |
-| divider | white 10 % | Track-list header rule |
-| accent | `NSColor.systemGreen` (#30D158) | Big play button, now-playing title and equalizer, active shuffle and repeat, hovered progress fill |
+| base | #0C0B0A | Window background, panel gaps, top bar, player bar |
+| surface | #161412 | Panels and the text field in the create sheet |
+| elevated | #201D1A | Cards and search pill |
+| highlight | #2B2723 | Selected library row, pill hover, notice card |
+| dialog / popover | #221F1C / #26231F | Sheets / Add to Playlist popover |
+| tile | #27231F | Artwork placeholder |
+| control | #35302A | The privacy toggle well and the popover filter field |
+| tint | #F4EFE8 at an alpha | Every translucent overlay: row hover 7 %, row selected 18 %, divider 10 %, button hover 8 to 15 % |
+| text | #F4EFE8 | Titles and the focus ring |
+| subdued | #B3AA9F | Artists, metadata, header labels, times |
+| subdued-selected | #DCD4CA | Artists on a selected queue row |
+| muted | #776E65 | Disabled controls |
+| accent | #D9C29E (beige) | Now-playing title and equalizer, active shuffle, repeat and panel toggle, hovered progress fill |
+| accent-fill / hover / disabled | #8B6646 / #9A7352 / #3E3128 (brown) | Big play button |
+| on-accent | #F4EAD9 | Glyph on the accent fill. A disabled accent circle draws its glyph in muted. |
+| pill / pill-hover | #EEE6DA / #F8F2EA | Solid pills, the transport play button and the toast |
+| on-pill | #1F1913 | Text and glyphs on a pill |
+| track / track-disabled | #4A443E / #2E2A26 | Progress and volume track |
+| avatar | #7A5C3E, #8A6A4A, #6B4E36, #5E6B4E, #7A4E44, #4E5A63, #6E5A6E | Channel initial circle, chosen by a hash of the channel ID |
 
-**Type:** SF Pro (system font) throughout.
+WCAG contrast on surface is 16.1:1 for text, 8.0:1 for subdued and 10.6:1 for accent. The accent fill is 3.6:1 against surface and its glyph 4.3:1 against the fill, both above the 3:1 floor for graphics. On-pill on pill is 14.1:1.
 
-- Page title: 48 pt bold, or 32 pt when narrow.
-- Section title: 24 pt bold.
-- Panel title: 16 pt bold.
-- Row title: 15 pt.
+**Type:** Inter 4.1, bundled in `resources/Fonts` and registered through `ATSApplicationFontsPath`. Text under 20 pt uses the Inter text cut. Semibold at 20 pt and above uses Inter Display, which is drawn for title sizes. Nothing is bold, and semibold is the heaviest weight. When the bundled font is missing, as in an unbundled `cargo run`, each helper falls back to the system font at the same weight.
+
+- Page title: 40 pt semibold, or 28 pt when narrow.
+- Section and state title: 22 pt semibold.
+- Now Playing title: 20 pt semibold. Sheet titles: 20 pt and 17 pt semibold.
+- Panel title: 15 pt semibold.
+- Row title: 14 pt medium.
 - Secondary text: 13 pt.
-- Bar title: 14 pt, and bar artists 12 pt.
-- Times: 11 pt in monospaced digits.
+- Bar title: 13.5 pt medium, and bar artists 12 pt.
+- Times and track numbers: Inter with tabular figures, at 11 pt and 13 pt.
+- Button labels: 12.5 pt semibold on pills, 12.5 pt medium on text buttons.
 
 **Shapes:**
 
@@ -288,24 +301,24 @@ The current Rust song and playlist summaries lack image URLs. Carry an optional 
 
 - Every clickable element is an `NSButton` subclass, or a standard control with a custom layer, so AX roles come for free.
 - Hover uses `NSTrackingArea`.
-- Keyboard focus draws a 2 pt white ring.
+- Keyboard focus draws a 2 pt ring in the text color.
 
 **Feedback:**
 
-- **Toast** (`toast`): success messages appear in a white rounded pill with black 14 pt text, centered within the main panel, 16 pt above the player bar, for 3 s.
-- **Banner** (`banner`): errors appear in an inline elevated card at the top of the main panel. It has a warning glyph, text, an optional white pill action, and a close button.
+- **Toast** (`toast`): success messages appear in a solid rounded pill with dark 13.5 pt medium text, centered within the main panel, 16 pt above the player bar, for 3 s.
+- **Banner** (`banner`): errors appear in an inline elevated card at the top of the main panel. It has a warning glyph, text, an optional solid pill action, and a close button.
   - There is a single slot, and the newest banner replaces the previous one.
   - Errors never dismiss themselves.
 - Spinners appear only after 250 ms of loading.
 
 **Accessibility settings:**
 
-- **Increase Contrast:** subdued becomes #D0D0D0, muted becomes #A0A0A0, and dividers rise to 25 %.
+- **Increase Contrast:** subdued becomes #D6CEC4, muted becomes #A69C91, row hover and selection rise to 11 % and 24 %, and dividers rise to 25 %.
 - **Reduce Motion:** the equalizer is static, toasts fade without sliding, and panel collapse is not animated.
 
 ## Loading, empty, and error states
 
-Main-panel states are centered (`content.state`). Each has a 40 pt SF Symbol (subdued), a title (24 pt bold), a sentence (14 pt, subdued), and an optional white pill button.
+Main-panel states are centered (`content.state`). Each has a 40 pt SF Symbol (subdued), a title (22 pt semibold), a sentence (14 pt, subdued), and an optional solid pill button.
 
 | Surface | State | Title / sentence | Action |
 |---|---|---|---|
