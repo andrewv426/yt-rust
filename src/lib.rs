@@ -1,4 +1,5 @@
 pub mod app;
+pub mod audio;
 pub mod auth;
 #[cfg(target_os = "macos")]
 pub mod macos;
