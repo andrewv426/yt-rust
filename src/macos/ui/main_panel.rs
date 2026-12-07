@@ -30,10 +30,10 @@ use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::sheets::RemoveConfirmState;
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
-    color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border,
-    color_row_hover, color_row_selected, color_subdued, color_surface, color_text, font_bold,
+    color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border, color_on_pill, color_pill,
+    color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
-    format_duration, hex_color, increase_contrast, inset_rect, make_label, make_spinner,
+    format_duration, increase_contrast, inset_rect, make_label, make_spinner,
     make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color,
 };
 
@@ -393,7 +393,7 @@ define_class!(
 impl TitleCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 4.0);
-        let title = make_label(mtm, "", &font_medium(15.0), &color_text());
+        let title = make_label(mtm, "", &font_medium(14.0), &color_text());
         let subtitle = make_label(mtm, "", &font_regular(13.0), &color_subdued());
         let ivars = TitleCellIvars {
             art: art.clone(),
@@ -454,7 +454,7 @@ define_class!(
 
 impl AlbumCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let label = make_label(mtm, "—", &font_regular(14.0), &color_subdued());
+        let label = make_label(mtm, "—", &font_regular(13.0), &color_subdued());
         let this = Self::alloc(mtm).set_ivars(AlbumCellIvars {
             label: label.clone(),
         });
@@ -1176,7 +1176,7 @@ impl MainPanel {
             &color_text(),
             NSTextAlignment::Left,
         );
-        let banner_action_btn = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let banner_action_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         banner_action_btn.setAccessibilityIdentifier(Some(ns_string!("banner.action")));
         banner_action_btn.setHidden(true);
 
@@ -1198,15 +1198,15 @@ impl MainPanel {
         header_view.setAccessibilityIdentifier(Some(ns_string!("content.header")));
         header_view.setHidden(true);
 
-        let search_title_label = make_label(mtm, "Songs", &font_bold(24.0), &color_text());
+        let search_title_label = make_label(mtm, "Songs", &font_semibold(22.0), &color_text());
         let search_subtitle_label = make_label(mtm, "", &font_regular(14.0), &color_subdued());
 
         let playlist_cover = ArtView::new(mtm, 6.0);
-        let playlist_kind_label = make_label(mtm, "Playlist", &font_semibold(12.0), &color_subdued());
+        let playlist_kind_label = make_label(mtm, "Playlist", &font_medium(12.0), &color_subdued());
         let playlist_title_label = make_wrapping_label(
             mtm,
             "",
-            &font_bold(48.0),
+            &font_semibold(40.0),
             &color_text(),
             NSTextAlignment::Left,
         );
@@ -1217,7 +1217,7 @@ impl MainPanel {
         }
         let playlist_summary_label = make_label(mtm, "", &font_regular(13.0), &color_subdued());
 
-        let play_playlist_btn = ActionButton::new(mtm, ButtonStyle::GreenCircle);
+        let play_playlist_btn = ActionButton::new(mtm, ButtonStyle::AccentCircle);
         play_playlist_btn.set_symbol("play.fill", 20.0, "Play playlist");
         play_playlist_btn.setAccessibilityIdentifier(Some(ns_string!("content.play")));
         {
@@ -1589,7 +1589,7 @@ impl MainPanel {
         let state_title = make_wrapping_label(
             mtm,
             "Search for songs",
-            &font_bold(24.0),
+            &font_semibold(22.0),
             &color_text(),
             NSTextAlignment::Center,
         );
@@ -1603,7 +1603,7 @@ impl MainPanel {
             NSTextAlignment::Center,
         );
 
-        let state_action_btn = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let state_action_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         state_action_btn.setAccessibilityIdentifier(Some(ns_string!("content.state.action")));
         state_action_btn.setHidden(true);
 
@@ -1615,12 +1615,12 @@ impl MainPanel {
 
         // Toast
         let toast_view = SurfaceView::new(mtm);
-        toast_view.set_background(Some(hex_color(0xFFFFFF, 1.0)));
+        toast_view.set_background(Some(color_pill()));
         toast_view.set_corner_radius(18.0);
         toast_view.setAccessibilityIdentifier(Some(ns_string!("toast")));
         toast_view.setHidden(true);
 
-        let toast_label = make_label(mtm, "", &font_semibold(14.0), &hex_color(0x111111, 1.0));
+        let toast_label = make_label(mtm, "", &font_medium(13.5), &color_on_pill());
         toast_label.setAlignment(NSTextAlignment::Center);
         toast_view.addSubview(&toast_label);
 
@@ -1888,8 +1888,8 @@ impl MainPanel {
         if !self.header_view.isHidden() {
             if self.is_playlist_mode.get() {
                 let art_sz = if narrow { 112.0 } else { 160.0 };
-                let title_font_sz = if narrow { 32.0 } else { 48.0 };
-                self.playlist_title_label.setFont(Some(&font_bold(title_font_sz)));
+                let title_font_sz = if narrow { 28.0 } else { 40.0 };
+                self.playlist_title_label.setFont(Some(&font_semibold(title_font_sz)));
 
                 let hero_h = art_sz + 12.0;
                 let action_h = 72.0;

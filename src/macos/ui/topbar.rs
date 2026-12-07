@@ -6,7 +6,7 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath,
-    NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
+    NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
     NSFontWeightMedium, NSImageView, NSMenu, NSMenuItem, NSResponder, NSSearchField,
     NSSearchFieldCell, NSSearchFieldDelegate, NSTextField, NSTextFieldDelegate, NSTextView,
     NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -105,7 +105,7 @@ define_class!(
             bg.setFill();
             path.fill();
             if self.ivars().focused.get() {
-                NSColor::whiteColor().setStroke();
+                super::theme::color_text().setStroke();
                 let inset = super::theme::inset_rect(bounds, 1.0, 1.0);
                 let r = (inset.size.height * 0.5).max(0.0);
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, r, r);
@@ -214,7 +214,7 @@ impl GlobalSearchField {
         field.setBordered(false);
         field.setDrawsBackground(false);
         field.setFocusRingType(NSFocusRingType::None);
-        field.setFont(Some(&font_regular(15.0)));
+        field.setFont(Some(&font_regular(14.0)));
         field.setTextColor(Some(&color_text()));
         field.setPlaceholderString(Some(ns_string!("Search songs")));
         field.setSendsWholeSearchString(true);
@@ -448,7 +448,7 @@ impl TopBar {
         search_pill.addSubview(&search_field);
         view.addSubview(&search_pill);
 
-        let account_button = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let account_button = ActionButton::new(mtm, ButtonStyle::SolidPill);
         account_button.set_label_text("Connect Google Account");
         account_button.setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
         view.addSubview(&account_button);
@@ -656,7 +656,7 @@ impl TopBar {
                     unsafe { self.signing_spinner.stopAnimation(None) };
                     self.cancel_signin_btn.setHidden(true);
                     self.account_button.setHidden(false);
-                    self.account_button.set_style(ButtonStyle::WhitePill);
+                    self.account_button.set_style(ButtonStyle::SolidPill);
                     self.account_button.set_label_text("Reconnect");
                     self.account_button
                         .setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
@@ -762,7 +762,7 @@ impl TopBar {
                     unsafe { self.signing_spinner.stopAnimation(None) };
                     self.cancel_signin_btn.setHidden(true);
                     self.account_button.setHidden(false);
-                    self.account_button.set_style(ButtonStyle::WhitePill);
+                    self.account_button.set_style(ButtonStyle::SolidPill);
                     self.account_button.set_label_text("Connect Google Account");
                     self.account_button
                         .setAccessibilityIdentifier(Some(ns_string!("topbar.account")));

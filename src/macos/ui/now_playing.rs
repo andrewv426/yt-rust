@@ -24,8 +24,8 @@ use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent,
     color_divider, color_elevated, color_highlight, color_row_hover, color_row_selected,
-    color_subdued, color_surface, color_text, font_bold, font_medium, font_regular,
-    format_accessible_duration, hex_color, increase_contrast, inset_rect, make_label,
+    color_subdued, color_subdued_selected, color_surface, color_text, font_medium, font_regular, font_semibold,
+    format_accessible_duration, increase_contrast, inset_rect, make_label,
     make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color,
 };
 
@@ -174,7 +174,7 @@ impl QueueCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let eq = EqualizerView::new(mtm);
         eq.setHidden(true);
-        let title = make_label(mtm, "", &font_medium(15.0), &color_text());
+        let title = make_label(mtm, "", &font_medium(14.0), &color_text());
         let subtitle = make_label(mtm, "", &font_regular(13.0), &color_subdued());
 
         let ivars = QueueCellIvars {
@@ -206,7 +206,7 @@ impl QueueCellView {
             .setStringValue(&NSString::from_str(&artists));
 
         let sub_col = if is_selected {
-            hex_color(0xD8D8D8, 1.0)
+            color_subdued_selected()
         } else {
             color_subdued()
         };
@@ -595,7 +595,7 @@ impl NowPlayingPanel {
         view.set_corner_radius(8.0);
         view.setAccessibilityIdentifier(Some(ns_string!("player.pane")));
 
-        let header_title = make_label(mtm, "Now playing", &font_bold(16.0), &color_text());
+        let header_title = make_label(mtm, "Now playing", &font_semibold(15.0), &color_text());
 
         let more_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         more_btn.set_symbol("ellipsis", 16.0, "More options");
@@ -654,10 +654,10 @@ impl NowPlayingPanel {
         lower_scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
         lower_scroll.setDocumentView(Some(&lower_doc));
 
-        let title_label = make_label(mtm, "", &font_bold(22.0), &color_text());
+        let title_label = make_label(mtm, "", &font_semibold(20.0), &color_text());
         title_label.setAccessibilityIdentifier(Some(ns_string!("player.title")));
 
-        let subtitle_label = make_label(mtm, "", &font_regular(15.0), &color_subdued());
+        let subtitle_label = make_label(mtm, "", &font_regular(14.0), &color_subdued());
         subtitle_label.setAccessibilityIdentifier(Some(ns_string!("player.subtitle")));
 
         let quality_label = make_label(mtm, "", &font_medium(12.0), &color_subdued());
@@ -714,7 +714,7 @@ impl NowPlayingPanel {
             NSTextAlignment::Left,
         );
 
-        let notice_skip_btn = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let notice_skip_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         notice_skip_btn.set_label_text("Skip");
         notice_skip_btn.setToolTip(Some(ns_string!("Skip to next song")));
         notice_skip_btn.setAccessibilityIdentifier(Some(ns_string!("player.notice.skip")));
@@ -750,7 +750,7 @@ impl NowPlayingPanel {
         let queue_divider = SurfaceView::new(mtm);
         queue_divider.set_background(Some(color_divider()));
 
-        let queue_header_label = make_label(mtm, "Queue · 0", &font_bold(16.0), &color_text());
+        let queue_header_label = make_label(mtm, "Queue · 0", &font_semibold(15.0), &color_text());
         queue_header_label.setAccessibilityIdentifier(Some(ns_string!("queue.header")));
 
         let queue_clear_btn = ActionButton::new(mtm, ButtonStyle::Text);

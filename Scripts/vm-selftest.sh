@@ -180,7 +180,7 @@ if [[ $mode == image ]]; then
   inputs=(Scripts/verify-image.sh)
 else
   inputs=(Cargo.toml Cargo.lock src)
-  for path in Scripts .cargo/config.toml build.rs rust-toolchain.toml resources/Info.plist resources/ejs tests fixtures; do
+  for path in Scripts .cargo/config.toml build.rs rust-toolchain.toml resources tests fixtures; do
     [[ ! -e $path ]] || inputs+=("$path")
   done
 fi
