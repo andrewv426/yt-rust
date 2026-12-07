@@ -6,7 +6,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::NSObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSBezierPath, NSColor, NSControl, NSControlSize, NSEvent, NSEventMask,
+    NSAccessibility, NSBezierPath, NSControl, NSControlSize, NSEvent, NSEventMask,
     NSEventType, NSFocusRingType, NSProgressIndicator, NSResponder, NSSlider, NSTextAlignment,
     NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
@@ -21,7 +21,7 @@ use crate::queue::RepeatMode;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, color_accent, color_base, color_muted, color_subdued,
-    color_text, font_medium, font_mono_digits, font_regular, format_time_f64, hex_color,
+    color_text, color_track, color_track_disabled, font_medium, font_mono_digits, font_regular, format_time_f64,
     increase_contrast, inset_rect, make_label, make_spinner,
 };
 
@@ -227,9 +227,9 @@ define_class!(
 
             let full_rect = NSRect::new(NSPoint::new(pad, track_y), NSSize::new(track_w, track_h));
             let track_bg = if self.isEnabled() {
-                hex_color(0x555555, 1.0)
+                color_track()
             } else {
-                hex_color(0x333333, 1.0)
+                color_track_disabled()
             };
             track_bg.setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(full_rect, 2.0, 2.0).fill();
@@ -263,7 +263,7 @@ define_class!(
             }
 
             if self.isEnabled() && self.ivars().focused.get() {
-                NSColor::whiteColor().setStroke();
+                color_text().setStroke();
                 let inset = inset_rect(bounds, 1.0, 1.0);
                 let r = (inset.size.height * 0.5).max(0.0);
                 let fpath = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, r, r);
@@ -389,7 +389,7 @@ impl PlayerBar {
         let track_art = ArtView::new(mtm, 4.0);
         track_art.setHidden(true);
 
-        let track_title = make_label(mtm, "", &font_medium(14.0), &color_text());
+        let track_title = make_label(mtm, "", &font_medium(13.5), &color_text());
         track_title.setAccessibilityIdentifier(Some(ns_string!("bar.title")));
         track_title.setHidden(true);
 
@@ -428,7 +428,7 @@ impl PlayerBar {
             prev_btn.set_on_click(move || send(Message::Previous));
         }
 
-        let play_pause_btn = ActionButton::new(mtm, ButtonStyle::WhiteCircle);
+        let play_pause_btn = ActionButton::new(mtm, ButtonStyle::SolidCircle);
         play_pause_btn.set_symbol("play.fill", 14.0, "Play");
         play_pause_btn.setAccessibilityIdentifier(Some(ns_string!("transport.playPause")));
         {

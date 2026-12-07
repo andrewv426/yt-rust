@@ -7,13 +7,18 @@ use objc2::runtime::NSObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSButton, NSColor,
-    NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight, NSFontWeightBold,
+    NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSImageSymbolConfiguration, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
     NSResponder, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSTimer};
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{
+    NSFontDescriptorAttributeName, NSFontDescriptorFeatureKey, NSFontFeatureSelectorIdentifierKey,
+    NSFontFeatureSettingsAttribute, NSFontFeatureTypeIdentifierKey,
+};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
 pub fn inset_rect(r: NSRect, dx: f64, dy: f64) -> NSRect {
     NSRect::new(
@@ -41,80 +46,117 @@ pub fn hex_color(hex: u32, alpha: f64) -> Retained<NSColor> {
     rgba(r, g, b, alpha)
 }
 
+// warm off-white. every translucent overlay is this color at some alpha
+pub fn tint(alpha: f64) -> Retained<NSColor> {
+    hex_color(0xF4EFE8, alpha)
+}
+
 pub fn color_base() -> Retained<NSColor> {
-    hex_color(0x000000, 1.0)
+    hex_color(0x0C0B0A, 1.0)
 }
 
 pub fn color_surface() -> Retained<NSColor> {
-    hex_color(0x121212, 1.0)
+    hex_color(0x161412, 1.0)
 }
 
 pub fn color_elevated() -> Retained<NSColor> {
-    hex_color(0x1F1F1F, 1.0)
+    hex_color(0x201D1A, 1.0)
 }
 
 pub fn color_highlight() -> Retained<NSColor> {
-    hex_color(0x2A2A2A, 1.0)
+    hex_color(0x2B2723, 1.0)
 }
 
 pub fn color_dialog_bg() -> Retained<NSColor> {
-    hex_color(0x242424, 1.0)
+    hex_color(0x221F1C, 1.0)
 }
 
 pub fn color_popover_bg() -> Retained<NSColor> {
-    hex_color(0x282828, 1.0)
+    hex_color(0x26231F, 1.0)
 }
 
 pub fn color_tile_bg() -> Retained<NSColor> {
-    hex_color(0x262626, 1.0)
+    hex_color(0x27231F, 1.0)
+}
+
+pub fn color_control_bg() -> Retained<NSColor> {
+    hex_color(0x35302A, 1.0)
 }
 
 pub fn color_row_hover() -> Retained<NSColor> {
-    if increase_contrast() {
-        rgba(1.0, 1.0, 1.0, 0.11)
-    } else {
-        rgba(1.0, 1.0, 1.0, 0.07)
-    }
+    if increase_contrast() { tint(0.11) } else { tint(0.07) }
 }
 
 pub fn color_row_selected() -> Retained<NSColor> {
-    if increase_contrast() {
-        rgba(1.0, 1.0, 1.0, 0.24)
-    } else {
-        rgba(1.0, 1.0, 1.0, 0.18)
-    }
+    if increase_contrast() { tint(0.24) } else { tint(0.18) }
 }
 
 pub fn color_text() -> Retained<NSColor> {
-    hex_color(0xFFFFFF, 1.0)
+    hex_color(0xF4EFE8, 1.0)
 }
 
 pub fn color_subdued() -> Retained<NSColor> {
     if increase_contrast() {
-        hex_color(0xD0D0D0, 1.0)
+        hex_color(0xD6CEC4, 1.0)
     } else {
-        hex_color(0xB3B3B3, 1.0)
+        hex_color(0xB3AA9F, 1.0)
     }
+}
+
+pub fn color_subdued_selected() -> Retained<NSColor> {
+    hex_color(0xDCD4CA, 1.0)
 }
 
 pub fn color_muted() -> Retained<NSColor> {
     if increase_contrast() {
-        hex_color(0xA0A0A0, 1.0)
+        hex_color(0xA69C91, 1.0)
     } else {
-        hex_color(0x727272, 1.0)
+        hex_color(0x776E65, 1.0)
     }
 }
 
 pub fn color_divider() -> Retained<NSColor> {
-    if increase_contrast() {
-        rgba(1.0, 1.0, 1.0, 0.25)
-    } else {
-        rgba(1.0, 1.0, 1.0, 0.10)
-    }
+    if increase_contrast() { tint(0.25) } else { tint(0.10) }
 }
 
 pub fn color_accent() -> Retained<NSColor> {
-    NSColor::systemGreenColor()
+    hex_color(0xD9C29E, 1.0)
+}
+
+pub fn color_accent_fill() -> Retained<NSColor> {
+    hex_color(0x8B6646, 1.0)
+}
+
+pub fn color_accent_fill_hover() -> Retained<NSColor> {
+    hex_color(0x9A7352, 1.0)
+}
+
+pub fn color_accent_fill_disabled() -> Retained<NSColor> {
+    hex_color(0x3E3128, 1.0)
+}
+
+pub fn color_on_accent() -> Retained<NSColor> {
+    hex_color(0xF4EAD9, 1.0)
+}
+
+pub fn color_pill() -> Retained<NSColor> {
+    hex_color(0xEEE6DA, 1.0)
+}
+
+pub fn color_pill_hover() -> Retained<NSColor> {
+    hex_color(0xF8F2EA, 1.0)
+}
+
+pub fn color_on_pill() -> Retained<NSColor> {
+    hex_color(0x1F1913, 1.0)
+}
+
+pub fn color_track() -> Retained<NSColor> {
+    hex_color(0x4A443E, 1.0)
+}
+
+pub fn color_track_disabled() -> Retained<NSColor> {
+    hex_color(0x2E2A26, 1.0)
 }
 
 pub fn color_inline_error_bg() -> Retained<NSColor> {
@@ -131,7 +173,7 @@ pub fn color_inline_error_text() -> Retained<NSColor> {
 
 pub fn channel_avatar_color(seed: &str) -> Retained<NSColor> {
     const PALETTE: &[u32] = &[
-        0x3B5998, 0x6D4C9D, 0x2E7D6B, 0x8C4A6B, 0x3A6B8C, 0x7A5C38, 0x4E6E58,
+        0x7A5C3E, 0x8A6A4A, 0x6B4E36, 0x5E6B4E, 0x7A4E44, 0x4E5A63, 0x6E5A6E,
     ];
     let mut hasher = DefaultHasher::new();
     seed.hash(&mut hasher);
@@ -139,24 +181,49 @@ pub fn channel_avatar_color(seed: &str) -> Retained<NSColor> {
     hex_color(PALETTE[idx], 1.0)
 }
 
+fn bundled_font(postscript_name: &str, size: f64) -> Option<Retained<NSFont>> {
+    NSFont::fontWithName_size(&NSString::from_str(postscript_name), size)
+}
+
 pub fn font_regular(size: f64) -> Retained<NSFont> {
-    NSFont::systemFontOfSize(size)
+    bundled_font("Inter-Regular", size).unwrap_or_else(|| NSFont::systemFontOfSize(size))
 }
 
 pub fn font_medium(size: f64) -> Retained<NSFont> {
-    unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightMedium) }
+    bundled_font("Inter-Medium", size)
+        .unwrap_or_else(|| unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightMedium) })
 }
 
 pub fn font_semibold(size: f64) -> Retained<NSFont> {
-    unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightSemibold) }
-}
-
-pub fn font_bold(size: f64) -> Retained<NSFont> {
-    unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightBold) }
+    // inter display is drawn for 20 pt and up; the text cut looks loose at title sizes
+    let name = if size >= 20.0 { "InterDisplay-SemiBold" } else { "Inter-SemiBold" };
+    bundled_font(name, size)
+        .unwrap_or_else(|| unsafe { NSFont::systemFontOfSize_weight(size, NSFontWeightSemibold) })
 }
 
 pub fn font_mono_digits(size: f64) -> Retained<NSFont> {
-    unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(size, NSFontWeightRegular) }
+    let Some(base) = bundled_font("Inter-Regular", size) else {
+        return unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(size, NSFontWeightRegular) };
+    };
+    // kNumberSpacingType (6) / kMonospacedNumbersSelector (0) turns on tabular figures
+    let setting: Retained<NSDictionary<NSFontDescriptorFeatureKey, AnyObject>> = unsafe {
+        NSDictionary::from_retained_objects(
+            &[NSFontFeatureTypeIdentifierKey, NSFontFeatureSelectorIdentifierKey],
+            &[
+                NSNumber::new_isize(6).into(),
+                NSNumber::new_isize(0).into(),
+            ],
+        )
+    };
+    let settings = NSArray::from_retained_slice(&[setting]);
+    let attrs: Retained<NSDictionary<NSFontDescriptorAttributeName, AnyObject>> = unsafe {
+        NSDictionary::from_retained_objects(
+            &[NSFontFeatureSettingsAttribute],
+            &[settings.into()],
+        )
+    };
+    let desc = unsafe { base.fontDescriptor().fontDescriptorByAddingAttributes(&attrs) };
+    NSFont::fontWithDescriptor_size(&desc, size).unwrap_or(base)
 }
 
 pub fn symbol_image(name: &str, point_size: f64, weight: NSFontWeight) -> Option<Retained<NSImage>> {
@@ -375,7 +442,7 @@ define_class!(
                 }
             }
             if self.ivars().focus_ring.get() {
-                NSColor::whiteColor().setStroke();
+                color_text().setStroke();
                 let inset = inset_rect(bounds, 1.0, 1.0);
                 let r = (radius - 1.0).max(0.0);
                 let fpath = if r > 0.0 {
@@ -433,12 +500,12 @@ impl SurfaceView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonStyle {
-    WhitePill,
+    SolidPill,
     OutlinedPill,
     RoundIcon,
     RoundOutlined,
-    GreenCircle,
-    WhiteCircle,
+    AccentCircle,
+    SolidCircle,
     Text,
     Avatar,
 }
@@ -532,10 +599,10 @@ define_class!(
             let radius = match self.ivars().style.get() {
                 ButtonStyle::RoundIcon
                 | ButtonStyle::RoundOutlined
-                | ButtonStyle::GreenCircle
-                | ButtonStyle::WhiteCircle
+                | ButtonStyle::AccentCircle
+                | ButtonStyle::SolidCircle
                 | ButtonStyle::Avatar => bounds.size.height * 0.5,
-                ButtonStyle::WhitePill | ButtonStyle::OutlinedPill => bounds.size.height * 0.5,
+                ButtonStyle::SolidPill | ButtonStyle::OutlinedPill => bounds.size.height * 0.5,
                 ButtonStyle::Text => 6.0,
             };
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
@@ -555,20 +622,20 @@ define_class!(
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
 
             match style {
-                ButtonStyle::WhitePill => {
+                ButtonStyle::SolidPill => {
                     let bg = if !enabled {
-                        rgba(1.0, 1.0, 1.0, 0.35)
+                        hex_color(0xEEE6DA, 0.35)
                     } else if hovered {
-                        hex_color(0xFFFFFF, 1.0)
+                        color_pill_hover()
                     } else {
-                        hex_color(0xF4F4F4, 1.0)
+                        color_pill()
                     };
                     bg.setFill();
                     path.fill();
                 }
                 ButtonStyle::OutlinedPill => {
                     if hovered {
-                        rgba(1.0, 1.0, 1.0, 0.08).setFill();
+                        tint(0.08).setFill();
                         path.fill();
                     }
                     let stroke = if hovered {
@@ -591,7 +658,7 @@ define_class!(
                 }
                 ButtonStyle::RoundOutlined => {
                     if hovered {
-                        rgba(1.0, 1.0, 1.0, 0.12).setFill();
+                        tint(0.12).setFill();
                         path.fill();
                     }
                     let stroke = if !enabled {
@@ -608,31 +675,31 @@ define_class!(
                     bpath.setLineWidth(1.25);
                     bpath.stroke();
                 }
-                ButtonStyle::GreenCircle => {
+                ButtonStyle::AccentCircle => {
                     let bg = if !enabled {
-                        hex_color(0x1E6B36, 1.0)
+                        color_accent_fill_disabled()
                     } else if hovered {
-                        hex_color(0x3BE36A, 1.0)
+                        color_accent_fill_hover()
                     } else {
-                        color_accent()
+                        color_accent_fill()
                     };
                     bg.setFill();
                     path.fill();
                 }
-                ButtonStyle::WhiteCircle => {
+                ButtonStyle::SolidCircle => {
                     let bg = if !enabled {
                         color_muted()
                     } else if hovered {
-                        hex_color(0xFFFFFF, 1.0)
+                        color_pill_hover()
                     } else {
-                        hex_color(0xF5F5F5, 1.0)
+                        color_pill()
                     };
                     bg.setFill();
                     path.fill();
                 }
                 ButtonStyle::Text => {
                     if hovered {
-                        rgba(1.0, 1.0, 1.0, 0.08).setFill();
+                        tint(0.08).setFill();
                         path.fill();
                     }
                 }
@@ -642,11 +709,11 @@ define_class!(
                         .avatar_bg
                         .borrow()
                         .clone()
-                        .unwrap_or_else(|| hex_color(0x3B5998, 1.0));
+                        .unwrap_or_else(|| hex_color(0x7A5C3E, 1.0));
                     bg.setFill();
                     path.fill();
                     if hovered {
-                        rgba(1.0, 1.0, 1.0, 0.15).setFill();
+                        tint(0.15).setFill();
                         path.fill();
                     }
                 }
@@ -654,12 +721,9 @@ define_class!(
 
             // Content: either symbol or title text
             let fg = match style {
-                ButtonStyle::WhitePill | ButtonStyle::GreenCircle | ButtonStyle::WhiteCircle => {
-                    if !enabled {
-                        hex_color(0x222222, 1.0)
-                    } else {
-                        hex_color(0x000000, 1.0)
-                    }
+                ButtonStyle::SolidPill | ButtonStyle::SolidCircle => color_on_pill(),
+                ButtonStyle::AccentCircle => {
+                    if enabled { color_on_accent() } else { color_muted() }
                 }
                 ButtonStyle::OutlinedPill | ButtonStyle::Text => {
                     if !enabled {
@@ -718,8 +782,8 @@ define_class!(
                 let text = self.ivars().title_text.borrow().clone();
                 if !text.is_empty() {
                     let font = match style {
-                        ButtonStyle::WhitePill | ButtonStyle::OutlinedPill => font_bold(12.5),
-                        ButtonStyle::Avatar => font_bold(14.0),
+                        ButtonStyle::SolidPill | ButtonStyle::OutlinedPill => font_semibold(12.5),
+                        ButtonStyle::Avatar => font_semibold(14.0),
                         ButtonStyle::Text => font_medium(12.5),
                         _ => font_semibold(13.0),
                     };

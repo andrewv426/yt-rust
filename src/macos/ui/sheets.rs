@@ -29,7 +29,7 @@ use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, color_dialog_bg, color_divider, color_inline_error_bg,
     color_inline_error_border, color_inline_error_text, color_popover_bg, color_row_selected,
-    color_subdued, color_text, font_bold, font_medium, font_regular, font_semibold, hex_color,
+    color_control_bg, color_muted, color_subdued, color_surface, color_text, font_medium, font_regular, font_semibold, tint,
     inset_rect, make_label, make_wrapping_label, rgba, symbol_with_color,
 };
 
@@ -485,21 +485,21 @@ impl MainPanelModalHost {
         let dialog = SurfaceView::new(mtm);
         dialog.set_background(Some(color_dialog_bg()));
         dialog.set_corner_radius(14.0);
-        dialog.set_border(Some(rgba(1.0, 1.0, 1.0, 0.12)), 1.0);
+        dialog.set_border(Some(tint(0.12)), 1.0);
 
         let title_label = make_wrapping_label(
             mtm,
             "New playlist",
-            &font_bold(20.0),
+            &font_semibold(20.0),
             &color_text(),
             NSTextAlignment::Left,
         );
         let name_label = make_label(mtm, "Name", &font_medium(12.5), &color_subdued());
 
         let name_box = SurfaceView::new(mtm);
-        name_box.set_background(Some(hex_color(0x121212, 1.0)));
+        name_box.set_background(Some(color_surface()));
         name_box.set_corner_radius(6.0);
-        name_box.set_border(Some(hex_color(0x727272, 1.0)), 1.0);
+        name_box.set_border(Some(color_muted()), 1.0);
 
         let name_field = SheetTextField::new(mtm);
         name_field.setBezeled(false);
@@ -541,7 +541,7 @@ impl MainPanelModalHost {
         name_box.addSubview(&name_field);
 
         let privacy_box = SurfaceView::new(mtm);
-        privacy_box.set_background(Some(hex_color(0x303030, 1.0)));
+        privacy_box.set_background(Some(color_control_bg()));
         privacy_box.set_corner_radius(7.0);
         privacy_box.setAccessibilityElement(true);
         privacy_box.setAccessibilityLabel(Some(ns_string!("Private — only you can see it.")));
@@ -589,7 +589,7 @@ impl MainPanelModalHost {
         let cancel_btn = ActionButton::new(mtm, ButtonStyle::Text);
         cancel_btn.set_label_text("Cancel");
 
-        let primary_btn = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let primary_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         primary_btn.set_label_text("Create");
         primary_btn.setAccessibilityIdentifier(Some(ns_string!("sheet.newPlaylist.create")));
 
@@ -1003,7 +1003,7 @@ impl MainPanelModalHost {
         let title_lbl = make_wrapping_label(
             mtm,
             &title_text,
-            &font_bold(18.0),
+            &font_semibold(17.0),
             &color_text(),
             NSTextAlignment::Left,
         );
@@ -1033,7 +1033,7 @@ impl MainPanelModalHost {
         ));
 
         let btn_y = sheet_h - 20.0 - 34.0;
-        let remove_btn = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let remove_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         remove_btn.set_label_text("Remove");
         remove_btn.setAccessibilityIdentifier(Some(ns_string!("sheet.remove.confirm")));
         remove_btn.setFrame(NSRect::new(
@@ -1547,7 +1547,7 @@ impl AddToPlaylistPopover {
         container.setAccessibilityIdentifier(Some(ns_string!("popover.addToPlaylist")));
         container.setAccessibilityLabel(Some(ns_string!("Add to playlist")));
 
-        let title = make_label(mtm, "Add to playlist", &font_bold(13.5), &color_text());
+        let title = make_label(mtm, "Add to playlist", &font_semibold(13.5), &color_text());
         title.setFrame(NSRect::new(NSPoint::new(14.0, 12.0), NSSize::new(pop_w - 28.0, 18.0)));
 
         let count_text = picker_selection_count_label(songs.len());
@@ -1558,7 +1558,7 @@ impl AddToPlaylistPopover {
         ));
 
         let search_box = SurfaceView::new(mtm);
-        search_box.set_background(Some(hex_color(0x3B3B3B, 1.0)));
+        search_box.set_background(Some(color_control_bg()));
         search_box.set_corner_radius(5.0);
         search_box.setFrame(NSRect::new(
             NSPoint::new(12.0, 54.0),

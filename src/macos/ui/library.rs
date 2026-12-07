@@ -18,8 +18,8 @@ use crate::app::{AccountState, App, Message, NewPlaylistSource, PlaylistSummary,
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, color_elevated, color_highlight, color_muted,
-    color_row_hover, color_subdued, color_surface, color_text, color_tile_bg, font_bold,
-    font_medium, font_regular, increase_contrast, inset_rect, make_label, make_spinner,
+    color_row_hover, color_subdued, color_surface, color_text, color_tile_bg,
+    font_medium, font_regular, font_semibold, increase_contrast, inset_rect, make_label, make_spinner,
     make_wrapping_label, symbol_with_color,
 };
 
@@ -150,7 +150,7 @@ define_class!(
 impl LibraryCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 4.0);
-        let title = make_label(mtm, "", &font_medium(15.0), &color_text());
+        let title = make_label(mtm, "", &font_medium(14.0), &color_text());
         let subtitle = make_label(mtm, "", &font_regular(13.0), &color_subdued());
         let lock_icon = NSImageView::new(mtm);
         if let Some(img) = symbol_with_color(
@@ -480,7 +480,7 @@ impl LibraryPanel {
         toggle_btn.setAccessibilityIdentifier(Some(ns_string!("library.toggle")));
         toggle_btn.set_on_click(on_toggle_collapse);
 
-        let title_label = make_label(mtm, "Playlists", &font_bold(16.0), &color_text());
+        let title_label = make_label(mtm, "Playlists", &font_semibold(15.0), &color_text());
 
         let new_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         new_btn.set_symbol("plus", 16.0, "New Playlist");
@@ -553,7 +553,7 @@ impl LibraryPanel {
         let card_title = make_wrapping_label(
             mtm,
             "Bring your YouTube playlists",
-            &font_bold(15.0),
+            &font_semibold(14.0),
             &color_text(),
             NSTextAlignment::Left,
         );
@@ -567,7 +567,7 @@ impl LibraryPanel {
         let card_spinner = make_spinner(mtm, NSControlSize::Small);
         card_spinner.setHidden(true);
 
-        let card_button = ActionButton::new(mtm, ButtonStyle::WhitePill);
+        let card_button = ActionButton::new(mtm, ButtonStyle::SolidPill);
         card_button.set_label_text("Connect Google Account");
         card_button.setAccessibilityIdentifier(Some(ns_string!("library.connect")));
 
