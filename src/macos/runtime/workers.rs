@@ -10,6 +10,7 @@ use crate::app::{
     PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind, SearchGeneration,
 };
 use crate::auth::{AuthError, OAuthClientConfig, Session};
+use crate::control::{self, AddError, AddFn};
 use crate::model::{Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::song_search::{SearchError, SongSearchClient};
 use crate::youtube::{
@@ -22,6 +23,8 @@ pub enum RuntimeEvent {
     AppMessage(Message),
     StartupRestoreReady { channel_name: Option<String> },
     StartupRestoreAuthExpired,
+    /// A control-socket client added a song, so a view of that playlist is stale.
+    PlaylistEditedElsewhere { playlist_id: PlaylistId },
 }
 
 #[derive(Clone)]
@@ -33,7 +36,7 @@ pub struct AccountClients {
 pub struct WorkerPool {
     rt: Runtime,
     search_client: SongSearchClient,
-    account_clients: StdMutex<Option<AccountClients>>,
+    account_clients: Arc<StdMutex<Option<AccountClients>>>,
     latest_search_gen: Arc<AtomicU64>,
     latest_account_gen: Arc<AtomicU64>,
     search_task: StdMutex<Option<AbortHandle>>,
@@ -55,7 +58,7 @@ impl WorkerPool {
         Ok(Self {
             rt,
             search_client,
-            account_clients: StdMutex::new(None),
+            account_clients: Arc::new(StdMutex::new(None)),
             latest_search_gen: Arc::new(AtomicU64::new(0)),
             latest_account_gen: Arc::new(AtomicU64::new(0)),
             search_task: StdMutex::new(None),
@@ -695,6 +698,45 @@ impl WorkerPool {
                 ));
             }
         });
+    }
+
+    /// Serves the control socket on this pool's runtime. Adds use whatever account is connected
+    /// when the request arrives.
+    pub fn spawn_control_server(
+        &self,
+        listener: std::os::unix::net::UnixListener,
+        snapshot: Arc<StdMutex<control::Snapshot>>,
+    ) {
+        let account_clients = Arc::clone(&self.account_clients);
+        let dispatch = Arc::clone(&self.dispatch);
+        let add: AddFn = Arc::new(move |playlist_id, video_id| {
+            let clients = account_clients
+                .lock()
+                .expect("account_clients lock poisoned")
+                .clone();
+            let dispatch = Arc::clone(&dispatch);
+            Box::pin(async move {
+                let Some(clients) = clients else {
+                    return Err(AddError::SignedOut);
+                };
+                match clients.youtube.add_video(&playlist_id, &video_id).await {
+                    Ok(AddVideoResult::Added(_) | AddVideoResult::ReconciledAdded { .. }) => {
+                        dispatch(RuntimeEvent::PlaylistEditedElsewhere { playlist_id });
+                        Ok(())
+                    }
+                    Ok(AddVideoResult::Unconfirmed { .. }) => Err(AddError::Unconfirmed),
+                    Err(err) => Err(match map_mutation_error(err) {
+                        None => AddError::SignedOut,
+                        Some(PlaylistMutationError::AuthExpired) => AddError::AuthExpired,
+                        Some(PlaylistMutationError::QuotaExceeded) => AddError::QuotaExceeded,
+                        Some(PlaylistMutationError::TimeoutAfterSubmit) => AddError::Unconfirmed,
+                        Some(PlaylistMutationError::Network) => AddError::Network,
+                        Some(PlaylistMutationError::Other(message)) => AddError::Other(message),
+                    }),
+                }
+            })
+        });
+        self.rt.spawn(control::serve(listener, snapshot, add));
     }
 
     pub fn shutdown(&self) {

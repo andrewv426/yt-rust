@@ -29,6 +29,7 @@ use url::Url;
 
 use crate::app::{
     AccountGeneration, AccountState, App, Effect, LoadGeneration, Message, PlaybackStatus,
+    SidebarSelection,
 };
 use crate::audio::engine::AudioPlayer;
 use crate::audio::jsc::JsChallengeSolver;
@@ -43,6 +44,7 @@ use oauth_config::{
     is_readonly_env, load_oauth_config, ConfigLoadError,
 };
 use workers::{RuntimeEvent, WorkerPool};
+use crate::control::{self, Snapshot};
 
 thread_local! {
     static MAIN_CONTROLLER: RefCell<Option<Weak<RuntimeController>>> = const { RefCell::new(None) };
@@ -163,6 +165,9 @@ struct RuntimeController {
     dispatcher: Retained<MainDispatcher>,
     pending_messages: RefCell<VecDeque<Message>>,
     is_draining: Cell<bool>,
+    /// What the control socket answers from, refreshed after every update.
+    control_snapshot: std::sync::Arc<StdMutex<Snapshot>>,
+    control_socket: RefCell<Option<PathBuf>>,
     #[cfg(debug_assertions)]
     selftest_active: bool,
 }
@@ -184,6 +189,13 @@ impl RuntimeController {
                 };
                 if can_restore {
                     self.dispatch(Message::RestoreSession { channel_name });
+                }
+            }
+            RuntimeEvent::PlaylistEditedElsewhere { playlist_id } => {
+                let showing = self.app.borrow().sidebar_selection
+                    == SidebarSelection::Playlist(playlist_id);
+                if showing {
+                    self.dispatch(Message::Reload);
                 }
             }
             RuntimeEvent::StartupRestoreAuthExpired => {
@@ -239,6 +251,10 @@ impl RuntimeController {
                 self.ui.render_progress(&self.app.borrow());
             } else {
                 self.ui.render(&self.app.borrow());
+                *self
+                    .control_snapshot
+                    .lock()
+                    .expect("control snapshot lock poisoned") = Snapshot::of(&self.app.borrow());
             }
             if self.pending_messages.borrow().is_empty() {
                 break;
@@ -522,7 +538,28 @@ impl RuntimeController {
         }
     }
 
+    /// Lets other apps on this Mac (Notched) save the playing song to a playlist. Without the
+    /// socket yt-rust works as before, so a failure is only logged.
+    fn start_control_socket(&self) {
+        let Some(path) = oauth_config::default_google_client_dir()
+            .map(|dir| dir.join(control::SOCKET_FILENAME))
+        else {
+            return;
+        };
+        match control::bind(&path) {
+            Ok(listener) => {
+                self.workers
+                    .spawn_control_server(listener, std::sync::Arc::clone(&self.control_snapshot));
+                *self.control_socket.borrow_mut() = Some(path);
+            }
+            Err(err) => eprintln!("yt-rust control socket at {}: {err}", path.display()),
+        }
+    }
+
     fn shutdown(&self) {
+        if let Some(path) = self.control_socket.borrow_mut().take() {
+            let _ = std::fs::remove_file(path);
+        }
         self.workers.shutdown();
         self.player.shutdown();
     }
@@ -643,6 +680,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         dispatcher,
         pending_messages: RefCell::new(VecDeque::new()),
         is_draining: Cell::new(false),
+        control_snapshot: std::sync::Arc::new(StdMutex::new(Snapshot::default())),
+        control_socket: RefCell::new(None),
         #[cfg(debug_assertions)]
         selftest_active,
     });
@@ -661,11 +700,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if selftest_active {
         crate::macos::selftest::start(mtm, controller.ui.window());
     } else {
+        controller.start_control_socket();
         controller.start_initial_auth_restore();
     }
 
     #[cfg(not(debug_assertions))]
-    controller.start_initial_auth_restore();
+    {
+        controller.start_control_socket();
+        controller.start_initial_auth_restore();
+    }
 
     // keychain lookups stay off the main thread
     {
