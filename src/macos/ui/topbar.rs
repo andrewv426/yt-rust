@@ -567,7 +567,7 @@ impl TopBar {
             self.signing_spinner
                 .setFrame(NSRect::new(NSPoint::new(10.0, 8.0), NSSize::new(16.0, 16.0)));
             self.signing_label
-                .setFrame(NSRect::new(NSPoint::new(32.0, 7.0), NSSize::new(138.0, 18.0)));
+                .setFrame(NSRect::new(NSPoint::new(32.0, 8.0), NSSize::new(138.0, 16.0)));
             self.cancel_signin_btn
                 .setFrame(NSRect::new(NSPoint::new(cancel_x, 16.0), NSSize::new(cancel_w, 32.0)));
         } else {
@@ -592,8 +592,8 @@ impl TopBar {
         self.search_icon
             .setFrame(NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(20.0, 20.0)));
         self.search_field.setFrame(NSRect::new(
-            NSPoint::new(44.0, 13.0),
-            NSSize::new((pill_w - 58.0).max(80.0), 22.0),
+            NSPoint::new(44.0, 15.0),
+            NSSize::new((pill_w - 58.0).max(80.0), 18.0),
         ));
     }
 

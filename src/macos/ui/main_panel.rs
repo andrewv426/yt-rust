@@ -11,7 +11,7 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu,
     NSMenuItem, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
     NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
     NSUserInterfaceItemIdentification, NSView, NSViewBoundsDidChangeNotification, NSWorkspace,
 };
 use objc2_foundation::{
@@ -280,8 +280,8 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), layout] };
             let b = self.bounds();
             self.ivars().num_label.setFrame(NSRect::new(
-                NSPoint::new(0.0, (b.size.height - 17.0) * 0.5),
-                NSSize::new((b.size.width - 4.0).max(16.0), 17.0),
+                NSPoint::new(0.0, ((b.size.height - 16.0) * 0.5).round()),
+                NSSize::new((b.size.width - 4.0).max(16.0), 16.0),
             ));
             self.ivars().eq.setFrame(NSRect::new(
                 NSPoint::new((b.size.width - 16.0) * 0.5, (b.size.height - 16.0) * 0.5),
@@ -382,10 +382,10 @@ define_class!(
             let tw = (b.size.width - tx - 8.0).max(40.0);
             self.ivars()
                 .title
-                .setFrame(NSRect::new(NSPoint::new(tx, 9.0), NSSize::new(tw, 20.0)));
+                .setFrame(NSRect::new(NSPoint::new(tx, 10.0), NSSize::new(tw, 17.0)));
             self.ivars()
                 .subtitle
-                .setFrame(NSRect::new(NSPoint::new(tx, 30.0), NSSize::new(tw, 17.0)));
+                .setFrame(NSRect::new(NSPoint::new(tx, 29.0), NSSize::new(tw, 16.0)));
         }
     }
 );
@@ -445,8 +445,8 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), layout] };
             let b = self.bounds();
             self.ivars().label.setFrame(NSRect::new(
-                NSPoint::new(4.0, 19.0),
-                NSSize::new((b.size.width - 8.0).max(20.0), 18.0),
+                NSPoint::new(4.0, ((b.size.height - 16.0) * 0.5).round()),
+                NSSize::new((b.size.width - 8.0).max(20.0), 16.0),
             ));
         }
     }
@@ -494,8 +494,8 @@ define_class!(
                 NSSize::new(28.0, 28.0),
             ));
             self.ivars().duration_label.setFrame(NSRect::new(
-                NSPoint::new(32.0, 19.0),
-                NSSize::new((b.size.width - 42.0).max(32.0), 18.0),
+                NSPoint::new(32.0, ((b.size.height - 16.0) * 0.5).round()),
+                NSSize::new((b.size.width - 42.0).max(32.0), 16.0),
             ));
             self.ivars().spinner.setFrame(NSRect::new(
                 NSPoint::new((b.size.width - 26.0).max(34.0), 20.0),
@@ -892,6 +892,7 @@ impl TrackTableView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TrackTableIvars::default());
         let tv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        tv.setStyle(NSTableViewStyle::Plain);
         tv.setHeaderView(None);
         tv.setBackgroundColor(&NSColor::clearColor());
         tv.setIntercellSpacing(NSSize::new(0.0, 2.0));
@@ -1858,18 +1859,19 @@ impl MainPanel {
             let action_w = if self.has_banner_action.get() { 96.0 } else { 0.0 };
             let text_w = (inner_w - 40.0 - 32.0 - action_w - 12.0).max(80.0);
             let bsz = self.banner_label.sizeThatFits(NSSize::new(text_w, 100.0));
-            let bh = (bsz.height + 20.0).max(44.0);
+            let text_h = bsz.height.ceil();
+            let bh = (text_h + 20.0).max(44.0);
             self.banner_view.setFrame(NSRect::new(
                 NSPoint::new(pad_x, y),
                 NSSize::new(inner_w, bh),
             ));
             self.banner_icon.setFrame(NSRect::new(
-                NSPoint::new(12.0, (bh - 18.0) * 0.5),
-                NSSize::new(18.0, 18.0),
+                NSPoint::new(11.0, ((bh - 20.0) * 0.5).round()),
+                NSSize::new(20.0, 20.0),
             ));
             self.banner_label.setFrame(NSRect::new(
-                NSPoint::new(38.0, (bh - bsz.height) * 0.5),
-                NSSize::new(text_w, bsz.height),
+                NSPoint::new(38.0, ((bh - text_h) * 0.5).round()),
+                NSSize::new(text_w, text_h),
             ));
             if self.has_banner_action.get() {
                 self.banner_action_btn.setFrame(NSRect::new(
@@ -1910,7 +1912,7 @@ impl MainPanel {
                     .sizeThatFits(NSSize::new(meta_w, 120.0));
                 let bottom_y = 6.0 + art_sz;
                 let max_th = (bottom_y - 22.0 - 24.0).max(36.0);
-                let th = title_sz.height.min(max_th).max(36.0);
+                let th = title_sz.height.ceil().min(max_th).max(36.0);
                 self.playlist_summary_label.setFrame(NSRect::new(
                     NSPoint::new(meta_x, bottom_y - 18.0),
                     NSSize::new(meta_w, 18.0),
@@ -1958,29 +1960,28 @@ impl MainPanel {
                 NSPoint::new(pad_x, y),
                 NSSize::new(inner_w, col_hdr_h),
             ));
+            let hdr_y = ((col_hdr_h - 15.0) * 0.5).round();
+            let (title_col_w, album_col_w) = track_flex_column_widths(inner_w + 4.0, hide_album);
             self.col_hdr_num
-                .setFrame(NSRect::new(NSPoint::new(0.0, 7.0), NSSize::new(36.0, 16.0)));
-            let clock_x = inner_w - 28.0;
+                .setFrame(NSRect::new(NSPoint::new(0.0, hdr_y), NSSize::new(32.0, 15.0)));
+            let clock_x = inner_w - 24.0;
             self.col_hdr_clock.setFrame(NSRect::new(
-                NSPoint::new(clock_x, 8.0),
-                NSSize::new(14.0, 14.0),
+                NSPoint::new(clock_x, ((col_hdr_h - 16.0) * 0.5).round()),
+                NSSize::new(16.0, 16.0),
             ));
-            let rem_w = (inner_w - 48.0 - 96.0).max(120.0);
             if hide_album {
                 self.col_hdr_title.setFrame(NSRect::new(
-                    NSPoint::new(50.0, 7.0),
-                    NSSize::new(rem_w, 16.0),
+                    NSPoint::new(38.0, hdr_y),
+                    NSSize::new(title_col_w, 15.0),
                 ));
             } else {
-                let title_w = (rem_w * 0.62).max(180.0);
-                let album_w = (rem_w - title_w - 8.0).max(80.0);
                 self.col_hdr_title.setFrame(NSRect::new(
-                    NSPoint::new(50.0, 7.0),
-                    NSSize::new(title_w, 16.0),
+                    NSPoint::new(38.0, hdr_y),
+                    NSSize::new(title_col_w - 4.0, 15.0),
                 ));
                 self.col_hdr_album.setFrame(NSRect::new(
-                    NSPoint::new(50.0 + title_w + 8.0, 7.0),
-                    NSSize::new(album_w, 16.0),
+                    NSPoint::new(40.0 + title_col_w, hdr_y),
+                    NSSize::new(album_col_w.min((inner_w - 40.0 - title_col_w - 30.0).max(40.0)), 15.0),
                 ));
             }
             self.col_hdr_divider.setFrame(NSRect::new(
@@ -2004,13 +2005,18 @@ impl MainPanel {
                     NSSize::new(inner_w, footer_h),
                 ));
                 if self.footer_failed.get() {
-                    let lbl_w = 136.0;
+                    let lbl_w = self
+                        .footer_error_label
+                        .sizeThatFits(NSSize::new((inner_w - 110.0).max(80.0), 24.0))
+                        .width
+                        .ceil()
+                        .clamp(80.0, (inner_w - 110.0).max(80.0));
                     let btn_w = 90.0;
                     let tot = lbl_w + 10.0 + btn_w;
-                    let sx = (inner_w - tot) * 0.5;
+                    let sx = ((inner_w - tot) * 0.5).round();
                     self.footer_error_label.setFrame(NSRect::new(
-                        NSPoint::new(sx, 12.0),
-                        NSSize::new(lbl_w, 18.0),
+                        NSPoint::new(sx, ((footer_h - 16.0) * 0.5).round()),
+                        NSSize::new(lbl_w, 16.0),
                     ));
                     self.footer_retry_btn.setFrame(NSRect::new(
                         NSPoint::new(sx + lbl_w + 10.0, 8.0),
@@ -2030,32 +2036,40 @@ impl MainPanel {
                 NSSize::new(inner_w, state_h),
             ));
             let max_tw = (inner_w - 40.0).min(420.0);
-            let tsz = self.state_title.sizeThatFits(NSSize::new(max_tw, 100.0));
-            let ssz = self
+            let th = self
+                .state_title
+                .sizeThatFits(NSSize::new(max_tw, 100.0))
+                .height
+                .ceil()
+                .max(28.0);
+            let sh = self
                 .state_subtitle
-                .sizeThatFits(NSSize::new(max_tw, 120.0));
+                .sizeThatFits(NSSize::new(max_tw, 120.0))
+                .height
+                .ceil()
+                .max(18.0);
             let has_btn = !self.state_action_btn.isHidden();
-            let block_h = 48.0 + 12.0 + tsz.height + 8.0 + ssz.height + if has_btn { 48.0 } else { 0.0 };
-            let mut cy = ((state_h - block_h) * 0.45).max(16.0);
+            let block_h = 52.0 + 12.0 + th + 6.0 + sh + if has_btn { 52.0 } else { 0.0 };
+            let mut cy = ((state_h - block_h) * 0.45).round().max(16.0);
             self.state_icon.setFrame(NSRect::new(
-                NSPoint::new((inner_w - 44.0) * 0.5, cy),
-                NSSize::new(44.0, 44.0),
+                NSPoint::new(((inner_w - 52.0) * 0.5).round(), cy),
+                NSSize::new(52.0, 52.0),
             ));
             self.state_spinner.setFrame(NSRect::new(
-                NSPoint::new((inner_w - 28.0) * 0.5, cy + 8.0),
+                NSPoint::new(((inner_w - 28.0) * 0.5).round(), cy + 12.0),
                 NSSize::new(28.0, 28.0),
             ));
-            cy += 52.0;
+            cy += 58.0;
             self.state_title.setFrame(NSRect::new(
                 NSPoint::new((inner_w - max_tw) * 0.5, cy),
-                NSSize::new(max_tw, tsz.height.max(28.0)),
+                NSSize::new(max_tw, th),
             ));
-            cy += tsz.height.max(28.0) + 6.0;
+            cy += th + 6.0;
             self.state_subtitle.setFrame(NSRect::new(
                 NSPoint::new((inner_w - max_tw) * 0.5, cy),
-                NSSize::new(max_tw, ssz.height.max(18.0)),
+                NSSize::new(max_tw, sh),
             ));
-            cy += ssz.height.max(18.0) + 18.0;
+            cy += sh + 18.0;
             if has_btn {
                 let bw = 112.0;
                 self.state_action_btn.setFrame(NSRect::new(
@@ -2070,37 +2084,26 @@ impl MainPanel {
             let tsz = self
                 .toast_label
                 .sizeThatFits(NSSize::new((w - 64.0).max(120.0), 40.0));
-            let tw = (tsz.width + 36.0).clamp(110.0, (w - 32.0).max(110.0));
+            let tw = (tsz.width.ceil() + 36.0).clamp(110.0, (w - 32.0).max(110.0));
             let th = 36.0;
             self.toast_view.setFrame(NSRect::new(
-                NSPoint::new((w - tw) * 0.5, (h - th - 16.0).max(8.0)),
+                NSPoint::new(((w - tw) * 0.5).round(), (h - th - 16.0).max(8.0)),
                 NSSize::new(tw, th),
             ));
             self.toast_label.setFrame(NSRect::new(
-                NSPoint::new(14.0, 8.0),
-                NSSize::new((tw - 28.0).max(40.0), 20.0),
+                NSPoint::new(14.0, ((th - 17.0) * 0.5).round()),
+                NSSize::new((tw - 28.0).max(40.0), 17.0),
             ));
         }
     }
 
     fn size_table_columns(&self, avail_w: f64, hide_album: bool) {
         let cols = self.table_view.tableColumns();
-        let fixed = 40.0 + 92.0 + 10.0;
-        let flex = (avail_w - fixed).max(180.0);
+        let (title_w, album_w) = track_flex_column_widths(avail_w, hide_album);
         for col in cols.iter() {
             match col.identifier().to_string().as_str() {
-                "title" => {
-                    if hide_album {
-                        col.setWidth(flex);
-                    } else {
-                        col.setWidth((flex * 0.62).max(180.0));
-                    }
-                }
-                "album" => {
-                    if !hide_album {
-                        col.setWidth((flex * 0.38).max(120.0));
-                    }
-                }
+                "title" => col.setWidth(title_w),
+                "album" if !hide_album => col.setWidth(album_w),
                 _ => {}
             }
         }
@@ -2329,9 +2332,10 @@ impl MainPanel {
                 *self.menu_target.ivars().target_playlist.borrow_mut() =
                     Some((pid.clone(), title.clone(), writable));
 
-                self.art_cache.bind_art(
+                self.art_cache.bind_art_sized(
                     &self.playlist_cover,
                     summary.and_then(|s| s.thumbnail_url.as_deref()),
+                    544,
                     ArtFallbackKind::Playlist,
                 );
                 self.playlist_title_label
@@ -2876,4 +2880,14 @@ fn build_song_menu_for_selection(
     menu.addItem(&yt);
 
     Some(menu)
+}
+
+fn track_flex_column_widths(avail_w: f64, hide_album: bool) -> (f64, f64) {
+    let fixed = 40.0 + 92.0 + 10.0;
+    let flex = (avail_w - fixed).max(180.0);
+    if hide_album {
+        (flex, 0.0)
+    } else {
+        ((flex * 0.62).max(180.0), (flex * 0.38).max(120.0))
+    }
 }
