@@ -92,6 +92,14 @@ impl WorkerPool {
             .is_some()
     }
 
+    pub fn clone_session(&self) -> Option<Arc<Session>> {
+        self.account_clients
+            .lock()
+            .expect("account_clients lock poisoned")
+            .as_ref()
+            .map(|clients| Arc::clone(&clients.session))
+    }
+
     pub fn sync_generations(&self, search_gen: SearchGeneration, account_gen: AccountGeneration) {
         let prev_search = self.latest_search_gen.swap(search_gen.0, Ordering::SeqCst);
         if prev_search != search_gen.0 {

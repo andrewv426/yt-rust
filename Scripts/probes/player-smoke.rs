@@ -9,7 +9,7 @@ use std::{
 use yt_rust::{
     audio::{
         PlayerCommand, PlayerError, PlayerEvent, PlayerGeneration, engine::AudioPlayer,
-        resolver::StreamResolver, session::WebMusicSession,
+        resolver::{AudioAuth, StreamResolver},
     },
     auth::{CredentialStore, KeychainStore},
     model::VideoId,
@@ -59,7 +59,7 @@ fn run_checks(tally: &mut Tally) -> Result<(), Box<dyn Error>> {
     let http = reqwest::Client::new();
     let resolver = Arc::new(StreamResolver::new(
         http.clone(),
-        Arc::new(WebMusicSession::new_memory()),
+        AudioAuth::new(),
         std::env::temp_dir().join("yt-rust-probe-ejs"),
     ));
     let player = AudioPlayer::new(

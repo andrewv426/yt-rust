@@ -2,7 +2,6 @@ pub mod decoder;
 pub mod engine;
 pub mod jsc;
 pub mod resolver;
-pub mod session;
 pub mod stream;
 
 use crate::model::VideoId;

@@ -1,26 +1,110 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
-use super::jsc::JsChallengeSolver;
-use super::session::WebMusicSession;
+use super::jsc::{JsChallengeSolver, PreparedPlayer};
 use super::{AudioCodec, ResolvedStream, StreamQuality};
+use crate::auth::Session;
 use crate::model::VideoId;
 
-const MUSIC_ORIGIN: &str = "https://music.youtube.com";
-const WEB_REMIX_VERSION: &str = "1.20261130.07.00";
+const YT_ORIGIN: &str = "https://www.youtube.com";
 const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const TV_COBALT_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+const TV_SAMSUNG_UA: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const VISITOR_TTL: Duration = Duration::from_secs(6 * 3600);
 
 // premium itags first: 774 opus ~256k and 141 aac 256k only show up for premium sessions
 const PREMIUM_ITAGS: [u32; 4] = [774, 141, 251, 140];
 const ANON_ITAGS: [u32; 2] = [251, 140];
+
+/// Shared handle to the active Google OAuth `Session` used for signed-in stream resolution.
+/// Updated on the main thread when the account connects or disconnects.
+#[derive(Clone, Default)]
+pub struct AudioAuth {
+    session: Arc<StdMutex<Option<Arc<Session>>>>,
+}
+
+impl AudioAuth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_session(session: Arc<Session>) -> Self {
+        Self {
+            session: Arc::new(StdMutex::new(Some(session))),
+        }
+    }
+
+    /// Replaces the stored session and returns `true` if a new active session was installed.
+    pub fn sync_session(&self, next: Option<Arc<Session>>) -> bool {
+        let mut guard = self.session.lock().expect("audio auth lock poisoned");
+        let newly_connected = match (guard.as_ref(), next.as_ref()) {
+            (Some(prev), Some(curr)) => !Arc::ptr_eq(prev, curr),
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        *guard = next;
+        newly_connected
+    }
+
+    pub fn session(&self) -> Option<Arc<Session>> {
+        self.session
+            .lock()
+            .expect("audio auth lock poisoned")
+            .clone()
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.session
+            .lock()
+            .expect("audio auth lock poisoned")
+            .is_some()
+    }
+}
+
+struct SignedInClient {
+    label: &'static str,
+    name: &'static str,
+    id: u32,
+    version: &'static str,
+    user_agent: &'static str,
+    extra: fn() -> Value,
+}
+
+// TVHTML5 accepts Google OAuth Bearer tokens from the same Desktop OAuth grant used for
+// playlists and returns Premium 256 kbps audio (774 Opus / 141 AAC) with an 8-digit *tcl STS.
+const SIGNED_IN_CLIENTS: [SignedInClient; 2] = [
+    SignedInClient {
+        label: "TVHTML5",
+        name: "TVHTML5",
+        id: 7,
+        version: "5.20260707",
+        user_agent: TV_COBALT_UA,
+        extra: || json!({"userAgent": TV_COBALT_UA}),
+    },
+    SignedInClient {
+        label: "TVHTML5_SAMSUNG",
+        name: "TVHTML5",
+        id: 7,
+        version: "5.20260707",
+        user_agent: TV_SAMSUNG_UA,
+        extra: || {
+            json!({
+                "deviceMake": "Samsung",
+                "deviceModel": "UKS9800",
+                "osName": "Tizen",
+                "osVersion": "2.4.0",
+                "userAgent": TV_SAMSUNG_UA,
+            })
+        },
+    },
+];
 
 struct AnonClient {
     name: &'static str,
@@ -76,23 +160,23 @@ pub struct AudioFormat {
 
 pub struct StreamResolver {
     http: Client,
-    session: Arc<WebMusicSession>,
+    auth: AudioAuth,
     jsc: JsChallengeSolver,
     visitor: AsyncMutex<Option<(String, Instant)>>,
 }
 
 impl StreamResolver {
-    pub fn new(http: Client, session: Arc<WebMusicSession>, cache_dir: PathBuf) -> Self {
+    pub fn new(http: Client, auth: AudioAuth, cache_dir: PathBuf) -> Self {
         Self {
             http,
-            session,
+            auth,
             jsc: JsChallengeSolver::new(cache_dir),
             visitor: AsyncMutex::new(None),
         }
     }
 
     pub async fn warm_up(&self) {
-        if !self.session.has_session() {
+        if !self.auth.has_session() {
             return;
         }
         if let Err(err) = self.jsc.prepare_player(&self.http).await {
@@ -101,8 +185,8 @@ impl StreamResolver {
     }
 
     pub async fn resolve(&self, video_id: &VideoId) -> Result<ResolvedStream, String> {
-        if self.session.has_session() {
-            match self.resolve_signed_in(video_id).await {
+        if let Some(session) = self.auth.session() {
+            match self.resolve_signed_in(&session, video_id).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => eprintln!("yt-rust: signed-in stream for {} failed, using anonymous: {err}", video_id.0),
             }
@@ -110,41 +194,73 @@ impl StreamResolver {
         self.resolve_anonymous(video_id).await
     }
 
-    async fn resolve_signed_in(&self, video_id: &VideoId) -> Result<ResolvedStream, String> {
-        let (cookies, auth) = self
-            .session
-            .auth_headers(MUSIC_ORIGIN)
-            .ok_or("no YouTube session cookies")?;
+    async fn resolve_signed_in(
+        &self,
+        session: &Session,
+        video_id: &VideoId,
+    ) -> Result<ResolvedStream, String> {
+        let mut token = session
+            .access_token()
+            .await
+            .map_err(|e| format!("OAuth access token: {e}"))?;
         let player = self.jsc.prepare_player(&self.http).await?;
+
+        let mut last_err = String::from("no signed-in client succeeded");
+        for client in &SIGNED_IN_CLIENTS {
+            match self
+                .try_signed_in_client(client, session, &mut token, &player, video_id)
+                .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    eprintln!("yt-rust: {} signed-in client for {}: {err}", client.label, video_id.0);
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn try_signed_in_client(
+        &self,
+        client: &SignedInClient,
+        session: &Session,
+        token: &mut crate::auth::AccessToken,
+        player: &PreparedPlayer,
+        video_id: &VideoId,
+    ) -> Result<ResolvedStream, String> {
+        let mut ctx = (client.extra)();
+        ctx["clientName"] = json!(client.name);
+        ctx["clientVersion"] = json!(client.version);
+        ctx["hl"] = json!("en");
+        ctx["gl"] = json!("US");
         let body = json!({
             "videoId": video_id.0,
             "contentCheckOk": true,
             "racyCheckOk": true,
-            "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": WEB_REMIX_VERSION, "hl": "en", "gl": "US"}},
-            "playbackContext": {"contentPlaybackContext": {"signatureTimestamp": player.sts}},
+            "context": { "client": ctx },
+            "playbackContext": { "contentPlaybackContext": { "signatureTimestamp": player.sts } },
         });
-        let resp: Value = self
-            .http
-            .post(format!("{MUSIC_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
-            .timeout(REQUEST_TIMEOUT)
-            .header("User-Agent", SAFARI_UA)
-            .header("Origin", MUSIC_ORIGIN)
-            .header("X-Origin", MUSIC_ORIGIN)
-            .header("X-Goog-AuthUser", "0")
-            .header("X-YouTube-Client-Name", "67")
-            .header("X-YouTube-Client-Version", WEB_REMIX_VERSION)
-            .header("Cookie", cookies)
-            .header("Authorization", auth)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("WEB_REMIX player request: {e}"))?
+
+        let mut resp = self.send_signed_in_player(client, token.as_str(), &body).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            *token = session
+                .refresh_after_unauthorized(token)
+                .await
+                .map_err(|e| format!("OAuth refresh after 401: {e}"))?;
+            resp = self.send_signed_in_player(client, token.as_str(), &body).await?;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("{} player HTTP {}", client.label, resp.status()));
+        }
+
+        let payload: Value = resp
             .json()
             .await
-            .map_err(|e| format!("WEB_REMIX player body: {e}"))?;
-
-        let formats = parse_player_response(&resp)?;
-        let format = pick_format(&formats, &PREMIUM_ITAGS).ok_or("no audio format in WEB_REMIX response")?;
+            .map_err(|e| format!("{} player body: {e}", client.label))?;
+        let formats = parse_player_response(&payload)?;
+        let format = pick_format(&formats, &PREMIUM_ITAGS)
+            .ok_or_else(|| format!("no audio format in {} response", client.label))?;
 
         let (base, sp, s) = match (&format.url, &format.signature_cipher) {
             (Some(url), _) => (url.clone(), None, None),
@@ -155,11 +271,32 @@ impl StreamResolver {
             (None, None) => return Err("format has neither url nor signatureCipher".to_owned()),
         };
         let n = n_param(&base);
-        let solved = self.jsc.solve(&player, n, s).await?;
+        let solved = self.jsc.solve(player, n, s).await?;
         let url = apply_challenges(&base, sp.as_deref(), solved.sig.as_deref(), solved.n.as_deref())?;
 
-        self.probe(&url, SAFARI_UA, format.content_length).await?;
-        Ok(to_resolved(format, url, SAFARI_UA, true))
+        self.probe(&url, client.user_agent, format.content_length).await?;
+        Ok(to_resolved(format, url, client.user_agent, true))
+    }
+
+    async fn send_signed_in_player(
+        &self,
+        client: &SignedInClient,
+        access_token: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        self.http
+            .post(format!("{YT_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
+            .timeout(REQUEST_TIMEOUT)
+            .header("User-Agent", client.user_agent)
+            .header("Origin", YT_ORIGIN)
+            .header("X-Origin", YT_ORIGIN)
+            .header("X-YouTube-Client-Name", client.id.to_string())
+            .header("X-YouTube-Client-Version", client.version)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("{} player request: {e}", client.label))
     }
 
     // anonymous requests without a visitor id get "confirm you're not a bot" on some videos
@@ -475,6 +612,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn audio_auth_sync_reports_only_new_sessions() {
+        use crate::auth::{MemoryCredentialStore, OAuthClientConfig};
+
+        let auth = AudioAuth::new();
+        assert!(!auth.has_session());
+        assert!(!auth.sync_session(None));
+
+        let s1 = Arc::new(Session::with_store(
+            OAuthClientConfig::new("client-1"),
+            Arc::new(MemoryCredentialStore::new()),
+        ));
+        assert!(auth.sync_session(Some(Arc::clone(&s1))));
+        assert!(auth.has_session());
+        assert!(!auth.sync_session(Some(Arc::clone(&s1))));
+
+        let s2 = Arc::new(Session::with_store(
+            OAuthClientConfig::new("client-2"),
+            Arc::new(MemoryCredentialStore::new()),
+        ));
+        assert!(auth.sync_session(Some(s2)));
+        assert!(!auth.sync_session(None));
+        assert!(!auth.has_session());
+    }
+
     // hits youtube; run with `cargo test -- --ignored live_` on a networked machine
     #[test]
     #[ignore]
@@ -482,7 +644,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let resolver = StreamResolver::new(
             Client::new(),
-            Arc::new(WebMusicSession::new_memory()),
+            AudioAuth::new(),
             std::env::temp_dir().join("yt-rust-ejs-test"),
         );
         let stream = rt
