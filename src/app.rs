@@ -235,6 +235,15 @@ pub enum PlayerNotice {
     Unplayable { video_id: VideoId, message: String },
 }
 
+/// youtube music web session used for premium-quality streams; separate from the
+/// google oauth grant that reads playlists
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PremiumAudioState {
+    SignedOut,
+    SigningIn,
+    SignedIn,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
     pub column_visible: bool,
@@ -469,6 +478,13 @@ pub enum Message {
         message: String,
     },
 
+    // Premium audio session
+    TogglePremiumAudio,
+    PremiumSessionRestored,
+    PremiumSignInCompleted,
+    PremiumSignInCancelled,
+    PremiumSignInFailed(String),
+
     // Banner
     DismissBanner,
 }
@@ -538,6 +554,10 @@ pub enum Effect {
     SetPlayerVolume(f64),
     OpenExternalUrl(String),
 
+    // Premium audio session
+    OpenPremiumSignIn,
+    ClearPremiumSession,
+
     // Accessibility
     Announce(String),
 }
@@ -565,6 +585,7 @@ pub struct App {
     pub new_playlist_sheet: Option<NewPlaylistSheetState>,
     pub queue: Queue,
     pub player: PlayerState,
+    pub premium_audio: PremiumAudioState,
     pub banner: Option<Banner>,
 
     playlist_playback: Option<PlaylistPlayback>,
@@ -595,6 +616,7 @@ impl App {
             new_playlist_sheet: None,
             queue: Queue::new(),
             player: PlayerState::default(),
+            premium_audio: PremiumAudioState::SignedOut,
             banner: None,
             playlist_playback: None,
             next_mutation_id: 1,
@@ -1748,6 +1770,48 @@ impl App {
                 }
             }
 
+            Message::TogglePremiumAudio => match self.premium_audio {
+                PremiumAudioState::SignedOut => {
+                    self.premium_audio = PremiumAudioState::SigningIn;
+                    effects.push(Effect::OpenPremiumSignIn);
+                }
+                PremiumAudioState::SigningIn => {}
+                PremiumAudioState::SignedIn => {
+                    self.premium_audio = PremiumAudioState::SignedOut;
+                    effects.push(Effect::ClearPremiumSession);
+                    effects.push(Effect::Announce(
+                        "Signed out of YouTube Music. Songs play at standard quality.".to_string(),
+                    ));
+                }
+            },
+
+            Message::PremiumSessionRestored => {
+                if self.premium_audio == PremiumAudioState::SignedOut {
+                    self.premium_audio = PremiumAudioState::SignedIn;
+                }
+            }
+
+            Message::PremiumSignInCompleted => {
+                self.premium_audio = PremiumAudioState::SignedIn;
+                self.set_banner(
+                    BannerKind::Info,
+                    "Signed in to YouTube Music. Premium accounts stream at 256 kbps from the next song."
+                        .to_string(),
+                    None,
+                );
+            }
+
+            Message::PremiumSignInCancelled => {
+                if self.premium_audio == PremiumAudioState::SigningIn {
+                    self.premium_audio = PremiumAudioState::SignedOut;
+                }
+            }
+
+            Message::PremiumSignInFailed(message) => {
+                self.premium_audio = PremiumAudioState::SignedOut;
+                self.set_banner(BannerKind::Error, message, None);
+            }
+
             Message::DismissBanner => {
                 if let Some(Banner {
                     action: Some(BannerAction::RetryPlaylistMutation { playlist_id }),
@@ -2095,6 +2159,27 @@ mod tests {
         assert_eq!(app.player.stream_label, None);
         app.update(Message::PlayerStreamResolved { load_gen: first, label: "stale".into() });
         assert_eq!(app.player.stream_label, None);
+    }
+
+    #[test]
+    fn premium_audio_menu_signs_in_then_out() {
+        let mut app = App::new(true);
+        assert_eq!(app.update(Message::TogglePremiumAudio), vec![Effect::OpenPremiumSignIn]);
+        assert_eq!(app.premium_audio, PremiumAudioState::SigningIn);
+        // a second click while the sign-in window is open does nothing
+        assert!(app.update(Message::TogglePremiumAudio).is_empty());
+
+        app.update(Message::PremiumSignInCancelled);
+        assert_eq!(app.premium_audio, PremiumAudioState::SignedOut);
+
+        app.update(Message::TogglePremiumAudio);
+        app.update(Message::PremiumSignInCompleted);
+        assert_eq!(app.premium_audio, PremiumAudioState::SignedIn);
+        assert!(app.banner.is_some());
+
+        let eff = app.update(Message::TogglePremiumAudio);
+        assert_eq!(eff[0], Effect::ClearPremiumSession);
+        assert_eq!(app.premium_audio, PremiumAudioState::SignedOut);
     }
 
     fn song(id: &str, title: &str) -> Song {

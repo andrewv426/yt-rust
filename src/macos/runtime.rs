@@ -35,6 +35,7 @@ use crate::audio::jsc::JsChallengeSolver;
 use crate::audio::resolver::StreamResolver;
 use crate::audio::session::WebMusicSession;
 use crate::audio::{ObservedPlaybackState, PlayerCommand, PlayerError, PlayerEvent, PlayerGeneration};
+use crate::macos::premium_signin::{PremiumSignIn, PremiumSignInOutcome};
 use crate::macos::ui::Ui;
 
 use oauth_config::{
@@ -154,6 +155,8 @@ struct RuntimeController {
     mtm: MainThreadMarker,
     app: RefCell<App>,
     player: AudioPlayer,
+    premium_session: Arc<WebMusicSession>,
+    premium_signin: RefCell<Option<PremiumSignIn>>,
     ui: Ui,
     workers: WorkerPool,
     #[cfg(debug_assertions)]
@@ -351,7 +354,41 @@ impl RuntimeController {
             Effect::Announce(text) => {
                 self.announce_accessibility(&text);
             }
+            Effect::OpenPremiumSignIn => self.open_premium_sign_in(),
+            Effect::ClearPremiumSession => {
+                if let Err(err) = self.premium_session.clear() {
+                    eprintln!("yt-rust: clearing YouTube Music cookies failed: {err}");
+                }
+            }
         }
+    }
+
+    fn open_premium_sign_in(&self) {
+        let mut slot = self.premium_signin.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            existing.focus();
+            return;
+        }
+        let session = Arc::clone(&self.premium_session);
+        *slot = Some(PremiumSignIn::open(self.mtm, move |outcome| {
+            let msg = match outcome {
+                PremiumSignInOutcome::Cookies(header) => match session.save_cookie_header(&header) {
+                    Ok(()) => Message::PremiumSignInCompleted,
+                    Err(err) => Message::PremiumSignInFailed(format!(
+                        "Couldn’t save the YouTube Music sign-in: {err}"
+                    )),
+                },
+                PremiumSignInOutcome::Cancelled => Message::PremiumSignInCancelled,
+            };
+            let ctrl = MAIN_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+            if let Some(ctrl) = ctrl {
+                ctrl.premium_signin.borrow_mut().take();
+                if matches!(msg, Message::PremiumSignInCompleted) {
+                    ctrl.player.warm_up();
+                }
+                ctrl.dispatch(msg);
+            }
+        }));
     }
 
     fn start_initial_auth_restore(&self) {
@@ -575,10 +612,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui_dispatcher.post(RuntimeEvent::AppMessage(message));
     });
 
+    let premium_session = Arc::new(WebMusicSession::new_keychain());
     let http = reqwest::Client::new();
     let resolver = Arc::new(StreamResolver::new(
         http.clone(),
-        Arc::new(WebMusicSession::new_keychain()),
+        Arc::clone(&premium_session),
         JsChallengeSolver::default_cache_dir(),
     ));
     let player_dispatcher = dispatcher.clone();
@@ -591,11 +629,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let ui = Ui::new(mtm, Rc::clone(&send));
+    let premium_dispatcher = dispatcher.clone();
 
     let controller = Rc::new(RuntimeController {
         mtm,
         app: RefCell::new(App::new(write_enabled)),
         player,
+        premium_session: Arc::clone(&premium_session),
+        premium_signin: RefCell::new(None),
         ui,
         workers,
         #[cfg(debug_assertions)]
@@ -625,6 +666,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(not(debug_assertions))]
     controller.start_initial_auth_restore();
+
+    // keychain lookups stay off the main thread
+    {
+        let session = Arc::clone(&premium_session);
+        std::thread::spawn(move || {
+            if session.has_session() {
+                premium_dispatcher.post(RuntimeEvent::AppMessage(Message::PremiumSessionRestored));
+            }
+        });
+    }
 
     ns_app.run();
 

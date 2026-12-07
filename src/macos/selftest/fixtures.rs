@@ -453,6 +453,8 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
         | Effect::StopPlayer
         | Effect::SeekPlayer { .. }
         | Effect::SetPlayerVolume(_)
+        | Effect::OpenPremiumSignIn
+        | Effect::ClearPremiumSession
         | Effect::Announce(_) => None,
     }
 }

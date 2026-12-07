@@ -15,6 +15,8 @@ Rust owns the whole transport: play, pause, seek, volume, next, previous, shuffl
 
 The resolver probes a byte range in the middle of the file before accepting a URL, because googlevideo serves the first ~1 MB to clients it later rejects (`ANDROID_VR` 1.65 does this). Any signed-in failure falls back to the anonymous path, so a broken session lowers quality but never blocks playback. Client versions rot. When YouTube retires one, update `ANON_CLIENTS` or `WEB_REMIX_VERSION`.
 
+Two separate Google sign-ins exist. The OAuth grant reads and edits playlists through the YouTube Data API. The YouTube Music web session, captured from a sign-in window, only unlocks Premium audio. Either can be connected without the other.
+
 ## Two native designs
 
 | | Rust with AppKit bindings | SwiftUI shell with a Rust library |
@@ -49,6 +51,7 @@ Load the sidebar with `playlists.list(mine=true)` and the selected playlist with
 
 **Play a selection.** Double-clicking a row selects its queue entry and opens the Now Playing panel. The engine thread resolves a stream, opens a `BufferedHttpStream` that fetches 256 KB ranges with three workers (prioritizing the block the decoder is waiting on), and starts a decoder thread. The decoder demuxes with symphonia (MKV for WebM, ISO-MP4 for M4A), decodes Opus with `rusty-opus` and AAC with symphonia, and fills a 4-second PCM buffer. The rodio source never blocks the output callback. An empty buffer plays silence and reports Buffering. Loud masters are attenuated toward YouTube's `loudnessDb` target, and quiet ones are never boosted. Seeks clear the buffer and reposition the demuxer. Tag each load with a generation and accept its end event only once. Repeat-one applies on natural end, while explicit Next advances. Previous follows actual play history in shuffle mode. If no client can play a song, or the stream or output device fails, keep the row selected and offer Skip or Open on YouTube.
 
+**Unlock Premium audio.** "Sign In to YouTube Music for Premium Audio…" (in the app menu and the account menu) opens a window with a non-persistent WKWebView on Google sign-in, using a Safari user agent. When the view lands on music.youtube.com with a `SAPISID` cookie, the window closes. The `youtube.com` cookies are saved to the Keychain item `com.yt-rust.webmusic` and the view's data store is discarded. The player script is then preprocessed once per YouTube player version (about 1.5 s in JavaScriptCore) and cached under `~/Library/Application Support/yt-rust/ejs`. Signing out deletes the Keychain item.
 
 ## First build and performance checks
 
