@@ -242,10 +242,10 @@ impl QueueCellView {
         let tw = (w - tx - 8.0).max(40.0);
         self.ivars()
             .title
-            .setFrame(NSRect::new(NSPoint::new(tx, 5.0), NSSize::new(tw, 20.0)));
+            .setFrame(NSRect::new(NSPoint::new(tx, 6.0), NSSize::new(tw, 17.0)));
         self.ivars()
             .subtitle
-            .setFrame(NSRect::new(NSPoint::new(tx, 26.0), NSSize::new(tw, 17.0)));
+            .setFrame(NSRect::new(NSPoint::new(tx, 25.0), NSSize::new(tw, 16.0)));
     }
 }
 
@@ -1048,8 +1048,8 @@ impl NowPlayingPanel {
 
         // 1. Header (56 pt)
         self.header_title.setFrame(NSRect::new(
-            NSPoint::new(16.0, 17.0),
-            NSSize::new((w - 104.0).max(60.0), 22.0),
+            NSPoint::new(16.0, 19.0),
+            NSSize::new((w - 104.0).max(60.0), 19.0),
         ));
         self.more_btn
             .setFrame(NSRect::new(NSPoint::new(w - 84.0, 12.0), NSSize::new(32.0, 32.0)));
@@ -1110,7 +1110,7 @@ impl NowPlayingPanel {
                 NSSize::new(title_w, 20.0),
             ));
             self.add_btn.setFrame(NSRect::new(
-                NSPoint::new(content_w - 32.0, cy + 10.0),
+                NSPoint::new(content_w - 32.0, cy + 8.0),
                 NSSize::new(32.0, 32.0),
             ));
             cy += 58.0;
@@ -1166,7 +1166,7 @@ impl NowPlayingPanel {
                 NSSize::new(content_w, nh),
             ));
             self.notice_icon
-                .setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(20.0, 20.0)));
+                .setFrame(NSRect::new(NSPoint::new(11.0, 11.0), NSSize::new(22.0, 22.0)));
             cy += nh + 10.0;
         }
 
@@ -1183,8 +1183,8 @@ impl NowPlayingPanel {
             NSSize::new(content_w, qh),
         ));
         self.queue_header_label.setFrame(NSRect::new(
-            NSPoint::new(12.0, 12.0),
-            NSSize::new((content_w - 84.0).max(60.0), 22.0),
+            NSPoint::new(12.0, 14.0),
+            NSSize::new((content_w - 84.0).max(60.0), 19.0),
         ));
         self.queue_clear_btn.setFrame(NSRect::new(
             NSPoint::new(content_w - 64.0, 9.0),
@@ -1248,10 +1248,9 @@ impl NowPlayingPanel {
         if !show_placeholder {
             let url = app
                 .now_playing()
-                .and_then(|e| e.song.thumbnail_url.as_deref())
-                .map(large_artwork_url);
+                .and_then(|e| e.song.thumbnail_url.as_deref());
             self.art_cache
-                .bind_art(&self.artwork, url.as_deref(), ArtFallbackKind::Song);
+                .bind_art_sized(&self.artwork, url, 1088, ArtFallbackKind::Song);
         }
         match app.player.stream_label.as_deref() {
             Some(label) if !show_placeholder => {
@@ -1533,27 +1532,4 @@ fn build_queue_context_menu(
     menu.addItem(&yt);
 
     menu
-}
-
-/// youtube music art urls carry their size (`=w120-h120-...`); ask for one that fills the panel
-fn large_artwork_url(url: &str) -> String {
-    match url.rfind("=w") {
-        Some(i) if url.contains("googleusercontent.com") => format!("{}=w544-h544-l90-rj", &url[..i]),
-        _ => url.to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::large_artwork_url;
-
-    #[test]
-    fn upsizes_youtube_music_art_and_leaves_video_thumbnails() {
-        assert_eq!(
-            large_artwork_url("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"),
-            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
-        );
-        let video = "https://i.ytimg.com/vi/x/hqdefault.jpg";
-        assert_eq!(large_artwork_url(video), video);
-    }
 }

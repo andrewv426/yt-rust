@@ -764,7 +764,18 @@ define_class!(
                 let weight = unsafe { NSFontWeightSemibold };
                 if let Some(img) = symbol_with_color(sym, pt, weight, &fg) {
                     let sz = img.size();
-                    let dx = (bounds.size.width - sz.width) * 0.5;
+                    let optical_x = if sym == "play.fill"
+                        && matches!(
+                            style,
+                            ButtonStyle::SolidCircle
+                                | ButtonStyle::AccentCircle
+                                | ButtonStyle::RoundIcon
+                        ) {
+                        (bounds.size.width * 0.03).clamp(0.75, 1.5)
+                    } else {
+                        0.0
+                    };
+                    let dx = (bounds.size.width - sz.width) * 0.5 + optical_x;
                     let dy = (bounds.size.height - sz.height) * 0.5;
                     let rect = NSRect::new(NSPoint::new(dx, dy), sz);
                     unsafe {
@@ -791,13 +802,21 @@ define_class!(
                     let attrs = make_text_attrs(&font, &fg);
                     let measured: NSSize =
                         unsafe { msg_send![&*ns_text, sizeWithAttributes: &*attrs] };
-                    let x = ((bounds.size.width - measured.width) * 0.5).max(4.0);
-                    let y = ((bounds.size.height - measured.height) * 0.5).max(0.0);
+                    let y = if style == ButtonStyle::Avatar {
+                        (bounds.size.height * 0.5 - font.ascender() + font.capHeight() * 0.5)
+                            .round()
+                            .max(0.0)
+                    } else {
+                        ((bounds.size.height - measured.height) * 0.5)
+                            .round()
+                            .max(0.0)
+                    };
+                    let inset_x = if style == ButtonStyle::Avatar { 0.0 } else { 4.0 };
                     let draw_rect = NSRect::new(
-                        NSPoint::new(x, y),
+                        NSPoint::new(inset_x, y),
                         NSSize::new(
-                            (bounds.size.width - 8.0).max(0.0),
-                            measured.height,
+                            (bounds.size.width - inset_x * 2.0).max(0.0),
+                            measured.height.ceil(),
                         ),
                     );
                     let _: () = unsafe {
@@ -826,14 +845,24 @@ fn make_text_attrs(
     color: &NSColor,
 ) -> Retained<objc2_foundation::NSDictionary<objc2_foundation::NSAttributedStringKey, objc2::runtime::AnyObject>> {
     use objc2::runtime::AnyObject;
-    use objc2_app_kit::{NSFontAttributeName, NSForegroundColorAttributeName};
+    use objc2_app_kit::{
+        NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
+        NSParagraphStyleAttributeName,
+    };
     use objc2_foundation::NSDictionary;
+    let para = NSMutableParagraphStyle::new();
+    para.setAlignment(NSTextAlignment::Center);
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     unsafe {
-        let keys: [&objc2_foundation::NSAttributedStringKey; 2] =
-            [NSFontAttributeName, NSForegroundColorAttributeName];
+        let keys: [&objc2_foundation::NSAttributedStringKey; 3] = [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ];
         let font_obj: &AnyObject = &*(font as *const NSFont as *const AnyObject);
         let color_obj: &AnyObject = &*(color as *const NSColor as *const AnyObject);
-        let vals: [&AnyObject; 2] = [font_obj, color_obj];
+        let para_obj: &AnyObject = &*(&*para as *const NSMutableParagraphStyle as *const AnyObject);
+        let vals: [&AnyObject; 3] = [font_obj, color_obj, para_obj];
         NSDictionary::from_slices(&keys, &vals)
     }
 }
@@ -939,7 +968,7 @@ define_class!(
             if reduce_motion() {
                 if let Some(img) = symbol_with_color(
                     "speaker.wave.2.fill",
-                    13.0,
+                    11.0,
                     unsafe { NSFontWeightSemibold },
                     &accent,
                 ) {

@@ -274,10 +274,10 @@ impl LibraryCellView {
         let text_w = (trailing_x - text_x).max(40.0);
         self.ivars()
             .title
-            .setFrame(NSRect::new(NSPoint::new(text_x, 12.0), NSSize::new(text_w, 20.0)));
+            .setFrame(NSRect::new(NSPoint::new(text_x, 14.0), NSSize::new(text_w, 17.0)));
         self.ivars().subtitle.setFrame(NSRect::new(
-            NSPoint::new(text_x, 34.0),
-            NSSize::new(text_w, 17.0),
+            NSPoint::new(text_x, 33.0),
+            NSSize::new(text_w, 16.0),
         ));
     }
 }
@@ -688,8 +688,8 @@ impl LibraryPanel {
             self.toggle_btn
                 .setFrame(NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(32.0, 32.0)));
             self.title_label.setFrame(NSRect::new(
-                NSPoint::new(50.0, 18.0),
-                NSSize::new((w - 102.0).max(40.0), 22.0),
+                NSPoint::new(50.0, 19.0),
+                NSSize::new((w - 102.0).max(40.0), 19.0),
             ));
             self.new_btn.setFrame(NSRect::new(
                 NSPoint::new(w - 44.0, 12.0),
@@ -714,7 +714,7 @@ impl LibraryPanel {
                 NSSize::new(card_w - 28.0, 38.0),
             ));
             let title_sz = self.card_title.sizeThatFits(NSSize::new(card_w - 28.0, 200.0));
-            let title_h = title_sz.height.max(20.0);
+            let title_h = title_sz.height.ceil().max(20.0);
             self.card_title.setFrame(NSRect::new(
                 NSPoint::new(14.0, 14.0),
                 NSSize::new(card_w - 28.0, title_h),
@@ -723,7 +723,7 @@ impl LibraryPanel {
             let mut y = 14.0 + title_h + 6.0;
             if !self.card_body.isHidden() {
                 let body_sz = self.card_body.sizeThatFits(NSSize::new(card_w - 28.0, 200.0));
-                let bh = body_sz.height.max(18.0);
+                let bh = body_sz.height.ceil().max(18.0);
                 self.card_body.setFrame(NSRect::new(
                     NSPoint::new(14.0, y),
                     NSSize::new(card_w - 28.0, bh),

@@ -884,7 +884,7 @@ impl MainPanelModalHost {
         let mut y = 22.0;
 
         let tsz = self.title_label.sizeThatFits(NSSize::new(inner_w, 120.0));
-        let th = tsz.height.max(26.0);
+        let th = tsz.height.ceil().max(26.0);
         self.title_label
             .setFrame(NSRect::new(NSPoint::new(22.0, y), NSSize::new(inner_w, th)));
         y += th + 12.0;
@@ -896,8 +896,8 @@ impl MainPanelModalHost {
             self.name_box
                 .setFrame(NSRect::new(NSPoint::new(22.0, y), NSSize::new(inner_w, 40.0)));
             self.name_field.setFrame(NSRect::new(
-                NSPoint::new(10.0, 10.0),
-                NSSize::new((inner_w - 20.0).max(40.0), 20.0),
+                NSPoint::new(10.0, 12.0),
+                NSSize::new((inner_w - 20.0).max(40.0), 17.0),
             ));
             y += 40.0 + 12.0;
         }
@@ -906,21 +906,21 @@ impl MainPanelModalHost {
             self.privacy_box
                 .setFrame(NSRect::new(NSPoint::new(22.0, y), NSSize::new(inner_w, 48.0)));
             self.privacy_icon
-                .setFrame(NSRect::new(NSPoint::new(12.0, 16.0), NSSize::new(16.0, 16.0)));
+                .setFrame(NSRect::new(NSPoint::new(11.0, 15.0), NSSize::new(18.0, 18.0)));
             self.privacy_title.setFrame(NSRect::new(
                 NSPoint::new(36.0, 8.0),
                 NSSize::new((inner_w - 48.0).max(40.0), 16.0),
             ));
             self.privacy_sub.setFrame(NSRect::new(
                 NSPoint::new(36.0, 25.0),
-                NSSize::new((inner_w - 48.0).max(40.0), 15.0),
+                NSSize::new((inner_w - 48.0).max(40.0), 16.0),
             ));
             y += 48.0 + 10.0;
         }
 
         if !self.body_label.isHidden() {
             let bsz = self.body_label.sizeThatFits(NSSize::new(inner_w, 120.0));
-            let bh = bsz.height.max(20.0);
+            let bh = bsz.height.ceil().max(20.0);
             self.body_label
                 .setFrame(NSRect::new(NSPoint::new(22.0, y), NSSize::new(inner_w, bh)));
             y += bh + 12.0;
@@ -928,7 +928,7 @@ impl MainPanelModalHost {
 
         if !self.error_box.isHidden() {
             let esz = self.error_label.sizeThatFits(NSSize::new(inner_w - 20.0, 120.0));
-            let eh = (esz.height + 16.0).max(34.0);
+            let eh = (esz.height.ceil() + 16.0).max(34.0);
             self.error_box
                 .setFrame(NSRect::new(NSPoint::new(22.0, y), NSSize::new(inner_w, eh)));
             self.error_label.setFrame(NSRect::new(
@@ -1120,6 +1120,19 @@ define_class!(
         fn is_flipped(&self) -> bool {
             true
         }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            let b = self.bounds();
+            self.ivars()
+                .art
+                .setFrame(NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(28.0, 28.0)));
+            self.ivars().title.setFrame(NSRect::new(
+                NSPoint::new(44.0, ((b.size.height - 16.0) * 0.5).round()),
+                NSSize::new((b.size.width - 52.0).max(40.0), 16.0),
+            ));
+        }
     }
 );
 
@@ -1128,7 +1141,7 @@ impl PickerCellView {
         let art = ArtView::new(mtm, 4.0);
         art.setFrame(NSRect::new(NSPoint::new(8.0, 6.0), NSSize::new(28.0, 28.0)));
         let title = make_label(mtm, "", &font_medium(13.0), &color_text());
-        title.setFrame(NSRect::new(NSPoint::new(44.0, 11.0), NSSize::new(210.0, 18.0)));
+        title.setFrame(NSRect::new(NSPoint::new(44.0, 12.0), NSSize::new(210.0, 16.0)));
         let this = Self::alloc(mtm).set_ivars(PickerCellIvars {
             art: art.clone(),
             title: title.clone(),
@@ -1575,7 +1588,7 @@ impl AddToPlaylistPopover {
             mag.setImage(Some(&img));
         }
         mag.setAccessibilityElement(false);
-        mag.setFrame(NSRect::new(NSPoint::new(9.0, 9.0), NSSize::new(14.0, 14.0)));
+        mag.setFrame(NSRect::new(NSPoint::new(8.0, 8.0), NSSize::new(16.0, 16.0)));
 
         let filter_field = SheetTextField::new(mtm);
         filter_field.setBezeled(false);
@@ -1588,8 +1601,8 @@ impl AddToPlaylistPopover {
         filter_field.setAccessibilityIdentifier(Some(ns_string!("popover.addToPlaylist.search")));
         filter_field.setAccessibilityLabel(Some(ns_string!("Find a playlist")));
         filter_field.setFrame(NSRect::new(
-            NSPoint::new(28.0, 7.0),
-            NSSize::new(pop_w - 60.0, 18.0),
+            NSPoint::new(28.0, 8.0),
+            NSSize::new(pop_w - 60.0, 16.0),
         ));
         {
             let sb_weak = Weak::from_retained(&search_box);
@@ -1667,8 +1680,8 @@ impl AddToPlaylistPopover {
         );
         empty_label.setAlignment(NSTextAlignment::Center);
         empty_label.setFrame(NSRect::new(
-            NSPoint::new(14.0, 92.0 + (list_h - 18.0) * 0.5),
-            NSSize::new(pop_w - 28.0, 18.0),
+            NSPoint::new(14.0, 92.0 + ((list_h - 16.0) * 0.5).round()),
+            NSSize::new(pop_w - 28.0, 16.0),
         ));
         empty_label.setHidden(!writable_playlists.is_empty());
 
