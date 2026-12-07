@@ -11,6 +11,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSColor, NSCompositingOperation, NSFontWeightSemibold,
     NSGraphicsContext, NSImage, NSImageInterpolation, NSResponder, NSView,
+    NSViewLayerContentsRedrawPolicy,
 };
 use objc2_foundation::{
     NSData, NSError, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLResponse,
@@ -74,9 +75,22 @@ impl ArtCache {
     }
 
     pub fn bind_art(&self, view: &ArtView, url: Option<&str>, fallback: ArtFallbackKind) {
+        self.bind_art_sized(view, url, 240, fallback);
+    }
+
+    pub fn bind_art_sized(
+        &self,
+        view: &ArtView,
+        url: Option<&str>,
+        target_px: u32,
+        fallback: ArtFallbackKind,
+    ) {
         view.set_fallback(fallback);
-        let clean_url = url.map(str::trim).filter(|s| !s.is_empty());
-        let Some(url_str) = clean_url else {
+        let clean_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| artwork_url_for_px(u, target_px));
+        let Some(url_str) = clean_url.as_deref() else {
             view.set_represented_url(None);
             view.set_image(None);
             return;
@@ -309,6 +323,12 @@ define_class!(
             true
         }
 
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.setNeedsDisplay(true);
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             let bounds = self.bounds();
@@ -334,34 +354,7 @@ define_class!(
             if let Some(img) = self.ivars().image.borrow().as_ref() {
                 let sz = img.size();
                 if sz.width > 0.0 && sz.height > 0.0 {
-                    let is_landscape = sz.width > sz.height * 1.08;
-                    let draw_rect = if is_landscape {
-                        // Aspect-fit landscape video thumbnails on neutral tile so full frame stays visible
-                        let scale = (bounds.size.width / sz.width)
-                            .min(bounds.size.height / sz.height);
-                        let dw = sz.width * scale;
-                        let dh = sz.height * scale;
-                        NSRect::new(
-                            NSPoint::new(
-                                (bounds.size.width - dw) * 0.5,
-                                (bounds.size.height - dh) * 0.5,
-                            ),
-                            NSSize::new(dw, dh),
-                        )
-                    } else {
-                        // Aspect-fill square album art
-                        let scale = (bounds.size.width / sz.width)
-                            .max(bounds.size.height / sz.height);
-                        let dw = sz.width * scale;
-                        let dh = sz.height * scale;
-                        NSRect::new(
-                            NSPoint::new(
-                                (bounds.size.width - dw) * 0.5,
-                                (bounds.size.height - dh) * 0.5,
-                            ),
-                            NSSize::new(dw, dh),
-                        )
-                    };
+                    let draw_rect = aspect_fill_rect(bounds, sz);
                     unsafe {
                         img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
                             draw_rect,
@@ -416,6 +409,7 @@ impl ArtView {
         };
         view.ivars().corner_radius.set(corner_radius);
         view.setWantsLayer(true);
+        view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
         view.setAccessibilityElement(false);
         view
     }
@@ -461,5 +455,78 @@ impl ArtView {
             *self.ivars().image.borrow_mut() = img;
             self.setNeedsDisplay(true);
         }
+    }
+}
+
+pub fn aspect_fill_rect(bounds: NSRect, image_size: NSSize) -> NSRect {
+    let scale = (bounds.size.width / image_size.width).max(bounds.size.height / image_size.height);
+    let dw = image_size.width * scale;
+    let dh = image_size.height * scale;
+    NSRect::new(
+        NSPoint::new(
+            bounds.origin.x + (bounds.size.width - dw) * 0.5,
+            bounds.origin.y + (bounds.size.height - dh) * 0.5,
+        ),
+        NSSize::new(dw, dh),
+    )
+}
+
+/// Request a Retina-appropriate size for Google-hosted YouTube Music artwork (`=wN-hN-...` or `=sN-...`).
+pub fn artwork_url_for_px(url: &str, target_px: u32) -> String {
+    if !url.contains("googleusercontent.com") {
+        return url.to_owned();
+    }
+    if let Some(i) = url.rfind("=w") {
+        return format!("{}=w{target_px}-h{target_px}-l90-rj", &url[..i]);
+    }
+    if let Some(i) = url.rfind("=s") {
+        if url[i + 2..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return format!("{}=w{target_px}-h{target_px}-l90-rj", &url[..i]);
+        }
+    }
+    url.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fill_centers_landscape_and_portrait_to_cover_bounds() {
+        let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(160.0, 160.0));
+
+        let square = aspect_fill_rect(bounds, NSSize::new(544.0, 544.0));
+        assert!((square.origin.x).abs() < 1e-6);
+        assert!((square.origin.y).abs() < 1e-6);
+        assert!((square.size.width - 160.0).abs() < 1e-6);
+        assert!((square.size.height - 160.0).abs() < 1e-6);
+
+        // 16:9 thumbnail scales height to 160 and center-crops width
+        let wide = aspect_fill_rect(bounds, NSSize::new(320.0, 180.0));
+        assert!((wide.size.height - 160.0).abs() < 1e-6);
+        assert!(wide.size.width > 160.0);
+        assert!((wide.origin.x + wide.size.width * 0.5 - 80.0).abs() < 1e-6);
+        assert!((wide.origin.y).abs() < 1e-6);
+
+        // Portrait thumbnail scales width to 160 and center-crops height
+        let tall = aspect_fill_rect(bounds, NSSize::new(180.0, 320.0));
+        assert!((tall.size.width - 160.0).abs() < 1e-6);
+        assert!(tall.size.height > 160.0);
+        assert!((tall.origin.x).abs() < 1e-6);
+        assert!((tall.origin.y + tall.size.height * 0.5 - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rewrites_google_artwork_sizes_and_preserves_other_hosts() {
+        assert_eq!(
+            artwork_url_for_px("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj", 544),
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://yt3.googleusercontent.com/xyz=s120-c-k-c0x00ffffff-no-rj", 240),
+            "https://yt3.googleusercontent.com/xyz=w240-h240-l90-rj"
+        );
+        let yt = "https://i.ytimg.com/vi/x/mqdefault.jpg";
+        assert_eq!(artwork_url_for_px(yt, 544), yt);
     }
 }

@@ -1113,7 +1113,7 @@ struct ApiPlaylistContentDetails {
 }
 
 fn thumbnail_url(thumbnails: &serde_json::Value) -> Option<String> {
-    ["medium", "default", "high", "standard", "maxres"]
+    ["maxres", "medium", "standard", "high", "default"]
         .iter()
         .filter_map(|size| thumbnails.get(size)?.get("url")?.as_str())
         .find(|url| url.starts_with("https://"))
