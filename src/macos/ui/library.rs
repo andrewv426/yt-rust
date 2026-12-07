@@ -3,15 +3,17 @@ use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSColor, NSControl, NSControlSize,
     NSControlTextEditingDelegate, NSEvent, NSFontWeightSemibold, NSImageView, NSProgressIndicator,
     NSResponder, NSScrollView, NSTableColumn, NSTableRowView, NSTableView, NSTableViewDataSource,
     NSTableViewDelegate, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSView,
+    NSUserInterfaceItemIdentification, NSView, NSViewBoundsDidChangeNotification,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, ns_string,
+};
 
 use crate::app::{AccountState, App, Message, NewPlaylistSource, PlaylistSummary, PlaylistsLoadState, SidebarSelection};
 
@@ -19,8 +21,8 @@ use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, color_elevated, color_highlight, color_muted,
     color_row_hover, color_subdued, color_surface, color_text, color_tile_bg,
-    font_medium, font_regular, font_semibold, increase_contrast, inset_rect, make_label, make_spinner,
-    make_wrapping_label, symbol_with_color,
+    font_medium, font_regular, font_semibold, increase_contrast, inset_rect, install_tracking_area,
+    make_label, make_spinner, make_wrapping_label, symbol_with_color, table_hovered_row,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -33,7 +35,6 @@ struct LibraryRowModel {
 pub struct LibraryRowViewIvars {
     hovered: Cell<bool>,
     selected: Cell<bool>,
-    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 impl Default for LibraryRowViewIvars {
@@ -41,7 +42,6 @@ impl Default for LibraryRowViewIvars {
         Self {
             hovered: Cell::new(false),
             selected: Cell::new(false),
-            tracking_area: RefCell::new(None),
         }
     }
 }
@@ -53,40 +53,6 @@ define_class!(
     pub struct LibraryRowView;
 
     impl LibraryRowView {
-        #[unsafe(method(updateTrackingAreas))]
-        fn update_tracking_areas(&self) {
-            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
-                self.removeTrackingArea(&old);
-            }
-            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInKeyWindow
-                | NSTrackingAreaOptions::InVisibleRect;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    opts,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            *self.ivars().tracking_area.borrow_mut() = Some(area);
-        }
-
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(true);
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(false);
-            self.setNeedsDisplay(true);
-        }
-
         #[unsafe(method(drawSelectionInRect:))]
         fn draw_selection_in_rect(&self, _dirty_rect: NSRect) {
             // Selection drawn in drawBackgroundInRect so rail & expanded match cleanly
@@ -113,6 +79,13 @@ impl LibraryRowView {
         let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         v.setSelectionHighlightStyle(objc2_app_kit::NSTableViewSelectionHighlightStyle::None);
         v
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        if self.ivars().hovered.replace(hovered) == hovered {
+            return;
+        }
+        self.setNeedsDisplay(true);
     }
 }
 
@@ -341,6 +314,33 @@ define_class!(
             }
         }
 
+        #[unsafe(method(tableView:didAddRowView:forRow:))]
+        fn table_view_did_add_row_view_for_row(
+            &self,
+            table_view: &NSTableView,
+            row_view: &NSTableRowView,
+            row: isize,
+        ) {
+            if let (Some(tv), Some(rv)) = (
+                table_view.downcast_ref::<LibraryTableView>(),
+                row_view.downcast_ref::<LibraryRowView>(),
+            ) {
+                rv.set_hovered(tv.ivars().hovered_row.get() == Some(row));
+            }
+        }
+
+        #[unsafe(method(tableView:didRemoveRowView:forRow:))]
+        fn table_view_did_remove_row_view_for_row(
+            &self,
+            _table_view: &NSTableView,
+            row_view: &NSTableRowView,
+            _row: isize,
+        ) {
+            if let Some(rv) = row_view.downcast_ref::<LibraryRowView>() {
+                rv.set_hovered(false);
+            }
+        }
+
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn table_view_selection_did_change(&self, notification: &NSNotification) {
             if self.ivars().suppress_selection.get() {
@@ -389,6 +389,8 @@ impl LibraryTableDelegate {
 
 pub struct LibraryTableIvars {
     on_activate: RefCell<Option<Box<dyn Fn()>>>,
+    hovered_row: Cell<Option<isize>>,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 define_class!(
@@ -398,6 +400,74 @@ define_class!(
     pub struct LibraryTableView;
 
     impl LibraryTableView {
+        #[unsafe(method(viewDidMoveToSuperview))]
+        fn view_did_move_to_superview(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToSuperview] };
+            let nc = NSNotificationCenter::defaultCenter();
+            unsafe {
+                nc.removeObserver_name_object(
+                    self,
+                    Some(NSViewBoundsDidChangeNotification),
+                    None,
+                );
+            }
+            if let Some(clip) = unsafe { self.superview() } {
+                clip.setPostsBoundsChangedNotifications(true);
+                unsafe {
+                    nc.addObserver_selector_name_object(
+                        self,
+                        sel!(clipBoundsChanged:),
+                        Some(NSViewBoundsDidChangeNotification),
+                        Some(&clip),
+                    );
+                }
+            }
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(clipBoundsChanged:))]
+        fn clip_bounds_changed(&self, _note: &NSNotification) {
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseEntered: event] };
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseMoved: event] };
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseExited: event] };
+            self.clear_hover();
+        }
+
+        #[unsafe(method(reloadData))]
+        fn reload_data(&self) {
+            self.clear_hover();
+            let _: () = unsafe { msg_send![super(self), reloadData] };
+            self.refresh_hover();
+        }
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             if let Some(chars) = event.charactersIgnoringModifiers() {
@@ -418,6 +488,8 @@ impl LibraryTableView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(LibraryTableIvars {
             on_activate: RefCell::new(None),
+            hovered_row: Cell::new(None),
+            tracking_area: RefCell::new(None),
         });
         let tv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         tv.setHeaderView(None);
@@ -427,6 +499,40 @@ impl LibraryTableView {
         tv.setAllowsEmptySelection(true);
         tv.setAllowsTypeSelect(false);
         tv
+    }
+
+    fn refresh_hover(&self) {
+        self.set_hovered_row(table_hovered_row(self));
+    }
+
+    fn clear_hover(&self) {
+        self.set_hovered_row(None);
+    }
+
+    fn set_hovered_row(&self, next: Option<isize>) {
+        let prev = self.ivars().hovered_row.replace(next);
+        if prev == next {
+            return;
+        }
+        let count = self.numberOfRows();
+        if let Some(r) = prev {
+            if r >= 0 && r < count {
+                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
+                    if let Ok(lrv) = rv.downcast::<LibraryRowView>() {
+                        lrv.set_hovered(false);
+                    }
+                }
+            }
+        }
+        if let Some(r) = next {
+            if r >= 0 && r < count {
+                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
+                    if let Ok(lrv) = rv.downcast::<LibraryRowView>() {
+                        lrv.set_hovered(true);
+                    }
+                }
+            }
+        }
     }
 }
 

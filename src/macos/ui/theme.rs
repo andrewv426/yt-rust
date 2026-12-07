@@ -10,8 +10,8 @@ use objc2_app_kit::{
     NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSImageSymbolConfiguration, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSResponder, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWorkspace,
+    NSResponder, NSTableView, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWorkspace,
 };
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -25,6 +25,65 @@ pub fn inset_rect(r: NSRect, dx: f64, dy: f64) -> NSRect {
         NSPoint::new(r.origin.x + dx, r.origin.y + dy),
         NSSize::new((r.size.width - dx * 2.0).max(0.0), (r.size.height - dy * 2.0).max(0.0)),
     )
+}
+
+//install once since InVisibleRect tracks bounds and scrolling automatically
+pub fn install_tracking_area(
+    view: &NSView,
+    slot: &RefCell<Option<Retained<NSTrackingArea>>>,
+    opts: NSTrackingAreaOptions,
+) {
+    if slot.borrow().is_some() {
+        return;
+    }
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            opts | NSTrackingAreaOptions::InVisibleRect,
+            Some(view),
+            None,
+        )
+    };
+    view.addTrackingArea(&area);
+    *slot.borrow_mut() = Some(area);
+}
+
+pub fn is_pointer_in_view(view: &NSView) -> bool {
+    let Some(window) = view.window() else {
+        return false;
+    };
+    if !window.isKeyWindow() || view.isHiddenOrHasHiddenAncestor() || view.alphaValue() <= 0.0 {
+        return false;
+    }
+    let win_pt = window.mouseLocationOutsideOfEventStream();
+    if let Some(content) = window.contentView() {
+        let hit_pt = unsafe { content.superview() }
+            .map(|sv| sv.convertPoint_fromView(win_pt, None))
+            .unwrap_or(win_pt);
+        let Some(hit) = content.hitTest(hit_pt) else {
+            return false;
+        };
+        if !hit.isDescendantOf(view) {
+            return false;
+        }
+    }
+    let pt = view.convertPoint_fromView(win_pt, None);
+    let vis = view.visibleRect();
+    pt.x >= vis.origin.x
+        && pt.x < vis.origin.x + vis.size.width
+        && pt.y >= vis.origin.y
+        && pt.y < vis.origin.y + vis.size.height
+}
+
+pub fn table_hovered_row(table: &NSTableView) -> Option<isize> {
+    if !is_pointer_in_view(table) {
+        return None;
+    }
+    let window = table.window()?;
+    let pt = table.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let row = table.rowAtPoint(pt);
+    (row >= 0).then_some(row)
 }
 
 pub fn increase_contrast() -> bool {
@@ -562,23 +621,16 @@ define_class!(
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
-                self.removeTrackingArea(&old);
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            let now_hovered = is_pointer_in_view(self);
+            if self.ivars().hovered.replace(now_hovered) != now_hovered {
+                NSView::setNeedsDisplay(self, true);
             }
-            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInKeyWindow
-                | NSTrackingAreaOptions::InVisibleRect;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    opts,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            *self.ivars().tracking_area.borrow_mut() = Some(area);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -925,6 +977,12 @@ impl ActionButton {
 
     pub fn set_on_click(&self, cb: impl Fn() + 'static) {
         *self.ivars().on_click.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn clear_hover(&self) {
+        if self.ivars().hovered.replace(false) {
+            NSView::setNeedsDisplay(self, true);
+        }
     }
 }
 
