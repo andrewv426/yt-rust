@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath,
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
@@ -33,8 +33,9 @@ use super::theme::{
     color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border, color_on_pill, color_pill,
     color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
-    format_duration, increase_contrast, inset_rect, make_label, make_spinner,
-    make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color,
+    format_duration, increase_contrast, inset_rect, install_tracking_area, make_label,
+    make_spinner, make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color,
+    table_hovered_row,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -142,7 +143,6 @@ impl TrackRowModel {
 pub struct TrackRowViewIvars {
     hovered: Cell<bool>,
     removing: Cell<bool>,
-    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 impl Default for TrackRowViewIvars {
@@ -150,7 +150,6 @@ impl Default for TrackRowViewIvars {
         Self {
             hovered: Cell::new(false),
             removing: Cell::new(false),
-            tracking_area: RefCell::new(None),
         }
     }
 }
@@ -162,42 +161,6 @@ define_class!(
     pub struct TrackRowView;
 
     impl TrackRowView {
-        #[unsafe(method(updateTrackingAreas))]
-        fn update_tracking_areas(&self) {
-            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
-                self.removeTrackingArea(&old);
-            }
-            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInKeyWindow
-                | NSTrackingAreaOptions::InVisibleRect;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    opts,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            *self.ivars().tracking_area.borrow_mut() = Some(area);
-        }
-
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(true);
-            self.sync_row_visuals();
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(false);
-            self.sync_row_visuals();
-            self.setNeedsDisplay(true);
-        }
-
         #[unsafe(method(setSelected:))]
         fn set_selected(&self, selected: bool) {
             let _: () = unsafe { msg_send![super(self), setSelected: selected] };
@@ -232,6 +195,14 @@ impl TrackRowView {
         let rv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         rv.setSelectionHighlightStyle(objc2_app_kit::NSTableViewSelectionHighlightStyle::Regular);
         rv
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        if self.ivars().hovered.replace(hovered) == hovered {
+            return;
+        }
+        self.sync_row_visuals();
+        self.setNeedsDisplay(true);
     }
 
     fn sync_row_visuals(&self) {
@@ -325,6 +296,7 @@ impl IndexCellView {
 
     fn set_revealed(&self, revealed: bool) {
         if !self.ivars().is_playable.get() {
+            self.ivars().play_btn.clear_hover();
             self.ivars().play_btn.setAlphaValue(0.0);
             self.ivars().eq.set_playing(false);
             self.ivars().eq.setHidden(true);
@@ -337,6 +309,7 @@ impl IndexCellView {
             self.ivars().eq.set_playing(false);
             self.ivars().eq.setHidden(true);
         } else {
+            self.ivars().play_btn.clear_hover();
             self.ivars().play_btn.setAlphaValue(0.0);
             if self.ivars().is_current.get() {
                 self.ivars().num_label.setHidden(true);
@@ -535,10 +508,14 @@ impl DurationCellView {
 
     fn set_revealed(&self, revealed: bool) {
         if self.ivars().removing.get() {
+            self.ivars().more_btn.clear_hover();
             self.ivars().more_btn.setAlphaValue(0.0);
             self.ivars().more_btn.setEnabled(false);
         } else {
             self.ivars().more_btn.setEnabled(true);
+            if !revealed {
+                self.ivars().more_btn.clear_hover();
+            }
             self.ivars()
                 .more_btn
                 .setAlphaValue(if revealed { 1.0 } else { 0.0 });
@@ -604,6 +581,33 @@ define_class!(
         #[unsafe(method(tableView:heightOfRow:))]
         fn table_view_height_of_row(&self, _table_view: &NSTableView, _row: isize) -> f64 {
             56.0
+        }
+
+        #[unsafe(method(tableView:didAddRowView:forRow:))]
+        fn table_view_did_add_row_view_for_row(
+            &self,
+            table_view: &NSTableView,
+            row_view: &NSTableRowView,
+            row: isize,
+        ) {
+            if let (Some(tv), Some(rv)) = (
+                table_view.downcast_ref::<TrackTableView>(),
+                row_view.downcast_ref::<TrackRowView>(),
+            ) {
+                rv.set_hovered(tv.ivars().hovered_row.get() == Some(row));
+            }
+        }
+
+        #[unsafe(method(tableView:didRemoveRowView:forRow:))]
+        fn table_view_did_remove_row_view_for_row(
+            &self,
+            _table_view: &NSTableView,
+            row_view: &NSTableRowView,
+            _row: isize,
+        ) {
+            if let Some(rv) = row_view.downcast_ref::<TrackRowView>() {
+                rv.set_hovered(false);
+            }
         }
     }
 );
@@ -809,6 +813,8 @@ pub struct TrackTableIvars {
     on_delete: RefCell<Option<Box<dyn Fn()>>>,
     on_space: RefCell<Option<Box<dyn Fn()>>>,
     on_context_menu: RefCell<Option<Box<dyn Fn(isize) -> Option<Retained<NSMenu>>>>>,
+    hovered_row: Cell<Option<isize>>,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 impl Default for TrackTableIvars {
@@ -818,6 +824,8 @@ impl Default for TrackTableIvars {
             on_delete: RefCell::new(None),
             on_space: RefCell::new(None),
             on_context_menu: RefCell::new(None),
+            hovered_row: Cell::new(None),
+            tracking_area: RefCell::new(None),
         }
     }
 }
@@ -829,6 +837,74 @@ define_class!(
     pub struct TrackTableView;
 
     impl TrackTableView {
+        #[unsafe(method(viewDidMoveToSuperview))]
+        fn view_did_move_to_superview(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToSuperview] };
+            let nc = NSNotificationCenter::defaultCenter();
+            unsafe {
+                nc.removeObserver_name_object(
+                    self,
+                    Some(NSViewBoundsDidChangeNotification),
+                    None,
+                );
+            }
+            if let Some(clip) = unsafe { self.superview() } {
+                clip.setPostsBoundsChangedNotifications(true);
+                unsafe {
+                    nc.addObserver_selector_name_object(
+                        self,
+                        sel!(clipBoundsChanged:),
+                        Some(NSViewBoundsDidChangeNotification),
+                        Some(&clip),
+                    );
+                }
+            }
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(clipBoundsChanged:))]
+        fn clip_bounds_changed(&self, _note: &NSNotification) {
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseEntered: event] };
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseMoved: event] };
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseExited: event] };
+            self.clear_hover();
+        }
+
+        #[unsafe(method(reloadData))]
+        fn reload_data(&self) {
+            self.clear_hover();
+            let _: () = unsafe { msg_send![super(self), reloadData] };
+            self.refresh_hover();
+        }
+
         #[unsafe(method(doubleClickedRow:))]
         fn double_clicked_row(&self, _sender: Option<&NSObject>) {
             if let Some(cb) = self.ivars().on_activate.borrow().as_ref() {
@@ -909,6 +985,40 @@ impl TrackTableView {
             tv.setDoubleAction(Some(sel!(doubleClickedRow:)));
         }
         tv
+    }
+
+    fn refresh_hover(&self) {
+        self.set_hovered_row(table_hovered_row(self));
+    }
+
+    fn clear_hover(&self) {
+        self.set_hovered_row(None);
+    }
+
+    fn set_hovered_row(&self, next: Option<isize>) {
+        let prev = self.ivars().hovered_row.replace(next);
+        if prev == next {
+            return;
+        }
+        let count = self.numberOfRows();
+        if let Some(r) = prev {
+            if r >= 0 && r < count {
+                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
+                    if let Ok(trv) = rv.downcast::<TrackRowView>() {
+                        trv.set_hovered(false);
+                    }
+                }
+            }
+        }
+        if let Some(r) = next {
+            if r >= 0 && r < count {
+                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
+                    if let Ok(trv) = rv.downcast::<TrackRowView>() {
+                        trv.set_hovered(true);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1348,6 +1458,7 @@ impl MainPanel {
                     NSPoint::new(0.0, b.size.height + 4.0),
                     Some(anchor),
                 );
+                tv.refresh_hover();
             }
         });
 

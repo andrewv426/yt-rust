@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::NSObject;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSControl, NSControlSize, NSEvent, NSEventMask,
     NSEventType, NSFocusRingType, NSProgressIndicator, NSResponder, NSSlider, NSTextAlignment,
@@ -22,7 +22,8 @@ use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, color_accent, color_base, color_muted, color_subdued,
     color_text, color_track, color_track_disabled, font_medium, font_mono_digits, font_regular, format_time_f64,
-    increase_contrast, inset_rect, make_label, make_spinner,
+    increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view, make_label,
+    make_spinner,
 };
 
 pub struct TrackSliderIvars {
@@ -87,23 +88,16 @@ define_class!(
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
-                self.removeTrackingArea(&old);
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            let now_hovered = is_pointer_in_view(self);
+            if self.ivars().hovered.replace(now_hovered) != now_hovered {
+                NSView::setNeedsDisplay(self, true);
             }
-            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInKeyWindow
-                | NSTrackingAreaOptions::InVisibleRect;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    opts,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            *self.ivars().tracking_area.borrow_mut() = Some(area);
         }
 
         #[unsafe(method(mouseEntered:))]

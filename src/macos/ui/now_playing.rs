@@ -3,17 +3,18 @@ use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath, NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFontWeightSemibold, NSImageView,
     NSMenu, NSMenuItem, NSResponder, NSScrollView, NSTableColumn, NSTableRowView, NSTableView,
     NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
     NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSView,
+    NSUserInterfaceItemIdentification, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSIndexSet, NSMutableIndexSet, NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string,
+    NSIndexSet, NSMutableIndexSet, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
+    NSString, ns_string,
 };
 
 use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlayerNotice, PlaylistSummary};
@@ -25,8 +26,8 @@ use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent,
     color_divider, color_elevated, color_highlight, color_row_hover, color_row_selected,
     color_subdued, color_subdued_selected, color_surface, color_text, font_medium, font_regular, font_semibold,
-    format_accessible_duration, increase_contrast, inset_rect, make_label,
-    make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color,
+    format_accessible_duration, increase_contrast, inset_rect, install_tracking_area, make_label,
+    make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color, table_hovered_row,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -61,14 +62,12 @@ impl QueueRowModel {
 
 pub struct QueueRowViewIvars {
     hovered: Cell<bool>,
-    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 impl Default for QueueRowViewIvars {
     fn default() -> Self {
         Self {
             hovered: Cell::new(false),
-            tracking_area: RefCell::new(None),
         }
     }
 }
@@ -80,40 +79,6 @@ define_class!(
     pub struct QueueRowView;
 
     impl QueueRowView {
-        #[unsafe(method(updateTrackingAreas))]
-        fn update_tracking_areas(&self) {
-            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
-                self.removeTrackingArea(&old);
-            }
-            let opts = NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInKeyWindow
-                | NSTrackingAreaOptions::InVisibleRect;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    opts,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
-            *self.ivars().tracking_area.borrow_mut() = Some(area);
-        }
-
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(true);
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) {
-            self.ivars().hovered.set(false);
-            self.setNeedsDisplay(true);
-        }
-
         #[unsafe(method(drawSelectionInRect:))]
         fn draw_selection_in_rect(&self, _dirty_rect: NSRect) {
             let bounds = inset_rect(self.bounds(), 2.0, 1.0);
@@ -141,6 +106,13 @@ impl QueueRowView {
         let rv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         rv.setSelectionHighlightStyle(objc2_app_kit::NSTableViewSelectionHighlightStyle::Regular);
         rv
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        if self.ivars().hovered.replace(hovered) == hovered {
+            return;
+        }
+        self.setNeedsDisplay(true);
     }
 }
 
@@ -301,6 +273,33 @@ define_class!(
             48.0
         }
 
+        #[unsafe(method(tableView:didAddRowView:forRow:))]
+        fn table_view_did_add_row_view_for_row(
+            &self,
+            table_view: &NSTableView,
+            row_view: &NSTableRowView,
+            row: isize,
+        ) {
+            if let (Some(tv), Some(rv)) = (
+                table_view.downcast_ref::<QueueTableView>(),
+                row_view.downcast_ref::<QueueRowView>(),
+            ) {
+                rv.set_hovered(tv.ivars().hovered_row.get() == Some(row));
+            }
+        }
+
+        #[unsafe(method(tableView:didRemoveRowView:forRow:))]
+        fn table_view_did_remove_row_view_for_row(
+            &self,
+            _table_view: &NSTableView,
+            row_view: &NSTableRowView,
+            _row: isize,
+        ) {
+            if let Some(rv) = row_view.downcast_ref::<QueueRowView>() {
+                rv.set_hovered(false);
+            }
+        }
+
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn table_view_selection_did_change(&self, notification: &NSNotification) {
             let Some(obj) = notification.object() else {
@@ -348,6 +347,8 @@ pub struct QueueTableIvars {
     on_space: RefCell<Option<Box<dyn Fn()>>>,
     on_focus: RefCell<Option<Box<dyn Fn(bool)>>>,
     on_context_menu: RefCell<Option<Box<dyn Fn(isize) -> Option<Retained<NSMenu>>>>>,
+    hovered_row: Cell<Option<isize>>,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 impl Default for QueueTableIvars {
@@ -358,6 +359,8 @@ impl Default for QueueTableIvars {
             on_space: RefCell::new(None),
             on_focus: RefCell::new(None),
             on_context_menu: RefCell::new(None),
+            hovered_row: Cell::new(None),
+            tracking_area: RefCell::new(None),
         }
     }
 }
@@ -369,6 +372,74 @@ define_class!(
     pub struct QueueTableView;
 
     impl QueueTableView {
+        #[unsafe(method(viewDidMoveToSuperview))]
+        fn view_did_move_to_superview(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToSuperview] };
+            let nc = NSNotificationCenter::defaultCenter();
+            unsafe {
+                nc.removeObserver_name_object(
+                    self,
+                    Some(NSViewBoundsDidChangeNotification),
+                    None,
+                );
+            }
+            if let Some(clip) = unsafe { self.superview() } {
+                clip.setPostsBoundsChangedNotifications(true);
+                unsafe {
+                    nc.addObserver_selector_name_object(
+                        self,
+                        sel!(clipBoundsChanged:),
+                        Some(NSViewBoundsDidChangeNotification),
+                        Some(&clip),
+                    );
+                }
+            }
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(clipBoundsChanged:))]
+        fn clip_bounds_changed(&self, _note: &NSNotification) {
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseEntered: event] };
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseMoved: event] };
+            self.refresh_hover();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            let _: () = unsafe { msg_send![super(self), mouseExited: event] };
+            self.clear_hover();
+        }
+
+        #[unsafe(method(reloadData))]
+        fn reload_data(&self) {
+            self.clear_hover();
+            let _: () = unsafe { msg_send![super(self), reloadData] };
+            self.refresh_hover();
+        }
+
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
@@ -467,6 +538,40 @@ impl QueueTableView {
             tv.setDoubleAction(Some(sel!(doubleClickedRow:)));
         }
         tv
+    }
+
+    fn refresh_hover(&self) {
+        self.set_hovered_row(table_hovered_row(self));
+    }
+
+    fn clear_hover(&self) {
+        self.set_hovered_row(None);
+    }
+
+    fn set_hovered_row(&self, next: Option<isize>) {
+        let prev = self.ivars().hovered_row.replace(next);
+        if prev == next {
+            return;
+        }
+        let count = self.numberOfRows();
+        if let Some(r) = prev {
+            if r >= 0 && r < count {
+                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
+                    if let Ok(qrv) = rv.downcast::<QueueRowView>() {
+                        qrv.set_hovered(false);
+                    }
+                }
+            }
+        }
+        if let Some(r) = next {
+            if r >= 0 && r < count {
+                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
+                    if let Ok(qrv) = rv.downcast::<QueueRowView>() {
+                        qrv.set_hovered(true);
+                    }
+                }
+            }
+        }
     }
 }
 
