@@ -1,0 +1,27 @@
+{
+  "kind": "youtube#playlistItemListResponse",
+  "pageInfo": {
+    "totalResults": 4,
+    "resultsPerPage": 3
+  },
+  "items": [
+    {
+      "kind": "youtube#playlistItem",
+      "id": "PLI_OCCURRENCE_4_DELETED",
+      "snippet": {
+        "position": 3,
+        "title": "Deleted video",
+        "resourceId": {
+          "kind": "youtube#video",
+          "videoId": "DEL_VID_001"
+        }
+      },
+      "contentDetails": {
+        "videoId": "DEL_VID_001"
+      },
+      "status": {
+        "privacyStatus": "privacyStatusUnspecified"
+      }
+    }
+  ]
+}

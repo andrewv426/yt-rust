@@ -1,0 +1,19 @@
+{
+  "kind": "youtube#playlistItem",
+  "id": "PLI_CREATED_501",
+  "snippet": {
+    "position": 0,
+    "title": "Around the World",
+    "videoOwnerChannelTitle": "Daft Punk",
+    "resourceId": {
+      "kind": "youtube#video",
+      "videoId": "K0HSD_i2DvA"
+    }
+  },
+  "contentDetails": {
+    "videoId": "K0HSD_i2DvA"
+  },
+  "status": {
+    "privacyStatus": "public"
+  }
+}

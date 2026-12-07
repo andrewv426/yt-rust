@@ -1,0 +1,15 @@
+{
+  "kind": "youtube#playlist",
+  "id": "PL_CREATED_999",
+  "snippet": {
+    "title": "Night Run",
+    "channelId": "UC_TEST_CHANNEL",
+    "channelTitle": "Test Listener"
+  },
+  "status": {
+    "privacyStatus": "private"
+  },
+  "contentDetails": {
+    "itemCount": 0
+  }
+}

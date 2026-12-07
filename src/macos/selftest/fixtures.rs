@@ -1,0 +1,459 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+use crate::app::{
+    Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistPrivacy, PlaylistSummary,
+    SearchErrorKind, UnavailableReason,
+};
+use crate::model::{Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::song_search;
+
+const SEARCH_FIRST_PAGE_JSON: &str = include_str!("../../../fixtures/search/first_page.json");
+const SEARCH_CONTINUATION_JSON: &str = include_str!("../../../fixtures/search/continuation.json");
+const SEARCH_EMPTY_JSON: &str = include_str!("../../../fixtures/search/empty.json");
+
+struct FixtureStore {
+    error_once_failed: bool,
+    sign_in_attempts: usize,
+    next_playlist_seq: u64,
+    next_item_seq: u64,
+    playlists: Vec<PlaylistSummary>,
+    playlist_entries: HashMap<PlaylistId, Vec<PlaylistEntry>>,
+    song_catalog: HashMap<VideoId, Song>,
+}
+
+impl FixtureStore {
+    fn new() -> Self {
+        let mut song_catalog = HashMap::new();
+        for song in playable_test_songs() {
+            song_catalog.insert(song.video_id.clone(), song);
+        }
+        if let Ok(page) = song_search::parse_first_page(SEARCH_FIRST_PAGE_JSON) {
+            for song in page.items {
+                song_catalog.insert(song.video_id.clone(), song);
+            }
+        }
+        if let Ok(page) = song_search::parse_continuation_page(SEARCH_CONTINUATION_JSON) {
+            for song in page.items {
+                song_catalog.insert(song.video_id.clone(), song);
+            }
+        }
+
+        let drive_id = PlaylistId("PL_DRIVE_001".to_string());
+        let focus_id = PlaylistId("PL_FOCUS_002".to_string());
+        let liked_id = PlaylistId("LL".to_string());
+
+        let playlists = vec![
+            PlaylistSummary {
+                id: drive_id.clone(),
+                title: "Drive".to_string(),
+                privacy: PlaylistPrivacy::Private,
+                thumbnail_url: None,
+                item_count: Some(4),
+                writable: true,
+            },
+            PlaylistSummary {
+                id: focus_id.clone(),
+                title: "Focus".to_string(),
+                privacy: PlaylistPrivacy::Unlisted,
+                thumbnail_url: None,
+                item_count: Some(0),
+                writable: true,
+            },
+            PlaylistSummary {
+                id: liked_id.clone(),
+                title: "Liked videos".to_string(),
+                privacy: PlaylistPrivacy::Private,
+                thumbnail_url: None,
+                item_count: Some(1),
+                writable: false,
+            },
+        ];
+
+        let mut playlist_entries = HashMap::new();
+        playlist_entries.insert(drive_id, initial_drive_entries());
+        playlist_entries.insert(focus_id, Vec::new());
+        playlist_entries.insert(
+            liked_id,
+            vec![PlaylistEntry {
+                item_id: PlaylistItemId("PLI_LIKED_1".to_string()),
+                position: 1,
+                kind: PlaylistItemKind::Playable(playable_test_songs()[0].clone()),
+            }],
+        );
+
+        Self {
+            error_once_failed: false,
+            sign_in_attempts: 0,
+            next_playlist_seq: 999,
+            next_item_seq: 500,
+            playlists,
+            playlist_entries,
+            song_catalog,
+        }
+    }
+}
+
+fn store() -> &'static Mutex<FixtureStore> {
+    static STORE: OnceLock<Mutex<FixtureStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(FixtureStore::new()))
+}
+
+fn playable_test_songs() -> Vec<Song> {
+    vec![
+        Song {
+            video_id: VideoId("M7lc1UVf-VE".to_string()),
+            title: "YouTube Developers Live".to_string(),
+            thumbnail_url: None,
+            artists: vec!["Google Developers".to_string()],
+            album: Some("Dev Talks".to_string()),
+            duration_secs: Some(1344),
+        },
+        Song {
+            video_id: VideoId("FGBhQbmPwH8".to_string()),
+            title: "One More Time".to_string(),
+            thumbnail_url: None,
+            artists: vec!["Daft Punk".to_string()],
+            album: Some("Discovery".to_string()),
+            duration_secs: Some(320),
+        },
+        Song {
+            video_id: VideoId("K0HSD_i2DvA".to_string()),
+            title: "Around the World".to_string(),
+            thumbnail_url: None,
+            artists: vec!["Daft Punk".to_string()],
+            album: Some("Homework".to_string()),
+            duration_secs: Some(241),
+        },
+        Song {
+            video_id: VideoId("pAgnJDJN4VA".to_string()),
+            title: "Back In Black".to_string(),
+            thumbnail_url: None,
+            artists: vec!["AC/DC".to_string()],
+            album: Some("Back In Black".to_string()),
+            duration_secs: Some(255),
+        },
+    ]
+}
+
+fn initial_drive_entries() -> Vec<PlaylistEntry> {
+    let one_more_time = Song {
+        video_id: VideoId("FGBhQbmPwH8".to_string()),
+        title: "One More Time".to_string(),
+        thumbnail_url: None,
+        artists: vec!["Daft Punk".to_string()],
+        album: Some("Discovery".to_string()),
+        duration_secs: Some(320),
+    };
+    vec![
+        PlaylistEntry {
+            item_id: PlaylistItemId("PLI_OCCURRENCE_1".to_string()),
+            position: 1,
+            kind: PlaylistItemKind::Playable(one_more_time.clone()),
+        },
+        PlaylistEntry {
+            item_id: PlaylistItemId("PLI_OCCURRENCE_2_DUP".to_string()),
+            position: 2,
+            kind: PlaylistItemKind::Playable(one_more_time),
+        },
+        PlaylistEntry {
+            item_id: PlaylistItemId("PLI_OCCURRENCE_3_PRIVATE".to_string()),
+            position: 3,
+            kind: PlaylistItemKind::Unavailable {
+                title: "Private video".to_string(),
+                reason: UnavailableReason::Private,
+                video_id: Some(VideoId("PRIV_VID_001".to_string())),
+            },
+        },
+        PlaylistEntry {
+            item_id: PlaylistItemId("PLI_OCCURRENCE_4_DELETED".to_string()),
+            position: 4,
+            kind: PlaylistItemKind::Unavailable {
+                title: "Deleted video".to_string(),
+                reason: UnavailableReason::Deleted,
+                video_id: Some(VideoId("DEL_VID_001".to_string())),
+            },
+        },
+    ]
+}
+
+/// Provide deterministic fixture replies for provider and external-browser effects during `YTRUST_SELFTEST`.
+/// Returns `None` for player, window, and accessibility effects so real AppKit and WebKit paths execute.
+pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
+    let mut guard = store().lock().expect("selftest fixture store poisoned");
+    match effect {
+        Effect::FetchSearchFirstPage { generation, query } => {
+            let trimmed = query.trim();
+            if trimmed == "error-once" && !guard.error_once_failed {
+                guard.error_once_failed = true;
+                return Some(vec![Message::SearchFirstPageFailed {
+                    generation: *generation,
+                    kind: SearchErrorKind::Network,
+                }]);
+            }
+            if trimmed == "qqxzv zzkkjw 0000" {
+                let page = song_search::parse_first_page(SEARCH_EMPTY_JSON)
+                    .expect("empty search fixture parses");
+                return Some(vec![Message::SearchFirstPageLoaded {
+                    generation: *generation,
+                    page,
+                }]);
+            }
+            if trimmed == "playable" {
+                return Some(vec![Message::SearchFirstPageLoaded {
+                    generation: *generation,
+                    page: Page {
+                        items: playable_test_songs(),
+                        next_page_token: None,
+                    },
+                }]);
+            }
+            if trimmed == "stale-target" {
+                return Some(vec![Message::SearchFirstPageLoaded {
+                    generation: *generation,
+                    page: Page {
+                        items: vec![Song {
+                            video_id: VideoId("M7lc1UVf-VE".to_string()),
+                            title: "Stale Target Track".to_string(),
+                            thumbnail_url: None,
+                            artists: vec!["Test Artist".to_string()],
+                            album: None,
+                            duration_secs: Some(60),
+                        }],
+                        next_page_token: None,
+                    },
+                }]);
+            }
+            let mut page = song_search::parse_first_page(SEARCH_FIRST_PAGE_JSON)
+                .expect("first_page search fixture parses");
+            if trimmed == "daft punk" {
+                page.items = page.items.iter().cycle().take(25).cloned().collect();
+            }
+            for song in &page.items {
+                guard.song_catalog.insert(song.video_id.clone(), song.clone());
+            }
+            Some(vec![Message::SearchFirstPageLoaded {
+                generation: *generation,
+                page,
+            }])
+        }
+
+        Effect::FetchSearchContinuation { generation, token } => {
+            let mut page = song_search::parse_continuation_page(SEARCH_CONTINUATION_JSON)
+                .expect("continuation search fixture parses");
+            page.next_page_token = None;
+            for song in &page.items {
+                guard.song_catalog.insert(song.video_id.clone(), song.clone());
+            }
+            Some(vec![Message::SearchContinuationLoaded {
+                generation: *generation,
+                requested_token: token.clone(),
+                page,
+            }])
+        }
+
+        Effect::StartBrowserSignIn { .. } if super::oauth_browser_test() => None,
+        Effect::StartBrowserSignIn { generation } => {
+            guard.sign_in_attempts += 1;
+            if guard.sign_in_attempts == 1 {
+                // Leave the first attempt pending in SigningIn so the runner can test Cancel.
+                Some(Vec::new())
+            } else {
+                Some(vec![Message::SignInCompleted {
+                    generation: *generation,
+                    channel_name: Some("Test Listener".to_string()),
+                }])
+            }
+        }
+
+        Effect::CancelBrowserSignIn { .. } | Effect::RevokeAndClearAccount => Some(Vec::new()),
+
+        Effect::FetchPlaylistsPage {
+            generation,
+            page_token,
+        } => {
+            let page = match page_token.as_deref() {
+                None => Page {
+                    items: guard.playlists.iter().take(2).cloned().collect(),
+                    next_page_token: Some("CDIQAA".to_string()),
+                },
+                Some("CDIQAA") => Page {
+                    items: guard.playlists.iter().skip(2).cloned().collect(),
+                    next_page_token: None,
+                },
+                Some(_) => Page {
+                    items: Vec::new(),
+                    next_page_token: None,
+                },
+            };
+            Some(vec![Message::PlaylistsPageLoaded {
+                generation: *generation,
+                page,
+            }])
+        }
+
+        Effect::FetchPlaylistEntries {
+            account_gen,
+            view_gen,
+            playlist_id,
+            page_token,
+        } => {
+            let entries = guard
+                .playlist_entries
+                .get(playlist_id)
+                .cloned()
+                .unwrap_or_default();
+            let (page, is_continuation) = if playlist_id.0 == "PL_DRIVE_001" && entries.len() > 3 {
+                match page_token.as_deref() {
+                    None => (
+                        Page {
+                            items: entries[..3].to_vec(),
+                            next_page_token: Some("EAAaBlBUOkNBRQ".to_string()),
+                        },
+                        false,
+                    ),
+                    Some(token) => (
+                        Page {
+                            items: entries[3..].to_vec(),
+                            next_page_token: None,
+                        },
+                        !token.is_empty(),
+                    ),
+                }
+            } else {
+                (
+                    Page {
+                        items: if page_token.is_none() {
+                            entries
+                        } else {
+                            Vec::new()
+                        },
+                        next_page_token: None,
+                    },
+                    page_token.is_some(),
+                )
+            };
+
+            let msg = if is_continuation {
+                Message::PlaylistContinuationLoaded {
+                    account_gen: *account_gen,
+                    view_gen: *view_gen,
+                    playlist_id: playlist_id.clone(),
+                    requested_token: page_token.clone().unwrap_or_default(),
+                    page,
+                }
+            } else {
+                Message::PlaylistEntriesLoaded {
+                    account_gen: *account_gen,
+                    view_gen: *view_gen,
+                    playlist_id: playlist_id.clone(),
+                    page,
+                }
+            };
+            Some(vec![msg])
+        }
+
+        Effect::CreatePlaylist { account_gen, title } => {
+            let id_num = guard.next_playlist_seq;
+            guard.next_playlist_seq += 1;
+            let id = PlaylistId(format!("PL_CREATED_{id_num}"));
+            let summary = PlaylistSummary {
+                id: id.clone(),
+                title: title.clone(),
+                privacy: PlaylistPrivacy::Private,
+                thumbnail_url: None,
+                item_count: Some(0),
+                writable: true,
+            };
+            guard.playlists.push(summary.clone());
+            guard.playlist_entries.insert(id, Vec::new());
+            Some(vec![Message::CreatePlaylistSucceeded {
+                account_gen: *account_gen,
+                playlist: summary,
+            }])
+        }
+
+        Effect::AddVideosToPlaylist {
+            account_gen,
+            mutation_id,
+            playlist_id,
+            video_ids,
+        } => {
+            let new_entries: Vec<PlaylistEntry> = video_ids
+                .iter()
+                .map(|vid| {
+                    let item_num = guard.next_item_seq;
+                    guard.next_item_seq += 1;
+                    let song = guard.song_catalog.get(vid).cloned().unwrap_or_else(|| Song {
+                        video_id: vid.clone(),
+                        title: format!("Track {}", vid.0),
+                        thumbnail_url: None,
+                        artists: vec!["Unknown Artist".to_string()],
+                        album: None,
+                        duration_secs: Some(180),
+                    });
+                    PlaylistEntry {
+                        item_id: PlaylistItemId(format!("PLI_MUT_{item_num}")),
+                        position: 0,
+                        kind: PlaylistItemKind::Playable(song),
+                    }
+                })
+                .collect();
+
+            let list = guard
+                .playlist_entries
+                .entry(playlist_id.clone())
+                .or_default();
+            list.extend(new_entries);
+            for (idx, entry) in list.iter_mut().enumerate() {
+                entry.position = idx + 1;
+            }
+            let new_count = list.len() as u64;
+            if let Some(summary) = guard.playlists.iter_mut().find(|p| &p.id == playlist_id) {
+                summary.item_count = Some(new_count);
+            }
+
+            Some(vec![Message::PlaylistMutationSucceeded {
+                account_gen: *account_gen,
+                mutation_id: *mutation_id,
+                playlist_id: playlist_id.clone(),
+            }])
+        }
+
+        Effect::RemovePlaylistItems {
+            account_gen,
+            mutation_id,
+            playlist_id,
+            item_ids,
+        } => {
+            let remove_set: HashSet<&PlaylistItemId> = item_ids.iter().collect();
+            if let Some(list) = guard.playlist_entries.get_mut(playlist_id) {
+                list.retain(|entry| !remove_set.contains(&entry.item_id));
+                for (idx, entry) in list.iter_mut().enumerate() {
+                    entry.position = idx + 1;
+                }
+                let new_count = list.len() as u64;
+                if let Some(summary) = guard.playlists.iter_mut().find(|p| &p.id == playlist_id) {
+                    summary.item_count = Some(new_count);
+                }
+            }
+            Some(vec![Message::PlaylistMutationSucceeded {
+                account_gen: *account_gen,
+                mutation_id: *mutation_id,
+                playlist_id: playlist_id.clone(),
+            }])
+        }
+
+        Effect::OpenExternalUrl(_) => Some(Vec::new()),
+
+        Effect::SetPlayerColumnVisible(_)
+        | Effect::LoadVideo { .. }
+        | Effect::PlayPlayer
+        | Effect::PausePlayer
+        | Effect::StopPlayer
+        | Effect::SeekPlayer { .. }
+        | Effect::SetPlayerVolume(_)
+        | Effect::RecreatePlayerAndCue { .. }
+        | Effect::Announce(_) => None,
+    }
+}

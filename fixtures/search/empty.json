@@ -1,0 +1,114 @@
+{
+  "responseContext": {
+    "visitorData": "CgtlTEg0aksxd3JzdyjqjNnYBjIKCgJVUxIEGgAgZA%3D%3D",
+    "serviceTrackingParams": [
+      {
+        "service": "CSI",
+        "params": [
+          {
+            "key": "c",
+            "value": "WEB_REMIX"
+          },
+          {
+            "key": "cver",
+            "value": "1.20241201.01.00"
+          },
+          {
+            "key": "yt_li",
+            "value": "0"
+          },
+          {
+            "key": "GetSearch_rid",
+            "value": "0xe0b7ee5d10772c00"
+          }
+        ]
+      },
+      {
+        "service": "GFEEDBACK",
+        "params": [
+          {
+            "key": "logged_in",
+            "value": "0"
+          }
+        ]
+      },
+      {
+        "service": "ECATCHER",
+        "params": [
+          {
+            "key": "client.version",
+            "value": "1.20000101"
+          },
+          {
+            "key": "client.name",
+            "value": "WEB_REMIX"
+          }
+        ]
+      }
+    ],
+    "maxAgeSeconds": 120,
+    "responseId": "IhMIi4DOn8rAmAMV37jCAR2dCwhe"
+  },
+  "contents": {
+    "tabbedSearchResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "title": "YT Music",
+            "selected": true,
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "itemSectionRenderer": {
+                      "contents": [
+                        {
+                          "messageRenderer": {
+                            "text": {
+                              "runs": [
+                                {
+                                  "text": "No results for "
+                                },
+                                {
+                                  "text": "\"qqxzv_zzkkjw_0000_no_match\"",
+                                  "bold": true
+                                },
+                                {
+                                  "text": "."
+                                }
+                              ]
+                            },
+                            "icon": {
+                              "iconType": "SEARCH"
+                            },
+                            "trackingParams": "CAQQ-pUBGAAiEwiLgM6fysCYAxXfuMIBHZ0LCF4=",
+                            "subtext": {
+                              "messageSubtextRenderer": {
+                                "text": {
+                                  "runs": [
+                                    {
+                                      "text": "Try different keywords"
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "trackingParams": "CAMQuy8YACITCIuAzp_KwJgDFd-4wgEdnQsIXg=="
+                    }
+                  }
+                ],
+                "trackingParams": "CAIQui8iEwiLgM6fysCYAxXfuMIBHZ0LCF4="
+              }
+            },
+            "tabIdentifier": "music_search_catalog",
+            "trackingParams": "CAEQ8JMBGAAiEwiLgM6fysCYAxXfuMIBHZ0LCF4="
+          }
+        }
+      ]
+    }
+  },
+  "trackingParams": "CAAQvGkiEwiLgM6fysCYAxXfuMIBHZ0LCF7KAQRzDGtg"
+}

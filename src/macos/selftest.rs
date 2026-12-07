@@ -1,0 +1,711 @@
+mod appkit;
+mod fixtures;
+
+pub use fixtures::fixture;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::{MainThreadMarker, Message as _};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow};
+use objc2_foundation::NSTimer;
+
+
+struct SelfTestRunner {
+    mtm: MainThreadMarker,
+    window: Retained<NSWindow>,
+    out_dir: PathBuf,
+    passed: Vec<String>,
+    failed: Vec<String>,
+}
+
+impl SelfTestRunner {
+    fn new(
+        mtm: MainThreadMarker,
+        window: Retained<NSWindow>,
+        out_dir: PathBuf,
+    ) -> Self {
+        Self {
+            mtm,
+            window,
+            out_dir,
+            passed: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    fn run_step(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<String, String>) {
+        println!("[selftest] running: {name}");
+        match f(self) {
+            Ok(detail) => {
+                let line = if detail.is_empty() {
+                    format!("pass {name}")
+                } else {
+                    format!("pass {name} ({detail})")
+                };
+                println!("[selftest] {line}");
+                self.passed.push(line);
+            }
+            Err(err) => {
+                let line = format!("fail {name}: {err}");
+                eprintln!("[selftest] {line}");
+                self.failed.push(line);
+            }
+        }
+    }
+
+    fn write_report(&self) {
+        let mut lines = Vec::new();
+        lines.extend(self.passed.iter().cloned());
+        lines.extend(self.failed.iter().cloned());
+        lines.push(format!(
+            "RESULT pass={} fail={} skip=0",
+            self.passed.len(),
+            self.failed.len()
+        ));
+        let body = format!("{}\n", lines.join("\n"));
+        if let Err(err) = fs::write(self.out_dir.join("result.txt"), body) {
+            eprintln!("[selftest] failed to write result.txt: {err}");
+        }
+    }
+
+    fn run_all(&mut self) {
+        let app = NSApplication::sharedApplication(self.mtm);
+        self.window.makeKeyAndOrderFront(None);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        appkit::pump_run_loop(0.35);
+
+        if oauth_browser_test() {
+            self.run_step("Connect via the guest browser and handle denied access", Self::check_browser_sign_in);
+            self.write_report();
+            app.terminate(None);
+            return;
+        }
+
+        self.run_step("launch search focus and signed-out state", Self::check_launch_state);
+        self.run_step("search space insertion, results, and metadata", Self::check_search_results);
+        self.run_step("keyboard navigation and search continuation", Self::check_search_navigation_and_continuation);
+        self.run_step("empty search and network error retry", Self::check_empty_and_error_retry);
+        self.run_step("playback, queue, transport, and visibility", Self::check_playback_and_queue);
+        self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
+        self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
+
+        self.write_report();
+        app.terminate(None);
+    }
+
+    fn check_browser_sign_in(&mut self) -> Result<String, String> {
+        let account = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing Connect button")?;
+        if !appkit::extract_text(&account).contains("Connect Google Account") {
+            return Err("expected to start signed out".into());
+        }
+        appkit::click_control(&account)?;
+        appkit::wait_until("browser denial returned to the app", Duration::from_secs(45), || {
+            let denied = appkit::find_visible_view_by_id(self.mtm, &self.window, "banner")
+                .is_some_and(|banner| appkit::extract_text(&banner).contains("access_denied"));
+            denied && appkit::extract_text(&account).contains("Connect Google Account")
+        })?;
+        Ok("signed out after the loopback callback".into())
+    }
+
+    fn check_launch_state(&mut self) -> Result<String, String> {
+        if !self.window.isVisible() {
+            return Err("main window is not visible".to_string());
+        }
+        if !appkit::is_dark_appearance(&self.window) {
+            return Err("window appearance is not DarkAqua".to_string());
+        }
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing visible search.field")?;
+        if !appkit::is_view_focused(&self.window, &search_field) {
+            return Err("search.field is not first responder at launch".to_string());
+        }
+        let state_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+            .ok_or("missing content.state.title")?;
+        let title_text = appkit::extract_text(&state_title);
+        if !title_text.contains("Search for songs") {
+            return Err(format!("unexpected content.state.title: '{title_text}'"));
+        }
+
+        let lib_connect = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+            .ok_or("missing library.connect")?;
+        let top_account = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account")?;
+        if !appkit::extract_text(&lib_connect).contains("Connect Google Account")
+            || !appkit::extract_text(&top_account).contains("Connect Google Account")
+        {
+            return Err("signed-out account buttons do not read 'Connect Google Account'".to_string());
+        }
+
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some() {
+            return Err("player.pane should be hidden at launch".to_string());
+        }
+        if !appkit::find_webkit_views(self.mtm, &self.window).is_empty() {
+            return Err("WKWebView should not exist before playback".to_string());
+        }
+
+        for id in [
+            "transport.previous",
+            "transport.playPause",
+            "transport.next",
+            "transport.shuffle",
+            "transport.repeat",
+            "transport.seek",
+        ] {
+            let view = appkit::find_view_by_id(self.mtm, &self.window, id)
+                .ok_or_else(|| format!("missing {id}"))?;
+            if appkit::control_is_enabled(&view)? {
+                return Err(format!("{id} should be disabled while queue is empty"));
+            }
+        }
+
+        let shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "01-launch-signed-out.png",
+        )?;
+        Ok(shot)
+    }
+
+    fn check_search_results(&mut self) -> Result<String, String> {
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::focus_view(&self.window, &search_field);
+
+        // S-8: typing a space in search.field inserts text without triggering playback.
+        appkit::set_text_field_value(&self.window, &search_field, " ")?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some() {
+            return Err("space in search.field unexpectedly opened player.pane".to_string());
+        }
+
+        // S-2: submit query and check header + table rows.
+        appkit::submit_search_field(&self.window, &search_field, "daft punk")?;
+
+        appkit::wait_until("search results loaded", Duration::from_secs(5), || {
+            let Some(table_view) = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            else {
+                return false;
+            };
+            appkit::resolve_table_view(&table_view)
+                .is_some_and(|t| appkit::table_row_count(&t) > 0)
+        })?;
+
+        let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+            .ok_or("missing content.header")?;
+        let header_txt = appkit::extract_text(&header);
+        if !header_txt.contains("Songs") || !header_txt.contains("daft punk") {
+            return Err(format!("unexpected search header: '{header_txt}'"));
+        }
+
+        let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .ok_or("missing content.table")?;
+        let table = appkit::resolve_table_view(&table_view)
+            .ok_or("content.table is not an NSTableView")?;
+        let rows = appkit::table_row_count(&table);
+        let row0 = appkit::table_row_text(&table, 0);
+        if row0.trim().is_empty() {
+            return Err("first search result row rendered empty text".to_string());
+        }
+
+        let shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "02-search-results.png",
+        )?;
+        Ok(format!("rows={rows}, row0='{row0}', {shot}"))
+    }
+
+    fn check_search_navigation_and_continuation(&mut self) -> Result<String, String> {
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::focus_view(&self.window, &search_field);
+
+        // Down arrow in search.field moves focus to content.table and selects row 0.
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+
+        let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .ok_or("missing content.table")?;
+        let table = appkit::resolve_table_view(&table_view)
+            .ok_or("content.table is not an NSTableView")?;
+
+        let initial_rows = appkit::table_row_count(&table);
+        if initial_rows == 0 {
+            return Err("search table empty before continuation".to_string());
+        }
+        if table.selectedRow() != 0 || !appkit::is_view_focused(&self.window, &table) {
+            return Err("Down Arrow did not focus and select the first result".into());
+        }
+
+        // Scroll to bottom to trigger continuation load (S-4).
+        appkit::scroll_table_to_last_row(&table)?;
+        appkit::wait_until("search continuation rows", Duration::from_secs(5), || {
+            appkit::table_row_count(&table) > initial_rows
+        })?;
+        let after_rows = appkit::table_row_count(&table);
+        Ok(format!("rows {initial_rows} -> {after_rows}"))
+    }
+
+    fn check_empty_and_error_retry(&mut self) -> Result<String, String> {
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+
+        // S-6: empty result state.
+        appkit::submit_search_field(&self.window, &search_field, "qqxzv zzkkjw 0000")?;
+        appkit::wait_until("empty search state", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("No songs found"))
+        })?;
+
+        // S-7: network error state then Try Again button.
+        appkit::submit_search_field(&self.window, &search_field, "error-once")?;
+        appkit::wait_until("search network error state", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("YouTube Music"))
+        })?;
+        let retry_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.action")
+            .ok_or("missing Try Again button content.state.action")?;
+        appkit::click_control(&retry_btn)?;
+
+        appkit::wait_until("search retry loaded results", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|v| appkit::resolve_table_view(&v))
+                .is_some_and(|t| appkit::table_row_count(&t) > 0)
+        })?;
+        Ok("empty + retry ok".to_string())
+    }
+
+    fn check_playback_and_queue(&mut self) -> Result<String, String> {
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::submit_search_field(&self.window, &search_field, "playable")?;
+
+        appkit::wait_until("playable search results", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|v| appkit::resolve_table_view(&v))
+                .is_some_and(|t| appkit::table_row_count(&t) >= 4)
+        })?;
+
+        let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .ok_or("missing content.table")?;
+        let table = appkit::resolve_table_view(&table_view)
+            .ok_or("content.table is not NSTableView")?;
+
+        // P-1: double-click row 0 ("YouTube Developers Live" / M7lc1UVf-VE).
+        appkit::double_click_table_row(&table, 0)?;
+
+        appkit::wait_until("player.pane and player.web visible", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "player.web").is_some()
+        })?;
+
+        let player_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.title")
+            .ok_or("missing player.title")?;
+        let bar_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+            .ok_or("missing bar.title")?;
+        if !appkit::extract_text(&player_title).contains("YouTube Developers Live")
+            || !appkit::extract_text(&bar_title).contains("YouTube Developers Live")
+        {
+            return Err(format!(
+                "title mismatch: player='{}', bar='{}'",
+                appkit::extract_text(&player_title),
+                appkit::extract_text(&bar_title)
+            ));
+        }
+
+        // Wait for live WebKit playback to begin and advance elapsed time.
+        appkit::wait_until("live WebKit playback advancing", Duration::from_secs(25), || {
+            let play_pause = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause");
+            let elapsed = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.elapsed");
+            let is_playing = play_pause.is_some_and(|v| {
+                appkit::extract_text(&v).to_lowercase().contains("pause")
+            });
+            let elapsed_nonzero = elapsed.is_some_and(|v| {
+                let txt = appkit::extract_text(&v);
+                !txt.is_empty() && txt != "0:00" && txt != "—"
+            });
+            is_playing && elapsed_nonzero
+        })?;
+
+        // P-2: Queue rows 1 and 2 (Add to Queue), then Play Next on row 3 via Song menu.
+        appkit::focus_view(&self.window, &table);
+        appkit::select_table_row(&table, 1)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Add to Queue"])?;
+        appkit::select_table_row(&table, 2)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Add to Queue"])?;
+        appkit::select_table_row(&table, 3)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Play Next"])?;
+
+        appkit::wait_until("queue header shows 4 items", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("4"))
+        })?;
+
+        let queue_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
+            .ok_or("missing queue.table")?;
+        let queue_table = appkit::resolve_table_view(&queue_view)
+            .ok_or("queue.table is not NSTableView")?;
+        if appkit::table_row_count(&queue_table) != 4 {
+            return Err(format!("expected 4 queue rows, got {}", appkit::table_row_count(&queue_table)));
+        }
+        let q1 = appkit::table_row_text(&queue_table, 1);
+        if !q1.contains("Back In Black") {
+            return Err(format!("Play Next did not place row 3 at index 1 (got '{q1}')"));
+        }
+
+        let play_button = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause")
+            .ok_or("missing transport")?;
+        let search_rect = appkit::view_frame_in_window(&search_field);
+        let play_rect = appkit::view_frame_in_window(&play_button);
+        if play_rect.origin.y > 72.0 || search_rect.origin.y <= play_rect.origin.y + play_rect.size.height {
+            return Err(format!("transport moved over the search bar during playback: {play_rect:?}"));
+        }
+        let shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "03-now-playing.png",
+        )?;
+
+        // P-3: Next and Previous transport buttons.
+        let next_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.next")
+            .ok_or("missing transport.next")?;
+        appkit::click_control(&next_btn)?;
+        appkit::wait_until("Next advanced to Back In Black", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Back In Black"))
+        })?;
+
+        let prev_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.previous")
+            .ok_or("missing transport.previous")?;
+        appkit::click_control(&prev_btn)?;
+        appkit::wait_until("Previous returned to YouTube Developers Live", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("YouTube Developers Live"))
+        })?;
+
+        // Toggle shuffle and repeat buttons.
+        let shuffle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.shuffle")
+            .ok_or("missing transport.shuffle")?;
+        appkit::click_control(&shuffle_btn)?;
+        let repeat_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.repeat")
+            .ok_or("missing transport.repeat")?;
+        appkit::click_control(&repeat_btn)?;
+
+        // P-6: Seek slider to 50% once playing.
+        appkit::wait_until("playing before seek", Duration::from_secs(15), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause")
+                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
+        })?;
+        let seek_slider = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+            .ok_or("missing transport.seek")?;
+        appkit::set_slider_fraction(&seek_slider, 0.5)?;
+        appkit::pump_run_loop(0.6);
+
+        // P-7: Close panel -> pauses; toggle panel back -> stays paused -> Play resumes.
+        let close_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close")
+            .ok_or("missing player.close")?;
+        appkit::click_control(&close_btn)?;
+        appkit::wait_until("player.pane hidden after close", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+        })?;
+        let play_pause = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause")
+            .ok_or("missing transport.playPause")?;
+        if !appkit::extract_text(&play_pause).to_lowercase().contains("play") {
+            return Err("playback did not pause when player.pane closed".to_string());
+        }
+
+        let toggle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
+            .ok_or("missing bar.playerToggle")?;
+        appkit::click_control(&toggle_btn)?;
+        appkit::wait_until("player.pane reopened", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+        })?;
+
+        // Minimize -> pauses -> restore.
+        self.window.miniaturize(None);
+        appkit::wait_until("paused on miniaturize", Duration::from_secs(5), || {
+            appkit::find_view_by_id(self.mtm, &self.window, "transport.playPause")
+                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("play"))
+        })?;
+        self.window.deminiaturize(None);
+        self.window.makeKeyAndOrderFront(None);
+        appkit::pump_run_loop(0.3);
+
+        // Clear queue -> placeholder and disabled transport.
+        appkit::invoke_menu_item_by_title(self.mtm, &["Clear Queue"])?;
+        appkit::wait_until("queue cleared placeholder visible", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.placeholder").is_some()
+        })?;
+        Ok(shot)
+    }
+
+    fn check_account_and_playlists(&mut self) -> Result<String, String> {
+        if let Some(close) = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close") {
+            appkit::click_control(&close)?;
+        }
+        // A-2 step 1: Click library.connect -> SigningIn -> Cancel.
+        let connect_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+            .ok_or("missing library.connect")?;
+        appkit::click_control(&connect_btn)?;
+        appkit::wait_until("signing-in cancel state", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Cancel"))
+        })?;
+        let cancel_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+            .ok_or("missing Cancel button library.connect")?;
+        appkit::click_control(&cancel_btn)?;
+        appkit::wait_until("returned to signed-out card", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Connect Google Account"))
+        })?;
+
+        // A-2 step 2: Connect for real against fixture account.
+        let connect_btn2 = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+            .ok_or("missing library.connect")?;
+        appkit::click_control(&connect_btn2)?;
+        appkit::wait_until("connected library playlists loaded", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(
+                self.mtm,
+                &self.window,
+                "library.playlist.PL_DRIVE_001",
+            )
+            .is_some()
+        })?;
+
+        // Select Drive playlist and verify entries, then click search.field (S-9).
+        appkit::select_table_row_by_cell_id(
+            self.mtm,
+            &self.window,
+            "library.panel",
+            "library.playlist.PL_DRIVE_001",
+        )?;
+        appkit::wait_until("Drive playlist entries loaded", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Drive"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                    .and_then(|v| appkit::resolve_table_view(&v))
+                    .is_some_and(|t| appkit::table_row_count(&t) >= 3)
+        })?;
+
+        // S-9: focus search.field to return to previous search results.
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::focus_view(&self.window, &search_field);
+        appkit::wait_until("returned to search view", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Songs"))
+        })?;
+
+        // A-3: Create new playlist via library.new button + sheet.
+        let new_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.new")
+            .ok_or("missing library.new")?;
+        appkit::click_control(&new_btn)?;
+        appkit::wait_until("new playlist sheet open", Duration::from_secs(3), || {
+            appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.name").is_some()
+                && appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.create")
+                    .is_some()
+        })?;
+        let name_field = appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.name")
+            .ok_or("missing sheet.newPlaylist.name")?;
+        appkit::set_text_field_value(&self.window, &name_field, "Road Trip")?;
+        let create_btn = appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.create")
+            .ok_or("missing sheet.newPlaylist.create")?;
+        appkit::click_control(&create_btn)?;
+
+        appkit::wait_until("new playlist selected and empty", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("This playlist is empty"))
+        })?;
+
+        // Find created playlist row ID.
+        let created_row = appkit::find_views_with_prefix(self.mtm, &self.window, "library.playlist.PL_CREATED_")
+            .into_iter()
+            .next()
+            .ok_or("new playlist row did not appear in library")?;
+        let created_id = appkit::view_identifier(&created_row)
+            .ok_or("missing identifier on created playlist row")?
+            .trim_start_matches("library.playlist.")
+            .to_string();
+
+        // A-4: Add same search result twice to the new playlist and verify both rows exist.
+        appkit::focus_view(&self.window, &search_field);
+        appkit::submit_search_field(&self.window, &search_field, "playable")?;
+        appkit::wait_until("search rows visible for playlist add", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|v| appkit::resolve_table_view(&v))
+                .is_some_and(|t| appkit::table_row_count(&t) > 0)
+        })?;
+
+        // Drive Add to Playlist menu item on the Road Trip destination.
+        let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .ok_or("missing content.table")?;
+        let table = appkit::resolve_table_view(&table_view)
+            .ok_or("content.table is not NSTableView")?;
+        appkit::focus_view(&self.window, &table);
+        appkit::select_table_row(&table, 0)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Road Trip"])?;
+        appkit::pump_run_loop(0.2);
+        appkit::invoke_menu_item_by_title(self.mtm, &["Road Trip"])?;
+
+        // Open Road Trip playlist and verify 2 duplicate occurrences.
+        appkit::select_table_row_by_cell_id(
+            self.mtm,
+            &self.window,
+            "library.panel",
+            &format!("library.playlist.{created_id}"),
+        )?;
+
+        appkit::wait_until("2 duplicate occurrences in new playlist", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|v| appkit::resolve_table_view(&v))
+                .is_some_and(|t| appkit::table_row_count(&t) == 2)
+        })?;
+
+        let shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "04-connected-playlist.png",
+        )?;
+
+        // A-5: Select #2 and remove it, confirm dialog if shown, verify 1 row remains.
+        let playlist_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .and_then(|v| appkit::resolve_table_view(&v))
+            .ok_or("missing playlist table")?;
+        appkit::focus_view(&self.window, &playlist_table);
+        appkit::select_table_row(&playlist_table, 1)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Remove from Playlist", "Remove from Playlist…"])?;
+        // If confirmation modal/sheet appeared, click Remove button.
+        appkit::pump_run_loop(0.2);
+        if let Some(sheet) = self.window.attachedSheet() {
+            if let Some(content) = sheet.contentView() {
+                click_button_titled_in_view(&content, "Remove");
+            }
+        }
+        appkit::wait_until("1 row remains after removing #2", Duration::from_secs(5), || {
+            appkit::table_row_count(&playlist_table) == 1
+        })?;
+
+        Ok(shot)
+    }
+
+    fn check_resize_and_accessibility(&mut self) -> Result<String, String> {
+        // Play Drive's first song so Now Playing is visible during minimum resize check (L-1).
+        let playlist_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .and_then(|v| appkit::resolve_table_view(&v))
+            .ok_or("missing content.table")?;
+        appkit::double_click_table_row(&playlist_table, 0)?;
+        appkit::wait_until("player.web visible for resize test", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.web").is_some()
+        })?;
+
+        // Attempt to resize smaller than minimum (700x500) to confirm 860x640 enforcement.
+        let clamped = self.window.minSize();
+        if clamped.width < 859.5 || clamped.height < 639.5 {
+            return Err(format!(
+                "window allowed shrinking below 860x640: {:.1}x{:.1}",
+                clamped.width, clamped.height
+            ));
+        }
+        let min_size = appkit::resize_window(&self.window, 860.0, 640.0);
+
+        let web_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.web")
+            .ok_or("missing player.web at minimum size")?;
+        let web_frame = web_view.frame();
+        if web_frame.size.width < 359.5 || web_frame.size.height < 201.5 {
+            return Err(format!(
+                "player.web smaller than 360x202 at minimum size: {:.1}x{:.1}",
+                web_frame.size.width, web_frame.size.height
+            ));
+        }
+
+        let library_panel = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel")
+            .ok_or("missing library.panel at minimum size")?;
+        let lib_width = library_panel.frame().size.width;
+        if lib_width > 80.0 {
+            return Err(format!(
+                "library.panel did not collapse to 72pt rail at minimum width (width={lib_width:.1})"
+            ));
+        }
+
+        let win_bounds = appkit::window_frame_in_screen(&self.window).size;
+        for id in [
+            "transport.previous",
+            "transport.playPause",
+            "transport.next",
+            "transport.shuffle",
+            "transport.repeat",
+            "transport.seek",
+            "transport.volume",
+            "bar.playerToggle",
+        ] {
+            let v = appkit::find_visible_view_by_id(self.mtm, &self.window, id)
+                .ok_or_else(|| format!("{id} not visible at minimum width"))?;
+            let rect = appkit::view_frame_in_window(&v);
+            if rect.origin.x < -1.0
+                || rect.origin.y < -1.0
+                || rect.origin.x + rect.size.width > win_bounds.width + 1.0
+                || rect.origin.y + rect.size.height > win_bounds.height + 1.0
+            {
+                return Err(format!("{id} clipped outside window bounds: {rect:?}"));
+            }
+        }
+
+        let ax_count = appkit::audit_accessibility(self.mtm, &self.window)?;
+        let shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "05-minimum-size.png",
+        )?;
+
+        // Restore default size before exiting.
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+
+        Ok(format!(
+            "min={:.0}x{:.0}, web={:.0}x{:.0}, rail={lib_width:.0}, ax_controls={ax_count}, {shot}",
+            min_size.width,
+            min_size.height,
+            web_frame.size.width,
+            web_frame.size.height
+        ))
+    }
+}
+
+fn click_button_titled_in_view(root: &objc2_app_kit::NSView, title: &str) {
+    if let Ok(btn) = root.retain().downcast::<objc2_app_kit::NSButton>() {
+        if btn.title().to_string() == title || appkit::extract_text(root) == title {
+            let _ = appkit::click_control(root);
+            return;
+        }
+    }
+    for sub in root.subviews().iter() {
+        click_button_titled_in_view(&sub, title);
+    }
+}
+
+fn oauth_browser_test() -> bool {
+    std::env::var("YTRUST_SELFTEST_SCENARIO").as_deref() == Ok("oauth")
+}
+
+/// Start the debug foreground UI self-test once `YTRUST_SELFTEST` is set.
+/// Schedules execution on the main run loop so `NSApplication::run` is active first.
+pub fn start(mtm: MainThreadMarker, window: &NSWindow) {
+    let Some(out_dir) = std::env::var_os("YTRUST_SELFTEST").map(PathBuf::from) else {
+        return;
+    };
+    if !Path::new(&out_dir).exists() {
+        let _ = fs::create_dir_all(&out_dir);
+    }
+
+    let window = window.retain();
+    let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+        let mut runner = SelfTestRunner::new(mtm, window.clone(), out_dir.clone());
+        runner.run_all();
+    });
+    unsafe {
+        let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.3, false, &block);
+    }
+}

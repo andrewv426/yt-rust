@@ -1,0 +1,24 @@
+{
+  "kind": "youtube#playlistListResponse",
+  "pageInfo": {
+    "totalResults": 3,
+    "resultsPerPage": 2
+  },
+  "items": [
+    {
+      "kind": "youtube#playlist",
+      "id": "LL",
+      "snippet": {
+        "title": "Liked videos",
+        "channelId": "UC_TEST_CHANNEL",
+        "channelTitle": "Test Listener"
+      },
+      "status": {
+        "privacyStatus": "private"
+      },
+      "contentDetails": {
+        "itemCount": 12
+      }
+    }
+  ]
+}

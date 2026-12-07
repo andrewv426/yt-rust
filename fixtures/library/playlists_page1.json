@@ -1,0 +1,40 @@
+{
+  "kind": "youtube#playlistListResponse",
+  "nextPageToken": "CDIQAA",
+  "pageInfo": {
+    "totalResults": 3,
+    "resultsPerPage": 2
+  },
+  "items": [
+    {
+      "kind": "youtube#playlist",
+      "id": "PL_DRIVE_001",
+      "snippet": {
+        "title": "Drive",
+        "channelId": "UC_TEST_CHANNEL",
+        "channelTitle": "Test Listener"
+      },
+      "status": {
+        "privacyStatus": "private"
+      },
+      "contentDetails": {
+        "itemCount": 4
+      }
+    },
+    {
+      "kind": "youtube#playlist",
+      "id": "PL_FOCUS_002",
+      "snippet": {
+        "title": "Focus",
+        "channelId": "UC_TEST_CHANNEL",
+        "channelTitle": "Test Listener"
+      },
+      "status": {
+        "privacyStatus": "unlisted"
+      },
+      "contentDetails": {
+        "itemCount": 0
+      }
+    }
+  ]
+}

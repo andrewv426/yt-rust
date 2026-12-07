@@ -1,0 +1,653 @@
+use std::path::Path;
+use std::fs;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
+use objc2::{MainThreadMarker, Message as _, msg_send};
+use objc2_app_kit::{
+    NSAccessibility, NSApplication, NSBitmapImageRep, NSButton, NSColorSpace, NSControl, NSEvent,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate, NSAppearanceCustomization, NSResponder, NSScrollView,
+    NSSlider, NSTableView, NSText, NSTextField, NSView, NSWindow,
+};
+use objc2_foundation::{
+    NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+};
+use objc2_web_kit::WKWebView;
+
+/// Pump the main AppKit run loop for `secs` without blocking UI, WebKit, or timers.
+pub fn pump_run_loop(secs: f64) {
+    let run_loop = NSRunLoop::mainRunLoop();
+    let deadline = Instant::now() + Duration::from_secs_f64(secs.max(0.01));
+    while Instant::now() < deadline {
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64()
+            .min(0.05);
+        run_loop.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(step.max(0.005)));
+    }
+}
+
+/// Poll `predicate` while pumping the main run loop until it returns `true` or `timeout` elapses.
+pub fn wait_until(
+    label: &str,
+    timeout: Duration,
+    mut predicate: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let run_loop = NSRunLoop::mainRunLoop();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {label}"));
+        }
+        run_loop.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+    }
+}
+
+/// Collect all candidate roots (`window`, attached sheet, and any visible app windows/popovers).
+fn candidate_roots(mtm: MainThreadMarker, window: &NSWindow) -> Vec<Retained<NSView>> {
+    let mut roots = Vec::new();
+    if let Some(sheet) = window.attachedSheet() {
+        if let Some(view) = sheet.contentView() {
+            roots.push(view);
+        }
+    }
+    if let Some(view) = window.contentView() {
+        roots.push(view);
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows().iter() {
+        if Retained::as_ptr(&win) == (window as *const NSWindow) {
+            continue;
+        }
+        if win.isVisible() {
+            if let Some(view) = win.contentView() {
+                roots.push(view);
+            }
+        }
+    }
+    roots
+}
+
+fn collect_views_matching(
+    root: &NSView,
+    pred: &impl Fn(&NSView) -> bool,
+    out: &mut Vec<Retained<NSView>>,
+) {
+    if pred(root) {
+        out.push(root.retain());
+    }
+    for sub in root.subviews().iter() {
+        collect_views_matching(&sub, pred, out);
+    }
+}
+
+pub fn view_identifier(view: &NSView) -> Option<String> {
+    NSAccessibility::accessibilityIdentifier(view).map(|s| s.to_string())
+}
+
+/// Find the first view matching `accessibilityIdentifier == id` across the window, sheets, and popovers.
+pub fn find_view_by_id(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    id: &str,
+) -> Option<Retained<NSView>> {
+    find_views_by_id(mtm, window, id).into_iter().next()
+}
+
+/// Find all views matching `accessibilityIdentifier == id`.
+pub fn find_views_by_id(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    id: &str,
+) -> Vec<Retained<NSView>> {
+    let mut matches = Vec::new();
+    for root in candidate_roots(mtm, window) {
+        collect_views_matching(
+            &root,
+            &|view| view_identifier(view).as_deref() == Some(id),
+            &mut matches,
+        );
+    }
+    matches
+}
+
+/// Find any view whose `accessibilityIdentifier` starts with `prefix`.
+pub fn find_views_with_prefix(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    prefix: &str,
+) -> Vec<Retained<NSView>> {
+    let mut matches = Vec::new();
+    for root in candidate_roots(mtm, window) {
+        collect_views_matching(
+            &root,
+            &|view| {
+                view_identifier(view)
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(prefix))
+            },
+            &mut matches,
+        );
+    }
+    matches
+}
+
+pub fn find_visible_view_by_id(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    id: &str,
+) -> Option<Retained<NSView>> {
+    find_views_by_id(mtm, window, id)
+        .into_iter()
+        .find(|v| is_view_effectively_visible(v))
+}
+
+pub fn is_view_effectively_visible(view: &NSView) -> bool {
+    if view.window().is_none() || view.isHiddenOrHasHiddenAncestor() {
+        return false;
+    }
+    let frame = view.frame();
+    frame.size.width > 0.5 && frame.size.height > 0.5
+}
+
+pub fn find_webkit_views(mtm: MainThreadMarker, window: &NSWindow) -> Vec<Retained<WKWebView>> {
+    let mut out = Vec::new();
+    for root in candidate_roots(mtm, window) {
+        let mut views = Vec::new();
+        collect_views_matching(&root, &|_| true, &mut views);
+        for v in views {
+            if let Ok(wv) = v.downcast::<WKWebView>() {
+                out.push(wv);
+            }
+        }
+    }
+    out
+}
+
+pub fn is_view_focused(window: &NSWindow, view: &NSView) -> bool {
+    let Some(responder) = window.firstResponder() else {
+        return false;
+    };
+    let resp_ptr = Retained::as_ptr(&responder) as *const AnyObject;
+    let view_ptr = (view as *const NSView) as *const AnyObject;
+    if resp_ptr == view_ptr {
+        return true;
+    }
+    if let Ok(control) = view.retain().downcast::<NSControl>() {
+        if let Some(editor) = control.currentEditor() {
+            let editor_ptr = Retained::as_ptr(&editor) as *const AnyObject;
+            if resp_ptr == editor_ptr {
+                return true;
+            }
+        }
+    }
+    if let Ok(resp_view) = responder.downcast::<NSView>() {
+        let mut cursor = Some(resp_view);
+        while let Some(v) = cursor {
+            if (Retained::as_ptr(&v) as *const AnyObject) == view_ptr {
+                return true;
+            }
+            cursor = unsafe { v.superview() };
+        }
+    }
+    false
+}
+
+/// Extract readable text from a control, label, button, or container view's visible text descendants.
+pub fn extract_text(view: &NSView) -> String {
+    if let Ok(tf) = view.retain().downcast::<NSTextField>() {
+        let s = tf.stringValue().to_string();
+        if !s.trim().is_empty() {
+            return s;
+        }
+    }
+    if let Ok(btn) = view.retain().downcast::<NSButton>() {
+        let t = btn.title().to_string();
+        if !t.trim().is_empty() {
+            return t;
+        }
+    }
+    if let Some(label) = NSAccessibility::accessibilityLabel(view) {
+        let s = label.to_string();
+        if !s.trim().is_empty() {
+            return s;
+        }
+    }
+    let mut parts = Vec::new();
+    collect_descendant_text(view, &mut parts);
+    parts.join(" ")
+}
+
+fn collect_descendant_text(view: &NSView, out: &mut Vec<String>) {
+    if view.isHidden() {
+        return;
+    }
+    if let Ok(tf) = view.retain().downcast::<NSTextField>() {
+        let s = tf.stringValue().to_string();
+        if !s.trim().is_empty() {
+            out.push(s);
+        }
+    } else if let Ok(btn) = view.retain().downcast::<NSButton>() {
+        let t = btn.title().to_string();
+        if !t.trim().is_empty() {
+            out.push(t);
+        }
+    }
+    for sub in view.subviews().iter() {
+        collect_descendant_text(&sub, out);
+    }
+}
+
+pub fn control_is_enabled(view: &NSView) -> Result<bool, String> {
+    let control = view
+        .retain()
+        .downcast::<NSControl>()
+        .map_err(|_| "view is not an NSControl".to_string())?;
+    Ok(control.isEnabled())
+}
+
+pub fn click_control(view: &NSView) -> Result<(), String> {
+    let control = view
+        .retain()
+        .downcast::<NSControl>()
+        .map_err(|_| "view is not an NSControl".to_string())?;
+    if !control.isEnabled() {
+        return Err("control is disabled".to_string());
+    }
+    unsafe { control.performClick(None) };
+    pump_run_loop(0.08);
+    Ok(())
+}
+
+pub fn focus_view(window: &NSWindow, view: &NSView) -> bool {
+    let responder: &NSResponder = view;
+    let ok = window.makeFirstResponder(Some(responder));
+    pump_run_loop(0.05);
+    ok
+}
+
+pub fn send_key_event(
+    window: &NSWindow,
+    chars: &str,
+    key_code: u16,
+    flags: NSEventModifierFlags,
+) -> Result<(), String> {
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let chars_ns = NSString::from_str(chars);
+    let down = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::new(0.0, 0.0),
+        flags,
+        uptime,
+        window.windowNumber(),
+        None,
+        &chars_ns,
+        &chars_ns,
+        false,
+        key_code,
+    )
+    .ok_or("failed to create KeyDown NSEvent")?;
+    window.sendEvent(&down);
+
+    let up = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyUp,
+        NSPoint::new(0.0, 0.0),
+        flags,
+        uptime + 0.01,
+        window.windowNumber(),
+        None,
+        &chars_ns,
+        &chars_ns,
+        false,
+        key_code,
+    )
+    .ok_or("failed to create KeyUp NSEvent")?;
+    window.sendEvent(&up);
+    pump_run_loop(0.08);
+    Ok(())
+}
+
+pub fn set_text_field_value(window: &NSWindow, view: &NSView, text: &str) -> Result<(), String> {
+    let control = view
+        .retain()
+        .downcast::<NSControl>()
+        .map_err(|_| "target view is not an NSControl".to_string())?;
+    focus_view(window, view);
+    let ns_text = NSString::from_str(text);
+    control.setStringValue(&ns_text);
+    if let Some(editor) = control.currentEditor() {
+        let editor_view: Retained<NSText> = editor;
+        editor_view.setString(&ns_text);
+    }
+    // Notify NSTextField/NSSearchField delegates if they listen to controlTextDidChange or action.
+    unsafe {
+        let _: () = msg_send![&control, textDidChange: Option::<&AnyObject>::None];
+    }
+    pump_run_loop(0.05);
+    Ok(())
+}
+
+pub fn submit_search_field(window: &NSWindow, view: &NSView, query: &str) -> Result<(), String> {
+    set_text_field_value(window, view, query)?;
+    send_key_event(window, "\r", 36, NSEventModifierFlags::empty())?;
+    pump_run_loop(0.12);
+    Ok(())
+}
+
+pub fn resolve_table_view(view: &NSView) -> Option<Retained<NSTableView>> {
+    if let Ok(table) = view.retain().downcast::<NSTableView>() {
+        return Some(table);
+    }
+    if let Ok(scroll) = view.retain().downcast::<NSScrollView>() {
+        if let Some(doc) = scroll.documentView() {
+            if let Ok(table) = doc.downcast::<NSTableView>() {
+                return Some(table);
+            }
+        }
+    }
+    let mut stack = vec![view.retain()];
+    while let Some(v) = stack.pop() {
+        if let Ok(table) = v.retain().downcast::<NSTableView>() {
+            return Some(table);
+        }
+        for sub in v.subviews().iter() {
+            stack.push(sub);
+        }
+    }
+    None
+}
+
+pub fn table_row_count(table: &NSTableView) -> usize {
+    table.numberOfRows().max(0) as usize
+}
+
+pub fn table_row_text(table: &NSTableView, row: usize) -> String {
+    let mut parts = Vec::new();
+    let cols = table.numberOfColumns();
+    for col in 0..cols {
+        if let Some(cell) = table.viewAtColumn_row_makeIfNecessary(col, row as isize, false) {
+            let txt = extract_text(&cell);
+            if !txt.trim().is_empty() {
+                parts.push(txt);
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(row_view) = table.rowViewAtRow_makeIfNecessary(row as isize, false) {
+            return extract_text(&row_view);
+        }
+    }
+    parts.join(" | ")
+}
+
+pub fn select_table_row(table: &NSTableView, row: usize) -> Result<(), String> {
+    let count = table_row_count(table);
+    if row >= count {
+        return Err(format!("row {row} out of range (rows={count})"));
+    }
+    let idx = NSIndexSet::indexSetWithIndex(row);
+    table.selectRowIndexes_byExtendingSelection(&idx, false);
+    table.scrollRowToVisible(row as isize);
+    pump_run_loop(0.08);
+    Ok(())
+}
+
+pub fn double_click_table_row(table: &NSTableView, row: usize) -> Result<(), String> {
+    select_table_row(table, row)?;
+    let action = table
+        .doubleAction()
+        .ok_or("NSTableView has no doubleAction configured")?;
+    let target = table.target();
+    let ok = unsafe { table.sendAction_to(Some(action), target.as_deref()) };
+    if !ok {
+        return Err("table doubleAction returned false".to_string());
+    }
+    pump_run_loop(0.12);
+    Ok(())
+}
+
+pub fn scroll_table_to_last_row(table: &NSTableView) -> Result<(), String> {
+    let count = table_row_count(table);
+    if count == 0 {
+        return Err("table has 0 rows".to_string());
+    }
+    table.scrollRowToVisible((count - 1) as isize);
+    pump_run_loop(0.15);
+    Ok(())
+}
+
+pub fn select_table_row_by_cell_id(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    container_id: &str,
+    cell_id: &str,
+) -> Result<(), String> {
+    let container = find_visible_view_by_id(mtm, window, container_id)
+        .ok_or_else(|| format!("missing visible {container_id}"))?;
+    let table = resolve_table_view(&container)
+        .ok_or_else(|| format!("{container_id} has no NSTableView"))?;
+    let cell = find_visible_view_by_id(mtm, window, cell_id)
+        .ok_or_else(|| format!("missing visible {cell_id}"))?;
+    let row = table.rowForView(&cell);
+    if row < 0 {
+        return Err(format!("{cell_id} is not inside {container_id} table rows"));
+    }
+    focus_view(window, &table);
+    select_table_row(&table, row as usize)
+}
+
+pub fn set_slider_fraction(view: &NSView, fraction: f64) -> Result<(), String> {
+    let slider = view
+        .retain()
+        .downcast::<NSSlider>()
+        .map_err(|_| "view is not an NSSlider".to_string())?;
+    if !slider.isEnabled() {
+        return Err("slider is disabled".to_string());
+    }
+    let min = slider.minValue();
+    let max = slider.maxValue();
+    let val = min + (max - min) * fraction.clamp(0.0, 1.0);
+    slider.setDoubleValue(val);
+    if let Some(action) = slider.action() {
+        let target = slider.target();
+        unsafe {
+            let _ = slider.sendAction_to(Some(action), target.as_deref());
+        }
+    }
+    pump_run_loop(0.1);
+    Ok(())
+}
+
+/// Find a menu item in the application's main menu by path or leaf title and invoke it.
+pub fn invoke_menu_item_by_title(mtm: MainThreadMarker, title_candidates: &[&str]) -> Result<(), String> {
+    let app = NSApplication::sharedApplication(mtm);
+    let main_menu = app
+        .mainMenu()
+        .ok_or("NSApplication has no mainMenu")?;
+    main_menu.update();
+    if let Some((menu, idx)) = find_menu_item_recursive(&main_menu, title_candidates) {
+        let item = menu
+            .itemAtIndex(idx)
+            .ok_or("menu item vanished before invocation")?;
+        if !item.isEnabled() {
+            return Err(format!("menu item '{}' is disabled", item.title()));
+        }
+        menu.performActionForItemAtIndex(idx);
+        pump_run_loop(0.1);
+        return Ok(());
+    }
+    Err(format!("menu item not found: {title_candidates:?}"))
+}
+
+fn find_menu_item_recursive(
+    menu: &NSMenu,
+    title_candidates: &[&str],
+) -> Option<(Retained<NSMenu>, isize)> {
+    if let Some(delegate) = menu.delegate()
+        && delegate.respondsToSelector(objc2::sel!(menuNeedsUpdate:))
+    {
+        delegate.menuNeedsUpdate(menu);
+    }
+    menu.update();
+    let items = menu.itemArray();
+    for (idx, item) in items.iter().enumerate() {
+        let title = item.title().to_string();
+        if title_candidates.iter().any(|cand| title == *cand) {
+            return Some((menu.retain(), idx as isize));
+        }
+        if let Some(sub) = item.submenu() {
+            if let Some(found) = find_menu_item_recursive(&sub, title_candidates) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn resize_window(window: &NSWindow, width: f64, height: f64) -> NSSize {
+    let mut frame = window.frame();
+    frame.size = NSSize::new(width, height);
+    window.setFrame_display(frame, true);
+    window.layoutIfNeeded();
+    pump_run_loop(0.2);
+    window.frame().size
+}
+
+pub fn window_frame_in_screen(window: &NSWindow) -> NSRect {
+    window.frame()
+}
+
+pub fn view_frame_in_window(view: &NSView) -> NSRect {
+    view.convertRect_toView(view.bounds(), None)
+}
+
+pub fn is_dark_appearance(window: &NSWindow) -> bool {
+    let name = window.effectiveAppearance().name().to_string();
+    name.contains("Dark")
+}
+
+/// Capture the window via macOS `screencapture` and verify PNG decoding, dimensions, and dark content.
+pub fn capture_and_verify_screenshot(
+    window: &NSWindow,
+    out_dir: &Path,
+    filename: &str,
+) -> Result<String, String> {
+    pump_run_loop(0.15);
+    let path = out_dir.join(filename);
+    let win_id = window.windowNumber();
+
+    let request = out_dir.join("capture.tmp");
+    fs::write(&request, format!("{win_id} {filename}\n")).map_err(|e| e.to_string())?;
+    fs::rename(request, out_dir.join("capture.request")).map_err(|e| e.to_string())?;
+    wait_until("guest window screenshot", Duration::from_secs(6), || path.is_file())?;
+
+    let path_str = path.to_string_lossy();
+    let data = NSData::dataWithContentsOfFile(&NSString::from_str(&path_str))
+        .ok_or_else(|| format!("could not read screenshot file {}", path.display()))?;
+    let rep = NSBitmapImageRep::imageRepWithData(&data)
+        .ok_or_else(|| format!("invalid PNG data in {}", path.display()))?;
+    let w = rep.pixelsWide();
+    let h = rep.pixelsHigh();
+    if w < 400 || h < 300 {
+        return Err(format!(
+            "screenshot {} unexpectedly small: {w}x{h}",
+            path.display()
+        ));
+    }
+
+    let srgb = NSColorSpace::sRGBColorSpace();
+    let mut min_lum = 1.0_f64;
+    let mut max_lum = 0.0_f64;
+    let mut sum_lum = 0.0_f64;
+    let mut samples = 0usize;
+    let step_x = (w / 16).max(1);
+    let step_y = (h / 12).max(1);
+
+    let mut y = step_y / 2;
+    while y < h {
+        let mut x = step_x / 2;
+        while x < w {
+            if let Some(color) = rep.colorAtX_y(x, y) {
+                if let Some(rgb) = color.colorUsingColorSpace(&srgb) {
+                    let lum = 0.2126 * rgb.redComponent()
+                        + 0.7152 * rgb.greenComponent()
+                        + 0.0722 * rgb.blueComponent();
+                    min_lum = min_lum.min(lum);
+                    max_lum = max_lum.max(lum);
+                    sum_lum += lum;
+                    samples += 1;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if samples == 0 {
+        return Err(format!("could not sample pixels from {}", path.display()));
+    }
+    let avg_lum = sum_lum / samples as f64;
+    if avg_lum > 0.45 {
+        return Err(format!(
+            "screenshot {} appears too bright for dark UI (avg_lum={avg_lum:.3})",
+            path.display()
+        ));
+    }
+    if (max_lum - min_lum) < 0.05 {
+        return Err(format!(
+            "screenshot {} appears visually uniform/blank (min={min_lum:.3}, max={max_lum:.3})",
+            path.display()
+        ));
+    }
+
+    Ok(format!(
+        "{filename} ({w}x{h}, bytes={}, avg_lum={avg_lum:.3}, contrast={:.3})",
+        data.len(),
+        max_lum - min_lum
+    ))
+}
+
+/// Audit visible interactive controls (`NSButton`, `NSSlider`) for non-empty accessible labels.
+pub fn audit_accessibility(mtm: MainThreadMarker, window: &NSWindow) -> Result<usize, String> {
+    let mut checked = 0usize;
+    for root in candidate_roots(mtm, window) {
+        let mut views = Vec::new();
+        collect_views_matching(&root, &|_| true, &mut views);
+        for view in views {
+            if !is_view_effectively_visible(&view) {
+                continue;
+            }
+            let is_button = view.retain().downcast::<NSButton>().is_ok();
+            let is_slider = view.retain().downcast::<NSSlider>().is_ok();
+            if !is_button && !is_slider {
+                continue;
+            }
+            checked += 1;
+            let label = NSAccessibility::accessibilityLabel(&*view)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let title = view
+                .retain()
+                .downcast::<NSButton>()
+                .ok()
+                .map(|b| b.title().to_string())
+                .unwrap_or_default();
+            if label.trim().is_empty() && title.trim().is_empty() {
+                let id = view_identifier(&view).unwrap_or_else(|| "<unidentified>".to_string());
+                return Err(format!("visible control '{id}' has empty AX label and title"));
+            }
+        }
+    }
+    if checked == 0 {
+        return Err("no visible NSButton/NSSlider controls found in window".to_string());
+    }
+    Ok(checked)
+}
+
+/// Helper to check whether `view` responds to `isMainThread` / `Bool` helper if needed.
+#[allow(dead_code)]
+fn _bool_unused(_: Bool) {}

@@ -1,0 +1,21 @@
+{
+  "responseContext": {
+    "serviceTrackingParams": [
+      {
+        "service": "GFEEDBACK",
+        "params": [
+          {
+            "key": "logged_in",
+            "value": "0"
+          }
+        ]
+      }
+    ]
+  },
+  "contents": {
+    "unexpectedSearchFormatRenderer": {
+      "version": 99,
+      "results": []
+    }
+  }
+}

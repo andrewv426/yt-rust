@@ -1,0 +1,66 @@
+{
+  "kind": "youtube#playlistItemListResponse",
+  "nextPageToken": "EAAaBlBUOkNBRQ",
+  "pageInfo": {
+    "totalResults": 4,
+    "resultsPerPage": 3
+  },
+  "items": [
+    {
+      "kind": "youtube#playlistItem",
+      "id": "PLI_OCCURRENCE_1",
+      "snippet": {
+        "position": 0,
+        "title": "One More Time",
+        "videoOwnerChannelTitle": "Daft Punk",
+        "resourceId": {
+          "kind": "youtube#video",
+          "videoId": "FGBhQbmPwH8"
+        }
+      },
+      "contentDetails": {
+        "videoId": "FGBhQbmPwH8"
+      },
+      "status": {
+        "privacyStatus": "public"
+      }
+    },
+    {
+      "kind": "youtube#playlistItem",
+      "id": "PLI_OCCURRENCE_2_DUP",
+      "snippet": {
+        "position": 1,
+        "title": "One More Time",
+        "videoOwnerChannelTitle": "Daft Punk",
+        "resourceId": {
+          "kind": "youtube#video",
+          "videoId": "FGBhQbmPwH8"
+        }
+      },
+      "contentDetails": {
+        "videoId": "FGBhQbmPwH8"
+      },
+      "status": {
+        "privacyStatus": "public"
+      }
+    },
+    {
+      "kind": "youtube#playlistItem",
+      "id": "PLI_OCCURRENCE_3_PRIVATE",
+      "snippet": {
+        "position": 2,
+        "title": "Private video",
+        "resourceId": {
+          "kind": "youtube#video",
+          "videoId": "PRIV_VID_001"
+        }
+      },
+      "contentDetails": {
+        "videoId": "PRIV_VID_001"
+      },
+      "status": {
+        "privacyStatus": "private"
+      }
+    }
+  ]
+}

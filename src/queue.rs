@@ -1,0 +1,692 @@
+use std::collections::{HashSet, VecDeque};
+
+use rand::Rng;
+
+use crate::model::{EntryId, Song};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvanceCause {
+    NaturalEnd,
+    ExplicitNext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub id: EntryId,
+    pub song: Song,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoveOutcome {
+    pub removed_current: bool,
+    pub new_current: Option<EntryId>,
+    pub should_continue_playback: bool,
+    pub queue_became_empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queue {
+    entries: Vec<QueueEntry>,
+    current: Option<EntryId>,
+    next_entry_id: u64,
+    history: Vec<EntryId>,
+    shuffle: bool,
+    shuffle_played: HashSet<EntryId>,
+    requested_next: VecDeque<EntryId>,
+    repeat: RepeatMode,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Queue {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            current: None,
+            next_entry_id: 1,
+            history: Vec::new(),
+            shuffle: false,
+            shuffle_played: HashSet::new(),
+            requested_next: VecDeque::new(),
+            repeat: RepeatMode::Off,
+        }
+    }
+
+    pub fn entries(&self) -> &[QueueEntry] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn current_id(&self) -> Option<EntryId> {
+        self.current
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        let cur = self.current?;
+        self.index_of(cur)
+    }
+
+    pub fn current_entry(&self) -> Option<&QueueEntry> {
+        let idx = self.current_index()?;
+        self.entries.get(idx)
+    }
+
+    pub fn entry(&self, id: EntryId) -> Option<&QueueEntry> {
+        self.index_of(id).and_then(|idx| self.entries.get(idx))
+    }
+
+    pub fn index_of(&self, id: EntryId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    pub fn repeat(&self) -> RepeatMode {
+        self.repeat
+    }
+
+    pub fn history(&self) -> &[EntryId] {
+        &self.history
+    }
+
+    pub fn is_played(&self, id: EntryId) -> bool {
+        if self.current == Some(id) {
+            return false;
+        }
+        if self.shuffle {
+            return self.shuffle_played.contains(&id);
+        }
+        match (self.current_index(), self.index_of(id)) {
+            (Some(cur_idx), Some(idx)) => idx < cur_idx,
+            _ => false,
+        }
+    }
+
+    pub fn can_previous(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub fn can_next(&self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        if self.current.is_none() {
+            return true;
+        }
+        if self.repeat == RepeatMode::All {
+            return true;
+        }
+        if self.shuffle {
+            return self
+                .entries
+                .iter()
+                .any(|entry| !self.shuffle_played.contains(&entry.id));
+        }
+        self.current_index()
+            .is_some_and(|idx| idx + 1 < self.entries.len())
+    }
+
+    pub fn set_shuffle(&mut self, enabled: bool) {
+        if self.shuffle == enabled {
+            return;
+        }
+        self.shuffle = enabled;
+        self.shuffle_played.clear();
+        if enabled {
+            if let Some(cur) = self.current {
+                self.shuffle_played.insert(cur);
+            }
+        }
+    }
+
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.set_shuffle(!self.shuffle);
+        self.shuffle
+    }
+
+    pub fn set_repeat(&mut self, mode: RepeatMode) {
+        self.repeat = mode;
+    }
+
+    pub fn cycle_repeat(&mut self) -> RepeatMode {
+        self.repeat = self.repeat.cycle();
+        self.repeat
+    }
+
+    /// Inserts new entries right after the current entry, makes the first one current,
+    /// and returns its `EntryId`.
+    pub fn play_now(&mut self, songs: impl IntoIterator<Item = Song>) -> Option<EntryId> {
+        let new_entries = self.allocate_entries(songs);
+        let first_id = new_entries.first()?.id;
+        let insert_at = self.current_index().map_or(0, |idx| idx + 1);
+
+        if let Some(prev) = self.current {
+            self.history.push(prev);
+        }
+
+        self.entries.splice(insert_at..insert_at, new_entries);
+        self.current = Some(first_id);
+        if self.shuffle {
+            self.shuffle_played.insert(first_id);
+        }
+        Some(first_id)
+    }
+
+    /// Inserts new entries right after the current entry without interrupting playback.
+    /// If the queue was empty, the first inserted entry becomes current.
+    pub fn play_next(&mut self, songs: impl IntoIterator<Item = Song>) -> Vec<EntryId> {
+        let new_entries = self.allocate_entries(songs);
+        if new_entries.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<EntryId> = new_entries.iter().map(|entry| entry.id).collect();
+        let insert_at = self.current_index().map_or(0, |idx| idx + 1);
+        self.entries.splice(insert_at..insert_at, new_entries);
+
+        if self.current.is_none() {
+            let first = ids[0];
+            self.current = Some(first);
+            if self.shuffle {
+                self.shuffle_played.insert(first);
+            }
+        }
+        for &id in ids.iter().rev() {
+            if Some(id) != self.current {
+                self.requested_next.push_front(id);
+            }
+        }
+        ids
+    }
+
+    /// Appends new entries to the end of the queue without interrupting playback.
+    /// If the queue was empty, the first inserted entry becomes current.
+    pub fn add(&mut self, songs: impl IntoIterator<Item = Song>) -> Vec<EntryId> {
+        let new_entries = self.allocate_entries(songs);
+        if new_entries.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<EntryId> = new_entries.iter().map(|entry| entry.id).collect();
+        self.entries.extend(new_entries);
+
+        if self.current.is_none() {
+            let first = ids[0];
+            self.current = Some(first);
+            if self.shuffle {
+                self.shuffle_played.insert(first);
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn insert_after(&mut self, anchor: EntryId, songs: Vec<Song>) -> Option<EntryId> {
+        let insert_at = self.index_of(anchor)? + 1;
+        let entries = self.allocate_entries(songs);
+        let last = entries.last().map(|entry| entry.id).unwrap_or(anchor);
+        self.entries.splice(insert_at..insert_at, entries);
+        Some(last)
+    }
+
+    /// Selects an existing queue occurrence by its `EntryId`.
+    pub fn select(&mut self, id: EntryId) -> Option<EntryId> {
+        self.index_of(id)?;
+        self.requested_next.retain(|&requested| requested != id);
+        if self.current != Some(id) {
+            if let Some(prev) = self.current {
+                self.history.push(prev);
+            }
+            self.current = Some(id);
+        }
+        if self.shuffle {
+            self.shuffle_played.insert(id);
+        }
+        Some(id)
+    }
+
+    pub fn advance(&mut self, cause: AdvanceCause) -> Option<EntryId> {
+        let mut rng = rand::thread_rng();
+        self.advance_with_rng(cause, &mut rng)
+    }
+
+    pub fn advance_with_rng<R: Rng>(&mut self, cause: AdvanceCause, rng: &mut R) -> Option<EntryId> {
+        if self.entries.is_empty() {
+            self.current = None;
+            return None;
+        }
+
+        if cause == AdvanceCause::NaturalEnd && self.repeat == RepeatMode::One {
+            if let Some(cur) = self.current {
+                if self.shuffle {
+                    self.shuffle_played.insert(cur);
+                }
+                return Some(cur);
+            }
+        }
+
+        let next_id = if self.shuffle && !self.requested_next.is_empty() {
+            self.requested_next[0]
+        } else if self.shuffle {
+            let unplayed: Vec<EntryId> = self
+                .entries
+                .iter()
+                .filter(|entry| !self.shuffle_played.contains(&entry.id))
+                .map(|entry| entry.id)
+                .collect();
+
+            if !unplayed.is_empty() {
+                let pick = rng.gen_range(0..unplayed.len());
+                unplayed[pick]
+            } else if self.repeat == RepeatMode::All {
+                self.shuffle_played.clear();
+                let candidates: Vec<EntryId> = if self.entries.len() > 1 {
+                    self.entries
+                        .iter()
+                        .filter(|entry| Some(entry.id) != self.current)
+                        .map(|entry| entry.id)
+                        .collect()
+                } else {
+                    self.entries.iter().map(|entry| entry.id).collect()
+                };
+                let pick = rng.gen_range(0..candidates.len());
+                candidates[pick]
+            } else {
+                return None;
+            }
+        } else {
+            match self.current_index() {
+                Some(idx) if idx + 1 < self.entries.len() => self.entries[idx + 1].id,
+                Some(_) if self.repeat == RepeatMode::All => self.entries[0].id,
+                Some(_) => return None,
+                None => self.entries[0].id,
+            }
+        };
+
+        if let Some(prev) = self.current {
+            if prev != next_id {
+                self.history.push(prev);
+            }
+        }
+        self.current = Some(next_id);
+        self.requested_next.retain(|&requested| requested != next_id);
+        if self.shuffle {
+            self.shuffle_played.insert(next_id);
+        }
+        Some(next_id)
+    }
+
+    pub fn previous(&mut self) -> Option<EntryId> {
+        while let Some(prev_id) = self.history.pop() {
+            if self.index_of(prev_id).is_some() {
+                self.current = Some(prev_id);
+                if self.shuffle {
+                    self.shuffle_played.insert(prev_id);
+                }
+                return Some(prev_id);
+            }
+        }
+        None
+    }
+
+    pub fn remove(&mut self, ids: &[EntryId]) -> RemoveOutcome {
+        let mut rng = rand::thread_rng();
+        self.remove_with_rng(ids, &mut rng)
+    }
+
+    pub fn remove_with_rng<R: Rng>(&mut self, ids: &[EntryId], rng: &mut R) -> RemoveOutcome {
+        let to_remove: HashSet<EntryId> = ids.iter().copied().collect();
+        if to_remove.is_empty() || !self.entries.iter().any(|entry| to_remove.contains(&entry.id)) {
+            return RemoveOutcome {
+                removed_current: false,
+                new_current: self.current,
+                should_continue_playback: false,
+                queue_became_empty: self.entries.is_empty(),
+            };
+        }
+
+        let removing_current = self.current.is_some_and(|cur| to_remove.contains(&cur));
+        let candidate_next = if removing_current {
+            self.next_surviving_after_current(&to_remove, rng)
+        } else {
+            None
+        };
+
+        self.entries.retain(|entry| !to_remove.contains(&entry.id));
+        self.requested_next.retain(|id| !to_remove.contains(id) && Some(*id) != candidate_next);
+        self.history.retain(|id| !to_remove.contains(id));
+        self.shuffle_played.retain(|id| !to_remove.contains(id));
+
+        if self.entries.is_empty() {
+            self.current = None;
+            return RemoveOutcome {
+                removed_current: removing_current,
+                new_current: None,
+                should_continue_playback: false,
+                queue_became_empty: true,
+            };
+        }
+
+        if !removing_current {
+            return RemoveOutcome {
+                removed_current: false,
+                new_current: self.current,
+                should_continue_playback: false,
+                queue_became_empty: false,
+            };
+        }
+
+        if let Some(next_id) = candidate_next {
+            self.current = Some(next_id);
+            if self.shuffle {
+                self.shuffle_played.insert(next_id);
+            }
+            RemoveOutcome {
+                removed_current: true,
+                new_current: Some(next_id),
+                should_continue_playback: true,
+                queue_became_empty: false,
+            }
+        } else {
+            let fallback = self.entries.last().map(|entry| entry.id);
+            if let Some(fallback_id) = fallback {
+                while self.history.last() == Some(&fallback_id) {
+                    self.history.pop();
+                }
+            }
+            self.current = fallback;
+            RemoveOutcome {
+                removed_current: true,
+                new_current: fallback,
+                should_continue_playback: false,
+                queue_became_empty: false,
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.requested_next.clear();
+        self.current = None;
+        self.history.clear();
+        self.shuffle_played.clear();
+    }
+
+    fn allocate_entries(&mut self, songs: impl IntoIterator<Item = Song>) -> Vec<QueueEntry> {
+        songs
+            .into_iter()
+            .map(|song| {
+                let id = EntryId(self.next_entry_id);
+                self.next_entry_id += 1;
+                QueueEntry { id, song }
+            })
+            .collect()
+    }
+
+    fn next_surviving_after_current<R: Rng>(
+        &self,
+        to_remove: &HashSet<EntryId>,
+        rng: &mut R,
+    ) -> Option<EntryId> {
+        if self.shuffle {
+            if let Some(id) = self.requested_next.iter().find(|id| !to_remove.contains(id)) {
+                return Some(*id);
+            }
+            let unplayed: Vec<EntryId> = self
+                .entries
+                .iter()
+                .filter(|entry| {
+                    !to_remove.contains(&entry.id) && !self.shuffle_played.contains(&entry.id)
+                })
+                .map(|entry| entry.id)
+                .collect();
+            if !unplayed.is_empty() {
+                return Some(unplayed[rng.gen_range(0..unplayed.len())]);
+            }
+            if self.repeat == RepeatMode::All {
+                let remaining: Vec<EntryId> = self
+                    .entries
+                    .iter()
+                    .filter(|entry| !to_remove.contains(&entry.id))
+                    .map(|entry| entry.id)
+                    .collect();
+                if !remaining.is_empty() {
+                    return Some(remaining[rng.gen_range(0..remaining.len())]);
+                }
+            }
+            return None;
+        }
+
+        let cur_idx = self.current_index()?;
+        for entry in &self.entries[cur_idx + 1..] {
+            if !to_remove.contains(&entry.id) {
+                return Some(entry.id);
+            }
+        }
+        if self.repeat == RepeatMode::All {
+            for entry in &self.entries[..cur_idx] {
+                if !to_remove.contains(&entry.id) {
+                    return Some(entry.id);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{SeedableRng, rngs::StdRng};
+
+    use super::*;
+    use crate::model::VideoId;
+
+    fn song(id: &str, title: &str) -> Song {
+        Song {
+            video_id: VideoId(id.to_string()),
+            title: title.to_string(),
+            artists: vec!["Artist".to_string()],
+            album: None,
+            thumbnail_url: None,
+            duration_secs: Some(180),
+        }
+    }
+
+    #[test]
+    fn duplicate_videos_receive_distinct_entry_ids_and_remove_by_occurrence() {
+        let mut queue = Queue::new();
+        let added = queue.add([song("v1", "One"), song("v1", "One"), song("v2", "Two")]);
+        assert_eq!(added.len(), 3);
+        assert_ne!(added[0], added[1]);
+        assert_eq!(queue.current_id(), Some(added[0]));
+
+        let outcome = queue.remove(&[added[1]]);
+        assert!(!outcome.removed_current);
+        assert_eq!(outcome.new_current, Some(added[0]));
+        assert_eq!(
+            queue.entries().iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![added[0], added[2]]
+        );
+    }
+
+    #[test]
+    fn play_now_play_next_and_add_follow_spec_ordering() {
+        let mut queue = Queue::new();
+        let first = queue.play_now([song("v0", "Zero")]).unwrap();
+        let added = queue.add([song("v1", "One"), song("v2", "Two")]);
+        let next = queue.play_next([song("v3", "Three")]);
+        let newest_next = queue.play_next([song("v4", "Four")]);
+
+        assert_eq!(queue.current_id(), Some(first));
+        assert_eq!(
+            queue.entries().iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![first, newest_next[0], next[0], added[0], added[1]]
+        );
+    }
+
+    #[test]
+    fn shuffle_honors_play_next_requests_before_random_selection() {
+        let mut queue = Queue::new();
+        queue.add([song("start", "Start"), song("other", "Other")]);
+        queue.set_shuffle(true);
+        let older = queue.play_next([song("older", "Older")])[0];
+        let latest = queue.play_next([song("first", "First"), song("second", "Second")]);
+        assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(latest[0]));
+        assert_eq!(queue.remove(&[latest[0]]).new_current, Some(latest[1]));
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(older));
+    }
+
+    #[test]
+    fn repeat_one_replays_on_natural_end_but_explicit_next_advances() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("v1", "One"), song("v2", "Two")]);
+        queue.set_repeat(RepeatMode::One);
+
+        assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(ids[0]));
+        assert_eq!(queue.current_id(), Some(ids[0]));
+        assert!(!queue.can_previous());
+
+        assert!(queue.can_next());
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(ids[1]));
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert!(!queue.can_next());
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), None);
+        assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(ids[1]));
+    }
+
+    #[test]
+    fn shuffle_visits_all_entries_without_repeating_and_previous_follows_actual_history() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut queue = Queue::new();
+        let ids = queue.add([
+            song("v1", "One"),
+            song("v2", "Two"),
+            song("v3", "Three"),
+            song("v4", "Four"),
+        ]);
+        queue.set_shuffle(true);
+
+        let mut visited = vec![queue.current_id().unwrap()];
+        while let Some(next) = queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng) {
+            visited.push(next);
+        }
+
+        assert_eq!(visited.len(), 4);
+        let unique: HashSet<EntryId> = visited.iter().copied().collect();
+        assert_eq!(unique.len(), 4);
+        assert_eq!(unique, ids.iter().copied().collect());
+        assert!(!queue.can_next());
+
+        // Previous walks backwards along the actual shuffled play order.
+        assert_eq!(queue.previous(), Some(visited[2]));
+        assert_eq!(queue.previous(), Some(visited[1]));
+        assert_eq!(queue.previous(), Some(visited[0]));
+        assert_eq!(queue.previous(), None);
+    }
+
+    #[test]
+    fn shuffle_with_repeat_all_starts_a_new_round_without_immediate_self_repeat() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut queue = Queue::new();
+        queue.add([song("v1", "One"), song("v2", "Two"), song("v3", "Three")]);
+        queue.set_shuffle(true);
+        queue.set_repeat(RepeatMode::All);
+
+        let mut prev = queue.current_id().unwrap();
+        for _ in 0..10 {
+            let next = queue
+                .advance_with_rng(AdvanceCause::NaturalEnd, &mut rng)
+                .unwrap();
+            assert_ne!(next, prev);
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn removing_current_acts_as_next_and_emptying_stops() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("v1", "One"), song("v2", "Two")]);
+
+        let outcome = queue.remove(&[ids[0]]);
+        assert!(outcome.removed_current);
+        assert_eq!(outcome.new_current, Some(ids[1]));
+        assert!(outcome.should_continue_playback);
+        assert!(!outcome.queue_became_empty);
+        assert!(!queue.can_previous());
+
+        let outcome = queue.remove(&[ids[1]]);
+        assert!(outcome.removed_current);
+        assert_eq!(outcome.new_current, None);
+        assert!(!outcome.should_continue_playback);
+        assert!(outcome.queue_became_empty);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn removing_last_current_entry_with_earlier_entries_remaining_stops_on_fallback() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("v1", "One"), song("v2", "Two")]);
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(ids[1]));
+
+        let outcome = queue.remove(&[ids[1]]);
+        assert!(outcome.removed_current);
+        assert_eq!(outcome.new_current, Some(ids[0]));
+        assert!(!outcome.should_continue_playback);
+        assert!(!outcome.queue_became_empty);
+        assert!(!queue.can_previous());
+    }
+
+    #[test]
+    fn select_and_clear_preserve_monotonic_entry_ids_and_history_semantics() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("v1", "One"), song("v2", "Two"), song("v3", "Three")]);
+        assert_eq!(queue.select(ids[2]), Some(ids[2]));
+        assert_eq!(queue.current_id(), Some(ids[2]));
+        assert_eq!(queue.history(), &[ids[0]]);
+        assert_eq!(queue.previous(), Some(ids[0]));
+
+        queue.set_shuffle(true);
+        queue.set_repeat(RepeatMode::All);
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.current_id(), None);
+        assert!(!queue.can_previous());
+        assert!(!queue.can_next());
+        assert!(queue.shuffle());
+        assert_eq!(queue.repeat(), RepeatMode::All);
+
+        let new_ids = queue.add([song("v1", "One Again")]);
+        assert_ne!(new_ids[0], ids[0]);
+        assert_ne!(new_ids[0], ids[1]);
+        assert_ne!(new_ids[0], ids[2]);
+        assert_eq!(queue.current_id(), Some(new_ids[0]));
+    }
+}
