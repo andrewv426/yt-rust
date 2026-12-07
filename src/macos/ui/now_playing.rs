@@ -20,8 +20,9 @@ use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlayerNotice, 
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::QueueEntry;
 
+use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_base,
+    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent,
     color_divider, color_elevated, color_highlight, color_row_hover, color_row_selected,
     color_subdued, color_surface, color_text, font_bold, font_medium, font_regular,
     format_accessible_duration, hex_color, increase_contrast, inset_rect, make_label,
@@ -543,7 +544,9 @@ pub struct NowPlayingPanel {
     more_btn: Retained<ActionButton>,
     pub close_btn: Retained<ActionButton>,
     embed_box: Retained<SurfaceView>,
-    player_view: Retained<NSView>,
+    artwork: Retained<ArtView>,
+    art_cache: ArtCache,
+    quality_label: Retained<NSTextField>,
     placeholder: Retained<SurfaceView>,
     placeholder_icon: Retained<NSImageView>,
     placeholder_label: Retained<NSTextField>,
@@ -583,7 +586,7 @@ impl NowPlayingPanel {
     pub fn new(
         mtm: MainThreadMarker,
         send: Rc<dyn Fn(Message)>,
-        player_view: &NSView,
+        art_cache: ArtCache,
         on_add_to_playlist: Rc<dyn Fn(Vec<Song>, &NSView)>,
         _on_toast: Rc<dyn Fn(&str)>,
     ) -> Self {
@@ -606,13 +609,12 @@ impl NowPlayingPanel {
         }
 
         let embed_box = SurfaceView::new(mtm);
-        embed_box.set_background(Some(color_base()));
+        embed_box.set_background(None);
         embed_box.set_corner_radius(0.0);
 
-        let pv_retained = unsafe { Retained::retain(player_view as *const NSView as *mut NSView) }
-            .expect("retain player_view");
-        pv_retained.removeFromSuperview();
-        embed_box.addSubview(&pv_retained);
+        let artwork = ArtView::new(mtm, 8.0);
+        artwork.setAccessibilityIdentifier(Some(ns_string!("player.artwork")));
+        embed_box.addSubview(&artwork);
 
         let placeholder = SurfaceView::new(mtm);
         placeholder.set_background(Some(color_elevated()));
@@ -658,6 +660,10 @@ impl NowPlayingPanel {
         let subtitle_label = make_label(mtm, "", &font_regular(15.0), &color_subdued());
         subtitle_label.setAccessibilityIdentifier(Some(ns_string!("player.subtitle")));
 
+        let quality_label = make_label(mtm, "", &font_medium(12.0), &color_subdued());
+        quality_label.setAccessibilityIdentifier(Some(ns_string!("player.quality")));
+        quality_label.setHidden(true);
+
         let add_btn = ActionButton::new(mtm, ButtonStyle::RoundOutlined);
         add_btn.set_symbol("plus", 14.0, "Add to Playlist");
 
@@ -699,6 +705,7 @@ impl NowPlayingPanel {
             &color_text(),
             NSTextAlignment::Left,
         );
+        notice_title.setAccessibilityIdentifier(Some(ns_string!("player.notice.title")));
         let notice_sub = make_wrapping_label(
             mtm,
             "",
@@ -793,6 +800,7 @@ impl NowPlayingPanel {
 
         lower_doc.addSubview(&title_label);
         lower_doc.addSubview(&subtitle_label);
+        lower_doc.addSubview(&quality_label);
         lower_doc.addSubview(&add_btn);
         lower_doc.addSubview(&notice_card);
         lower_doc.addSubview(&queue_divider);
@@ -950,7 +958,9 @@ impl NowPlayingPanel {
             more_btn,
             close_btn,
             embed_box,
-            player_view: pv_retained,
+            artwork,
+            art_cache,
+            quality_label,
             placeholder,
             placeholder_icon,
             placeholder_label,
@@ -1046,17 +1056,21 @@ impl NowPlayingPanel {
         self.close_btn
             .setFrame(NSRect::new(NSPoint::new(w - 46.0, 12.0), NSSize::new(32.0, 32.0)));
 
-        // 2. Embed (inset 16 pt each side, 16:9; >= 360x202 at minimum 392 pt width)
+        // 2. Square album artwork, capped so the queue keeps room on short windows
         let embed_w = (w - 32.0).max(200.0);
-        let embed_h = (embed_w * 9.0 / 16.0).ceil();
+        let embed_h = embed_w.min((h * 0.42).floor()).max(160.0);
         let embed_y = 56.0;
         let embed_box_rect = NSRect::new(NSPoint::new(16.0, embed_y), NSSize::new(embed_w, embed_h));
         if self.embed_box.frame() != embed_box_rect {
             self.embed_box.setFrame(embed_box_rect);
         }
         let inner_embed_rect = NSRect::new(NSPoint::ZERO, NSSize::new(embed_w, embed_h));
-        if self.player_view.frame() != inner_embed_rect {
-            self.player_view.setFrame(inner_embed_rect);
+        let art_rect = NSRect::new(
+            NSPoint::new(((embed_w - embed_h) * 0.5).floor(), 0.0),
+            NSSize::new(embed_h, embed_h),
+        );
+        if self.artwork.frame() != art_rect {
+            self.artwork.setFrame(art_rect);
         }
         if self.placeholder.frame() != inner_embed_rect {
             self.placeholder.setFrame(inner_embed_rect);
@@ -1100,6 +1114,11 @@ impl NowPlayingPanel {
                 NSSize::new(32.0, 32.0),
             ));
             cy += 58.0;
+            if !self.quality_label.isHidden() {
+                self.quality_label
+                    .setFrame(NSRect::new(NSPoint::new(0.0, cy - 4.0), NSSize::new(title_w, 16.0)));
+                cy += 16.0;
+            }
         }
 
         if self.has_notice.get() {
@@ -1222,10 +1241,26 @@ impl NowPlayingPanel {
             }
         }
 
-        // Update placeholder vs WebKit embed
-        let show_placeholder = app.queue.is_empty() || !app.player.webkit_started;
+        // Placeholder until a song is loaded, then its artwork
+        let show_placeholder = app.queue.is_empty() || !app.player.loaded;
         self.placeholder.setHidden(!show_placeholder);
-        self.player_view.setHidden(show_placeholder);
+        self.artwork.setHidden(show_placeholder);
+        if !show_placeholder {
+            let url = app
+                .now_playing()
+                .and_then(|e| e.song.thumbnail_url.as_deref())
+                .map(large_artwork_url);
+            self.art_cache
+                .bind_art(&self.artwork, url.as_deref(), ArtFallbackKind::Song);
+        }
+        match app.player.stream_label.as_deref() {
+            Some(label) if !show_placeholder => {
+                self.quality_label.setStringValue(&NSString::from_str(label));
+                self.quality_label.setTextColor(Some(&color_subdued()));
+                self.quality_label.setHidden(false);
+            }
+            _ => self.quality_label.setHidden(true),
+        }
         if show_placeholder {
             let msg = if app.queue.is_empty() {
                 "Nothing playing"
@@ -1281,33 +1316,17 @@ impl NowPlayingPanel {
 
         // Notice card
         match &app.player.notice {
-            Some(PlayerNotice::BlockedEmbed { video_id }) => {
+            Some(PlayerNotice::Unplayable { video_id, message }) => {
                 self.has_notice.set(true);
                 self.notice_is_blocked.set(true);
                 self.notice_card.setHidden(false);
-                self.notice_title
-                    .setStringValue(ns_string!("This video can’t be played here."));
+                self.notice_title.setStringValue(&NSString::from_str(message));
                 self.notice_title.setTextColor(Some(&color_text()));
                 self.notice_sub.setHidden(true);
                 self.notice_skip_btn.setHidden(false);
                 self.notice_skip_btn.setEnabled(app.can_next());
                 self.notice_yt_btn.setHidden(false);
                 *self.notice_video_id.borrow_mut() = Some(video_id.clone());
-            }
-            Some(PlayerNotice::WebKitRestarted { .. }) => {
-                self.has_notice.set(true);
-                self.notice_is_blocked.set(false);
-                self.notice_card.setHidden(false);
-                self.notice_title
-                    .setStringValue(ns_string!("Player restarted."));
-                self.notice_title.setTextColor(Some(&color_text()));
-                self.notice_sub.setHidden(false);
-                self.notice_sub
-                    .setStringValue(ns_string!("Press play to resume."));
-                self.notice_sub.setTextColor(Some(&color_subdued()));
-                self.notice_skip_btn.setHidden(true);
-                self.notice_yt_btn.setHidden(true);
-                *self.notice_video_id.borrow_mut() = None;
             }
             None => {
                 self.has_notice.set(false);
@@ -1514,4 +1533,27 @@ fn build_queue_context_menu(
     menu.addItem(&yt);
 
     menu
+}
+
+/// youtube music art urls carry their size (`=w120-h120-...`); ask for one that fills the panel
+fn large_artwork_url(url: &str) -> String {
+    match url.rfind("=w") {
+        Some(i) if url.contains("googleusercontent.com") => format!("{}=w544-h544-l90-rj", &url[..i]),
+        _ => url.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::large_artwork_url;
+
+    #[test]
+    fn upsizes_youtube_music_art_and_leaves_video_thumbnails() {
+        assert_eq!(
+            large_artwork_url("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"),
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+        );
+        let video = "https://i.ytimg.com/vi/x/hqdefault.jpg";
+        assert_eq!(large_artwork_url(video), video);
+    }
 }

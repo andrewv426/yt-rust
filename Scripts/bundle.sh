@@ -50,9 +50,7 @@ app_name=$(basename "$out")
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 plist="$root/resources/Info.plist"
-player_html="$root/resources/player.html"
-
-for required in "$root/Cargo.toml" "$root/Cargo.lock" "$plist" "$player_html"; do
+for required in "$root/Cargo.toml" "$root/Cargo.lock" "$plist"; do
   [[ -e $required ]] || { echo "Missing required bundle input: $required" >&2; exit 2; }
 done
 
@@ -131,14 +129,10 @@ chmod 755 "$stage_app/Contents/MacOS/$exec_name"
 for entry in "$root/resources/"*; do
   [[ -e $entry ]] || continue
   base=$(basename "$entry")
-  [[ $base == "Info.plist" || $base == ".DS_Store" ]] && continue
+  # ejs is compiled into the binary
+  [[ $base == "Info.plist" || $base == ".DS_Store" || $base == "ejs" ]] && continue
   ditto "$entry" "$stage_app/Contents/Resources/$base"
 done
-[[ -f $stage_app/Contents/Resources/player.html ]] || {
-  echo "Bundled player.html missing from staged resources" >&2
-  exit 1
-}
-chmod 644 "$stage_app/Contents/Resources/player.html"
 
 codesign --force --sign "${YTRUST_CODESIGN_IDENTITY:--}" --timestamp=none "$stage_app"
 codesign --verify --strict --deep "$stage_app"

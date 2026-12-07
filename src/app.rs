@@ -232,14 +232,22 @@ pub enum PlaybackStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerNotice {
-    BlockedEmbed { video_id: VideoId },
-    WebKitRestarted { resume_secs: u64 },
+    Unplayable { video_id: VideoId, message: String },
+}
+
+/// youtube music web session used for premium-quality streams; separate from the
+/// google oauth grant that reads playlists
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PremiumAudioState {
+    SignedOut,
+    SigningIn,
+    SignedIn,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
     pub column_visible: bool,
-    pub webkit_started: bool,
+    pub loaded: bool,
     pub status: PlaybackStatus,
     pub position_secs: f64,
     pub duration_secs: Option<f64>,
@@ -248,15 +256,15 @@ pub struct PlayerState {
     pub notice: Option<PlayerNotice>,
     pub load_gen: LoadGeneration,
     pub active_load_ended: bool,
-    pub window_minimized: bool,
-    pub app_hidden: bool,
+    /// codec and bitrate of the stream that is actually playing
+    pub stream_label: Option<String>,
 }
 
 impl Default for PlayerState {
     fn default() -> Self {
         Self {
             column_visible: false,
-            webkit_started: false,
+            loaded: false,
             status: PlaybackStatus::Stopped,
             position_secs: 0.0,
             duration_secs: None,
@@ -265,8 +273,7 @@ impl Default for PlayerState {
             notice: None,
             load_gen: LoadGeneration(0),
             active_load_ended: false,
-            window_minimized: false,
-            app_hidden: false,
+            stream_label: None,
         }
     }
 }
@@ -448,8 +455,6 @@ pub enum Message {
     AdjustVolume(f64),
     TogglePlayerColumn,
     SetPlayerColumnVisible(bool),
-    WindowMinimizedChanged(bool),
-    AppHiddenChanged(bool),
 
     // Player callbacks
     PlayerStateChanged {
@@ -464,10 +469,21 @@ pub enum Message {
     PlayerEnded {
         load_gen: LoadGeneration,
     },
-    PlayerBlocked {
+    PlayerStreamResolved {
         load_gen: LoadGeneration,
+        label: String,
     },
-    PlayerWebKitExited,
+    PlayerFailed {
+        load_gen: LoadGeneration,
+        message: String,
+    },
+
+    // Premium audio session
+    TogglePremiumAudio,
+    PremiumSessionRestored,
+    PremiumSignInCompleted,
+    PremiumSignInCancelled,
+    PremiumSignInFailed(String),
 
     // Banner
     DismissBanner,
@@ -536,13 +552,11 @@ pub enum Effect {
         secs: f64,
     },
     SetPlayerVolume(f64),
-    RecreatePlayerAndCue {
-        load_gen: LoadGeneration,
-        entry_id: EntryId,
-        video_id: VideoId,
-        start_secs: u64,
-    },
     OpenExternalUrl(String),
+
+    // Premium audio session
+    OpenPremiumSignIn,
+    ClearPremiumSession,
 
     // Accessibility
     Announce(String),
@@ -571,6 +585,7 @@ pub struct App {
     pub new_playlist_sheet: Option<NewPlaylistSheetState>,
     pub queue: Queue,
     pub player: PlayerState,
+    pub premium_audio: PremiumAudioState,
     pub banner: Option<Banner>,
 
     playlist_playback: Option<PlaylistPlayback>,
@@ -601,6 +616,7 @@ impl App {
             new_playlist_sheet: None,
             queue: Queue::new(),
             player: PlayerState::default(),
+            premium_audio: PremiumAudioState::SignedOut,
             banner: None,
             playlist_playback: None,
             next_mutation_id: 1,
@@ -1533,7 +1549,7 @@ impl App {
                     self.player.position_secs = 0.0;
                     self.player.duration_secs = None;
                     self.player.notice = None;
-                    if self.player.webkit_started {
+                    if self.player.loaded {
                         effects.push(Effect::StopPlayer);
                     }
                 } else if outcome.removed_current {
@@ -1541,7 +1557,7 @@ impl App {
                         self.player.notice = None;
                         if outcome.should_continue_playback && was_active {
                             self.load_and_play_entry(new_id, &mut effects);
-                        } else if self.player.webkit_started {
+                        } else if self.player.loaded {
                             self.cue_entry(new_id, false, &mut effects);
                         } else {
                             self.player.status = PlaybackStatus::Stopped;
@@ -1561,7 +1577,7 @@ impl App {
                 self.player.position_secs = 0.0;
                 self.player.duration_secs = None;
                 self.player.notice = None;
-                if self.player.webkit_started {
+                if self.player.loaded {
                     effects.push(Effect::StopPlayer);
                 }
             }
@@ -1586,9 +1602,6 @@ impl App {
             }
 
             Message::PlayPause => {
-                if self.player.window_minimized || self.player.app_hidden {
-                    return effects;
-                }
                 let Some(current) = self.queue.current_entry().cloned() else {
                     return effects;
                 };
@@ -1599,13 +1612,9 @@ impl App {
                     }
                     PlaybackStatus::Paused => {
                         self.ensure_player_column_visible(&mut effects);
-                        if !self.player.webkit_started || self.player.active_load_ended {
+                        if !self.player.loaded || self.player.active_load_ended {
                             self.load_and_play_entry(current.id, &mut effects);
                         } else {
-                            if matches!(self.player.notice, Some(PlayerNotice::WebKitRestarted { .. }))
-                            {
-                                self.player.notice = None;
-                            }
                             self.player.status = PlaybackStatus::Playing;
                             effects.push(Effect::PlayPlayer);
                         }
@@ -1654,7 +1663,7 @@ impl App {
             Message::SeekTo(secs) => {
                 let clamped = self.clamp_seek(secs);
                 self.player.position_secs = clamped;
-                if self.player.webkit_started {
+                if self.player.loaded {
                     effects.push(Effect::SeekPlayer { secs: clamped });
                 }
             }
@@ -1663,7 +1672,7 @@ impl App {
                 self.player.is_seeking = false;
                 let clamped = self.clamp_seek(secs);
                 self.player.position_secs = clamped;
-                if self.player.webkit_started {
+                if self.player.loaded {
                     effects.push(Effect::SeekPlayer { secs: clamped });
                 }
             }
@@ -1671,7 +1680,7 @@ impl App {
             Message::SeekBy(delta_secs) => {
                 let clamped = self.clamp_seek(self.player.position_secs + delta_secs);
                 self.player.position_secs = clamped;
-                if self.player.webkit_started {
+                if self.player.loaded {
                     effects.push(Effect::SeekPlayer { secs: clamped });
                 }
             }
@@ -1679,7 +1688,7 @@ impl App {
             Message::SetVolume(vol) => {
                 let clamped = vol.clamp(0.0, 1.0);
                 self.player.volume = clamped;
-                if self.player.webkit_started {
+                if self.player.loaded {
                     effects.push(Effect::SetPlayerVolume(clamped));
                 }
             }
@@ -1687,7 +1696,7 @@ impl App {
             Message::AdjustVolume(delta) => {
                 let clamped = (self.player.volume + delta).clamp(0.0, 1.0);
                 self.player.volume = clamped;
-                if self.player.webkit_started {
+                if self.player.loaded {
                     effects.push(Effect::SetPlayerVolume(clamped));
                 }
             }
@@ -1701,34 +1710,13 @@ impl App {
                 self.set_player_column_visible(visible, &mut effects);
             }
 
-            Message::WindowMinimizedChanged(minimized) => {
-                self.player.window_minimized = minimized;
-                if minimized {
-                    self.pause_if_active(&mut effects);
-                }
-            }
-
-            Message::AppHiddenChanged(hidden) => {
-                self.player.app_hidden = hidden;
-                if hidden {
-                    self.pause_if_active(&mut effects);
-                }
-            }
-
             Message::PlayerStateChanged { load_gen, status } => {
                 if load_gen != self.player.load_gen {
                     return effects;
                 }
                 self.player.status = status;
-                if !self.player_visible() {
-                    self.pause_if_active(&mut effects);
-                    return effects;
-                }
                 if status == PlaybackStatus::Playing {
                     self.player.active_load_ended = false;
-                    if matches!(self.player.notice, Some(PlayerNotice::WebKitRestarted { .. })) {
-                        self.player.notice = None;
-                    }
                 }
             }
 
@@ -1753,11 +1741,6 @@ impl App {
                     return effects;
                 }
                 self.player.active_load_ended = true;
-                if !self.player_visible() {
-                    self.player.status = PlaybackStatus::Paused;
-                    return effects;
-                }
-
                 if let Some(next_id) = self.queue.advance(AdvanceCause::NaturalEnd) {
                     self.load_and_play_entry(next_id, &mut effects);
                 } else {
@@ -1766,37 +1749,67 @@ impl App {
                 }
             }
 
-            Message::PlayerBlocked { load_gen } => {
+            Message::PlayerStreamResolved { load_gen, label } => {
+                if load_gen == self.player.load_gen {
+                    self.player.stream_label = Some(label);
+                }
+            }
+
+            Message::PlayerFailed { load_gen, message } => {
                 if load_gen != self.player.load_gen {
                     return effects;
                 }
                 if let Some(entry) = self.queue.current_entry() {
                     self.player.status = PlaybackStatus::Stopped;
-                    self.player.notice = Some(PlayerNotice::BlockedEmbed {
+                    self.player.active_load_ended = true;
+                    self.player.stream_label = None;
+                    self.player.notice = Some(PlayerNotice::Unplayable {
                         video_id: entry.song.video_id.clone(),
+                        message,
                     });
                 }
             }
 
-            Message::PlayerWebKitExited => {
-                if let Some(entry) = self.queue.current_entry().cloned() {
-                    let resume_secs = self.player.position_secs.floor().max(0.0) as u64;
-                    self.player.load_gen.0 += 1;
-                    self.player.active_load_ended = false;
-                    self.player.status = PlaybackStatus::Paused;
-                    self.player.webkit_started = true;
-                    self.player.notice = Some(PlayerNotice::WebKitRestarted { resume_secs });
-                    effects.push(Effect::RecreatePlayerAndCue {
-                        load_gen: self.player.load_gen,
-                        entry_id: entry.id,
-                        video_id: entry.song.video_id,
-                        start_secs: resume_secs,
-                    });
-                } else {
-                    self.player.webkit_started = false;
-                    self.player.status = PlaybackStatus::Stopped;
-                    self.player.notice = None;
+            Message::TogglePremiumAudio => match self.premium_audio {
+                PremiumAudioState::SignedOut => {
+                    self.premium_audio = PremiumAudioState::SigningIn;
+                    effects.push(Effect::OpenPremiumSignIn);
                 }
+                PremiumAudioState::SigningIn => {}
+                PremiumAudioState::SignedIn => {
+                    self.premium_audio = PremiumAudioState::SignedOut;
+                    effects.push(Effect::ClearPremiumSession);
+                    effects.push(Effect::Announce(
+                        "Signed out of YouTube Music. Songs play at standard quality.".to_string(),
+                    ));
+                }
+            },
+
+            Message::PremiumSessionRestored => {
+                if self.premium_audio == PremiumAudioState::SignedOut {
+                    self.premium_audio = PremiumAudioState::SignedIn;
+                }
+            }
+
+            Message::PremiumSignInCompleted => {
+                self.premium_audio = PremiumAudioState::SignedIn;
+                self.set_banner(
+                    BannerKind::Info,
+                    "Signed in to YouTube Music. Premium accounts stream at 256 kbps from the next song."
+                        .to_string(),
+                    None,
+                );
+            }
+
+            Message::PremiumSignInCancelled => {
+                if self.premium_audio == PremiumAudioState::SigningIn {
+                    self.premium_audio = PremiumAudioState::SignedOut;
+                }
+            }
+
+            Message::PremiumSignInFailed(message) => {
+                self.premium_audio = PremiumAudioState::SignedOut;
+                self.set_banner(BannerKind::Error, message, None);
             }
 
             Message::DismissBanner => {
@@ -2055,37 +2068,16 @@ impl App {
         }
     }
 
-    fn player_visible(&self) -> bool {
-        self.player.column_visible && !self.player.app_hidden && !self.player.window_minimized
-    }
-
     fn set_player_column_visible(&mut self, visible: bool, effects: &mut Vec<Effect>) {
         if self.player.column_visible == visible {
             return;
         }
         self.player.column_visible = visible;
         effects.push(Effect::SetPlayerColumnVisible(visible));
-        if !visible {
-            self.pause_if_active(effects);
-        }
-    }
-
-    fn pause_if_active(&mut self, effects: &mut Vec<Effect>) {
-        if matches!(
-            self.player.status,
-            PlaybackStatus::Playing | PlaybackStatus::Buffering
-        ) {
-            self.player.status = PlaybackStatus::Paused;
-            effects.push(Effect::PausePlayer);
-        }
     }
 
     fn load_and_play_entry(&mut self, entry_id: EntryId, effects: &mut Vec<Effect>) {
-        let autoplay = self.player_visible();
-        self.cue_entry(entry_id, autoplay, effects);
-        if !autoplay {
-            return;
-        }
+        self.cue_entry(entry_id, true, effects);
         if let Some(entry) = self.queue.entry(entry_id) {
             effects.push(Effect::Announce(format!("Playing “{}”", entry.song.title)));
         }
@@ -2097,8 +2089,9 @@ impl App {
         };
         self.player.load_gen.0 += 1;
         self.player.active_load_ended = false;
-        self.player.webkit_started = true;
+        self.player.loaded = true;
         self.player.notice = None;
+        self.player.stream_label = None;
         self.player.position_secs = 0.0;
         self.player.duration_secs = entry.song.duration_secs.map(|d| d as f64);
         self.player.status = if autoplay {
@@ -2136,20 +2129,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn late_play_and_end_events_cannot_resume_a_minimized_player() {
+    fn audio_keeps_playing_and_advances_with_the_now_playing_column_hidden() {
         let mut app = App::new(true);
         app.update(Message::PlayNow(vec![song("one", "First"), song("two", "Second")]));
-        let entry = app.queue.current_id();
         let load_gen = app.player.load_gen;
-        app.update(Message::WindowMinimizedChanged(true));
+        assert!(app
+            .update(Message::PlayerStateChanged { load_gen, status: PlaybackStatus::Playing })
+            .is_empty());
         assert_eq!(
-            app.update(Message::PlayerStateChanged { load_gen, status: PlaybackStatus::Playing }),
-            vec![Effect::PausePlayer]
+            app.update(Message::SetPlayerColumnVisible(false)),
+            vec![Effect::SetPlayerColumnVisible(false)]
         );
-        assert!(app.update(Message::PlayerEnded { load_gen }).is_empty());
-        assert_eq!(app.queue.current_id(), entry);
-        assert!(app.update(Message::WindowMinimizedChanged(false)).is_empty());
-        assert_eq!(app.player.status, PlaybackStatus::Paused);
+        assert_eq!(app.player.status, PlaybackStatus::Playing);
+
+        let eff = app.update(Message::PlayerEnded { load_gen });
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "Second");
+        assert!(matches!(eff[0], Effect::LoadVideo { autoplay: true, .. }));
+    }
+
+    #[test]
+    fn stream_label_tracks_the_current_load_only() {
+        let mut app = App::new(true);
+        app.update(Message::PlayNow(vec![song("one", "First"), song("two", "Second")]));
+        let first = app.player.load_gen;
+        app.update(Message::PlayerStreamResolved { load_gen: first, label: "Opus · 256 kbps · Premium".into() });
+        assert_eq!(app.player.stream_label.as_deref(), Some("Opus · 256 kbps · Premium"));
+
+        app.update(Message::Next);
+        assert_eq!(app.player.stream_label, None);
+        app.update(Message::PlayerStreamResolved { load_gen: first, label: "stale".into() });
+        assert_eq!(app.player.stream_label, None);
+    }
+
+    #[test]
+    fn premium_audio_menu_signs_in_then_out() {
+        let mut app = App::new(true);
+        assert_eq!(app.update(Message::TogglePremiumAudio), vec![Effect::OpenPremiumSignIn]);
+        assert_eq!(app.premium_audio, PremiumAudioState::SigningIn);
+        // a second click while the sign-in window is open does nothing
+        assert!(app.update(Message::TogglePremiumAudio).is_empty());
+
+        app.update(Message::PremiumSignInCancelled);
+        assert_eq!(app.premium_audio, PremiumAudioState::SignedOut);
+
+        app.update(Message::TogglePremiumAudio);
+        app.update(Message::PremiumSignInCompleted);
+        assert_eq!(app.premium_audio, PremiumAudioState::SignedIn);
+        assert!(app.banner.is_some());
+
+        let eff = app.update(Message::TogglePremiumAudio);
+        assert_eq!(eff[0], Effect::ClearPremiumSession);
+        assert_eq!(app.premium_audio, PremiumAudioState::SignedOut);
     }
 
     fn song(id: &str, title: &str) -> Song {
@@ -2354,21 +2384,21 @@ mod tests {
     }
 
     #[test]
-    fn empty_queue_play_next_and_add_open_column_without_starting_webkit() {
+    fn empty_queue_play_next_and_add_open_column_without_loading_audio() {
         let mut app = App::default();
         assert!(!app.player.column_visible);
-        assert!(!app.player.webkit_started);
+        assert!(!app.player.loaded);
 
         let eff = app.update(Message::AddToQueue(vec![song("v1", "First")]));
         assert!(app.player.column_visible);
-        assert!(!app.player.webkit_started);
+        assert!(!app.player.loaded);
         assert_eq!(app.player.status, PlaybackStatus::Stopped);
         assert_eq!(app.queue.current_entry().unwrap().song.title, "First");
         assert_eq!(eff, vec![Effect::SetPlayerColumnVisible(true)]);
 
-        // Play starts WebKit and loads the current entry.
+        // Play loads the current entry.
         let play_eff = app.update(Message::PlayPause);
-        assert!(app.player.webkit_started);
+        assert!(app.player.loaded);
         assert_eq!(app.player.status, PlaybackStatus::Buffering);
         assert!(matches!(play_eff[0], Effect::LoadVideo { autoplay: true, .. }));
     }
@@ -2405,7 +2435,7 @@ mod tests {
     }
 
     #[test]
-    fn visibility_invariant_pauses_when_hidden_and_shows_column_before_playing() {
+    fn hiding_the_column_keeps_playing_and_play_while_hidden_shows_it() {
         let mut app = App::default();
         app.update(Message::PlayNow(vec![song("v1", "One")]));
         let load_gen = app.player.load_gen;
@@ -2416,20 +2446,11 @@ mod tests {
 
         let hide_eff = app.update(Message::TogglePlayerColumn);
         assert!(!app.player.column_visible);
-        assert_eq!(app.player.status, PlaybackStatus::Paused);
-        assert_eq!(
-            hide_eff,
-            vec![Effect::SetPlayerColumnVisible(false), Effect::PausePlayer]
-        );
+        assert_eq!(app.player.status, PlaybackStatus::Playing);
+        assert_eq!(hide_eff, vec![Effect::SetPlayerColumnVisible(false)]);
 
-        // Restoring column does not resume playback.
-        let show_eff = app.update(Message::SetPlayerColumnVisible(true));
-        assert!(app.player.column_visible);
+        app.update(Message::PlayPause);
         assert_eq!(app.player.status, PlaybackStatus::Paused);
-        assert_eq!(show_eff, vec![Effect::SetPlayerColumnVisible(true)]);
-
-        // Hide again, then issue PlayPause while hidden: shows column first, then plays.
-        app.update(Message::SetPlayerColumnVisible(false));
         let resume_eff = app.update(Message::PlayPause);
         assert!(app.player.column_visible);
         assert_eq!(app.player.status, PlaybackStatus::Playing);
@@ -2576,50 +2597,22 @@ mod tests {
     }
 
     #[test]
-    fn webkit_exit_cues_current_entry_at_floored_position_for_manual_resume() {
-        let mut app = App::default();
-        app.update(Message::PlayNow(vec![song("v1", "One More Time")]));
-        let load_gen = app.player.load_gen;
-        app.update(Message::PlayerStateChanged {
-            load_gen,
-            status: PlaybackStatus::Playing,
-        });
-        app.update(Message::PlayerProgress {
-            load_gen,
-            position_secs: 62.9,
-            duration_secs: Some(320.0),
-        });
-
-        let eff = app.update(Message::PlayerWebKitExited);
-        assert_eq!(app.player.status, PlaybackStatus::Paused);
-        assert_eq!(
-            app.player.notice,
-            Some(PlayerNotice::WebKitRestarted { resume_secs: 62 })
-        );
-        assert_eq!(
-            eff,
-            vec![Effect::RecreatePlayerAndCue {
-                load_gen: app.player.load_gen,
-                entry_id: app.queue.current_id().unwrap(),
-                video_id: VideoId("v1".to_string()),
-                start_secs: 62,
-            }]
-        );
-    }
-
-    #[test]
-    fn blocked_embed_keeps_entry_current_and_open_on_youtube_pauses_current_only() {
+    fn unplayable_song_keeps_entry_current_and_open_on_youtube_pauses_current_only() {
         let mut app = App::default();
         app.update(Message::PlayNow(vec![song("v1", "Blocked Track")]));
         app.update(Message::AddToQueue(vec![song("v2", "Second Track")]));
         let gen1 = app.player.load_gen;
 
-        app.update(Message::PlayerBlocked { load_gen: gen1 });
+        app.update(Message::PlayerFailed {
+            load_gen: gen1,
+            message: "LOGIN_REQUIRED: Sign in to confirm your age".to_string(),
+        });
         assert_eq!(app.player.status, PlaybackStatus::Stopped);
         assert_eq!(
             app.player.notice,
-            Some(PlayerNotice::BlockedEmbed {
-                video_id: VideoId("v1".to_string())
+            Some(PlayerNotice::Unplayable {
+                video_id: VideoId("v1".to_string()),
+                message: "LOGIN_REQUIRED: Sign in to confirm your age".to_string(),
             })
         );
         assert_eq!(app.queue.current_entry().unwrap().song.title, "Blocked Track");

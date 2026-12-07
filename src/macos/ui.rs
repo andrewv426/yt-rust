@@ -25,12 +25,13 @@ use objc2_app_kit::{
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect, NSRectEdge,
+    NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge,
     NSSize, NSString, NSUserDefaults, ns_string,
 };
 
 use crate::app::{
     AccountState, App, Message, NewPlaylistSource, PlaybackStatus, PlaylistContentState,
+    PremiumAudioState,
     SidebarSelection,
 };
 use crate::model::{PlaylistId, Song};
@@ -293,16 +294,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(windowDidMiniaturize:))]
-        fn window_did_miniaturize(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::WindowMinimizedChanged(true));
-        }
-
-        #[unsafe(method(windowDidDeminiaturize:))]
-        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::WindowMinimizedChanged(false));
-        }
-
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             NSApplication::sharedApplication(self.ivars().mtm).terminate(None);
@@ -390,14 +381,9 @@ define_class!(
             }
         }
 
-        #[unsafe(method(appDidHide:))]
-        fn app_did_hide(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::AppHiddenChanged(true));
-        }
-
-        #[unsafe(method(appDidUnhide:))]
-        fn app_did_unhide(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::AppHiddenChanged(false));
+        #[unsafe(method(menuPremiumAudio:))]
+        fn menu_premium_audio(&self, _sender: Option<&NSObject>) {
+            (self.ivars().send)(Message::TogglePremiumAudio);
         }
 
         #[unsafe(method(menuConnectOrDisconnect:))]
@@ -573,6 +559,7 @@ struct AppSnapshotForUi {
 
 struct MenuHandles {
     connect_item: Retained<NSMenuItem>,
+    premium_item: Retained<NSMenuItem>,
     new_playlist_item: Retained<NSMenuItem>,
     toggle_lib_item: Retained<NSMenuItem>,
     toggle_player_item: Retained<NSMenuItem>,
@@ -613,7 +600,6 @@ impl Ui {
     pub fn new(
         mtm: MainThreadMarker,
         send: Rc<dyn Fn(Message)>,
-        player_view: &NSView,
     ) -> Self {
         let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
         if let Some(ref d) = dark {
@@ -818,7 +804,7 @@ impl Ui {
         let now_playing = Rc::new(NowPlayingPanel::new(
             mtm,
             send.clone(),
-            player_view,
+            art_cache.clone(),
             on_add_to_playlist.clone(),
             on_toast.clone(),
         ));
@@ -1102,18 +1088,6 @@ impl Ui {
                         Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
                         None,
                     );
-                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                    &*self.coordinator,
-                    sel!(appDidHide:),
-                    Some(objc2_app_kit::NSApplicationDidHideNotification),
-                    None,
-                );
-                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                    &*self.coordinator,
-                    sel!(appDidUnhide:),
-                    Some(objc2_app_kit::NSApplicationDidUnhideNotification),
-                    None,
-                );
             }
         }
 
@@ -1658,6 +1632,14 @@ impl Ui {
         self.menus
             .connect_item
             .setTitle(&NSString::from_str(&connect_title));
+        let premium_title = match app.premium_audio {
+            PremiumAudioState::SignedOut => "Sign In to YouTube Music for Premium Audio…",
+            PremiumAudioState::SigningIn => "Signing In to YouTube Music…",
+            PremiumAudioState::SignedIn => "Sign Out of YouTube Music",
+        };
+        self.menus
+            .premium_item
+            .setTitle(&NSString::from_str(premium_title));
 
         self.menus.new_playlist_item.setHidden(!app.write_enabled);
         self.menus.add_to_playlist_item.setHidden(!app.write_enabled);
@@ -1764,6 +1746,16 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
     };
     unsafe { connect_item.setTarget(Some(coord)) };
     app_menu.addItem(&connect_item);
+    let premium_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Sign In to YouTube Music for Premium Audio…"),
+            Some(sel!(menuPremiumAudio:)),
+            ns_string!(""),
+        )
+    };
+    unsafe { premium_item.setTarget(Some(coord)) };
+    app_menu.addItem(&premium_item);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     let hide = unsafe {
@@ -2153,6 +2145,7 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
 
     MenuHandles {
         connect_item,
+        premium_item,
         new_playlist_item,
         toggle_lib_item,
         toggle_player_item,
