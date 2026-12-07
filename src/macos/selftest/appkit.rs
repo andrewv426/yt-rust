@@ -13,7 +13,6 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
 };
-use objc2_web_kit::WKWebView;
 
 /// Pump the main AppKit run loop for `secs` without blocking UI, WebKit, or timers.
 pub fn pump_run_loop(secs: f64) {
@@ -154,14 +153,14 @@ pub fn is_view_effectively_visible(view: &NSView) -> bool {
     frame.size.width > 0.5 && frame.size.height > 0.5
 }
 
-pub fn find_webkit_views(mtm: MainThreadMarker, window: &NSWindow) -> Vec<Retained<WKWebView>> {
+pub fn find_webkit_views(mtm: MainThreadMarker, window: &NSWindow) -> Vec<Retained<NSView>> {
     let mut out = Vec::new();
     for root in candidate_roots(mtm, window) {
         let mut views = Vec::new();
         collect_views_matching(&root, &|_| true, &mut views);
         for v in views {
-            if let Ok(wv) = v.downcast::<WKWebView>() {
-                out.push(wv);
+            if v.class().name().to_str() == Ok("WKWebView") {
+                out.push(v);
             }
         }
     }

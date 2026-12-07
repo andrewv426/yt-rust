@@ -95,8 +95,9 @@ impl JsChallengeSolver {
         let id = extract_player_id(&iframe_js.replace("\\/", "/"))
             .ok_or_else(|| "could not find player version in iframe_api".to_owned())?;
 
-        let script_path = self.cache_dir.join(format!("{id}.js"));
-        let sts_path = self.cache_dir.join(format!("{id}.sts"));
+        // TVHTML5 requires the 8-digit STS *tcl player JS variant
+        let script_path = self.cache_dir.join(format!("{id}_tcl.js"));
+        let sts_path = self.cache_dir.join(format!("{id}_tcl.sts"));
 
         if let Some(sts) = fs::read_to_string(&sts_path)
             .ok()
@@ -110,7 +111,7 @@ impl JsChallengeSolver {
             });
         }
 
-        let base_url = format!("https://www.youtube.com/s/player/{id}/player_ias.vflset/en_US/base.js");
+        let base_url = format!("https://www.youtube.com/s/player/{id}/player_ias_tcl.vflset/en_US/base.js");
         let base_js = http
             .get(&base_url)
             .send()
