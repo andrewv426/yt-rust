@@ -178,7 +178,7 @@ fn initial_drive_entries() -> Vec<PlaylistEntry> {
 }
 
 /// Provide deterministic fixture replies for provider and external-browser effects during `YTRUST_SELFTEST`.
-/// Returns `None` for player, window, and accessibility effects so real AppKit and WebKit paths execute.
+/// Returns `None` for player, window, and accessibility effects so the real AppKit and audio paths execute.
 pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
     let mut guard = store().lock().expect("selftest fixture store poisoned");
     match effect {
@@ -453,7 +453,8 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
         | Effect::StopPlayer
         | Effect::SeekPlayer { .. }
         | Effect::SetPlayerVolume(_)
-        | Effect::RecreatePlayerAndCue { .. }
+        | Effect::OpenPremiumSignIn
+        | Effect::ClearPremiumSession
         | Effect::Announce(_) => None,
     }
 }

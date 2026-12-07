@@ -20,6 +20,7 @@ struct SelfTestRunner {
     out_dir: PathBuf,
     passed: Vec<String>,
     failed: Vec<String>,
+    skipped: Vec<String>,
 }
 
 impl SelfTestRunner {
@@ -34,6 +35,7 @@ impl SelfTestRunner {
             out_dir,
             passed: Vec::new(),
             failed: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 
@@ -61,10 +63,12 @@ impl SelfTestRunner {
         let mut lines = Vec::new();
         lines.extend(self.passed.iter().cloned());
         lines.extend(self.failed.iter().cloned());
+        lines.extend(self.skipped.iter().cloned());
         lines.push(format!(
-            "RESULT pass={} fail={} skip=0",
+            "RESULT pass={} fail={} skip={}",
             self.passed.len(),
-            self.failed.len()
+            self.failed.len(),
+            self.skipped.len()
         ));
         let body = format!("{}\n", lines.join("\n"));
         if let Err(err) = fs::write(self.out_dir.join("result.txt"), body) {
@@ -298,9 +302,9 @@ impl SelfTestRunner {
         // P-1: double-click row 0 ("YouTube Developers Live" / M7lc1UVf-VE).
         appkit::double_click_table_row(&table, 0)?;
 
-        appkit::wait_until("player.pane and player.web visible", Duration::from_secs(5), || {
+        appkit::wait_until("player.pane and player.artwork visible", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
-                && appkit::find_visible_view_by_id(self.mtm, &self.window, "player.web").is_some()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork").is_some()
         })?;
 
         let player_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.title")
@@ -317,8 +321,16 @@ impl SelfTestRunner {
             ));
         }
 
-        // Wait for live WebKit playback to begin and advance elapsed time.
-        appkit::wait_until("live WebKit playback advancing", Duration::from_secs(25), || {
+        // Wait for live audio to begin and advance elapsed time, or for the no-device notice
+        // that a guest booted with --no-audio shows instead.
+        let no_device = || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.notice.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("No audio output device"))
+        };
+        appkit::wait_until("live audio playback advancing", Duration::from_secs(25), || {
+            if no_device() {
+                return true;
+            }
             let play_pause = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause");
             let elapsed = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.elapsed");
             let is_playing = play_pause.is_some_and(|v| {
@@ -330,6 +342,13 @@ impl SelfTestRunner {
             });
             is_playing && elapsed_nonzero
         })?;
+        let has_output = !no_device();
+        if !has_output {
+            self.skipped.push(
+                "skip live audio, seek and background playback: guest has no audio output device"
+                    .to_string(),
+            );
+        }
 
         // P-2: Queue rows 1 and 2 (Add to Queue), then Play Next on row 3 via Song menu.
         appkit::focus_view(&self.window, &table);
@@ -395,27 +414,31 @@ impl SelfTestRunner {
             .ok_or("missing transport.repeat")?;
         appkit::click_control(&repeat_btn)?;
 
-        // P-6: Seek slider to 50% once playing.
-        appkit::wait_until("playing before seek", Duration::from_secs(15), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause")
+        let is_playing = |mtm, window: &NSWindow| {
+            appkit::find_view_by_id(mtm, window, "transport.playPause")
                 .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
-        })?;
-        let seek_slider = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
-            .ok_or("missing transport.seek")?;
-        appkit::set_slider_fraction(&seek_slider, 0.5)?;
-        appkit::pump_run_loop(0.6);
+        };
+        if has_output {
+            // P-6: Seek slider to 50% once playing.
+            appkit::wait_until("playing before seek", Duration::from_secs(15), || {
+                is_playing(self.mtm, &self.window)
+            })?;
+            let seek_slider = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+                .ok_or("missing transport.seek")?;
+            appkit::set_slider_fraction(&seek_slider, 0.5)?;
+            appkit::pump_run_loop(0.6);
+        }
 
-        // P-7: Close panel -> pauses; toggle panel back -> stays paused -> Play resumes.
+        // P-7: audio keeps playing with Now Playing closed and the window minimized.
         let close_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close")
             .ok_or("missing player.close")?;
         appkit::click_control(&close_btn)?;
         appkit::wait_until("player.pane hidden after close", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
         })?;
-        let play_pause = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause")
-            .ok_or("missing transport.playPause")?;
-        if !appkit::extract_text(&play_pause).to_lowercase().contains("play") {
-            return Err("playback did not pause when player.pane closed".to_string());
+        appkit::pump_run_loop(1.0);
+        if has_output && !is_playing(self.mtm, &self.window) {
+            return Err("playback stopped when player.pane closed".to_string());
         }
 
         let toggle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
@@ -425,15 +448,15 @@ impl SelfTestRunner {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
         })?;
 
-        // Minimize -> pauses -> restore.
         self.window.miniaturize(None);
-        appkit::wait_until("paused on miniaturize", Duration::from_secs(5), || {
-            appkit::find_view_by_id(self.mtm, &self.window, "transport.playPause")
-                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("play"))
-        })?;
+        appkit::pump_run_loop(1.5);
+        let kept_playing = is_playing(self.mtm, &self.window);
         self.window.deminiaturize(None);
         self.window.makeKeyAndOrderFront(None);
         appkit::pump_run_loop(0.3);
+        if has_output && !kept_playing {
+            return Err("playback stopped when the window was minimized".to_string());
+        }
 
         // Clear queue -> placeholder and disabled transport.
         appkit::invoke_menu_item_by_title(self.mtm, &["Clear Queue"])?;
@@ -598,8 +621,8 @@ impl SelfTestRunner {
             .and_then(|v| appkit::resolve_table_view(&v))
             .ok_or("missing content.table")?;
         appkit::double_click_table_row(&playlist_table, 0)?;
-        appkit::wait_until("player.web visible for resize test", Duration::from_secs(5), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.web").is_some()
+        appkit::wait_until("player.artwork visible for resize test", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork").is_some()
         })?;
 
         // Attempt to resize smaller than minimum (700x500) to confirm 860x640 enforcement.
@@ -612,13 +635,13 @@ impl SelfTestRunner {
         }
         let min_size = appkit::resize_window(&self.window, 860.0, 640.0);
 
-        let web_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.web")
-            .ok_or("missing player.web at minimum size")?;
-        let web_frame = web_view.frame();
-        if web_frame.size.width < 359.5 || web_frame.size.height < 201.5 {
+        let artwork = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork")
+            .ok_or("missing player.artwork at minimum size")?;
+        let art_frame = artwork.frame();
+        if art_frame.size.width < 159.5 || (art_frame.size.width - art_frame.size.height).abs() > 0.5 {
             return Err(format!(
-                "player.web smaller than 360x202 at minimum size: {:.1}x{:.1}",
-                web_frame.size.width, web_frame.size.height
+                "player.artwork not a square of at least 160pt at minimum size: {:.1}x{:.1}",
+                art_frame.size.width, art_frame.size.height
             ));
         }
 
@@ -665,11 +688,11 @@ impl SelfTestRunner {
         let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
 
         Ok(format!(
-            "min={:.0}x{:.0}, web={:.0}x{:.0}, rail={lib_width:.0}, ax_controls={ax_count}, {shot}",
+            "min={:.0}x{:.0}, art={:.0}x{:.0}, rail={lib_width:.0}, ax_controls={ax_count}, {shot}",
             min_size.width,
             min_size.height,
-            web_frame.size.width,
-            web_frame.size.height
+            art_frame.size.width,
+            art_frame.size.height
         ))
     }
 }

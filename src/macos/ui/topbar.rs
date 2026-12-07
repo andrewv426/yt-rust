@@ -13,7 +13,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
-use crate::app::{AccountState, App, Message, SidebarSelection};
+use crate::app::{AccountState, App, Message, PremiumAudioState, SidebarSelection};
 
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, channel_avatar_color, color_base, color_elevated,
@@ -314,6 +314,9 @@ impl SearchFieldDelegate {
 
 pub struct AccountMenuTargetIvars {
     on_disconnect: RefCell<Option<Box<dyn Fn()>>>,
+    on_premium: RefCell<Option<Box<dyn Fn()>>>,
+    /// read when the menu opens so the item title matches the current session
+    premium: Cell<PremiumAudioState>,
 }
 
 define_class!(
@@ -326,6 +329,13 @@ define_class!(
         #[unsafe(method(disconnectClicked:))]
         fn disconnect_clicked(&self, _sender: Option<&NSObject>) {
             if let Some(cb) = self.ivars().on_disconnect.borrow().as_ref() {
+                cb();
+            }
+        }
+
+        #[unsafe(method(premiumClicked:))]
+        fn premium_clicked(&self, _sender: Option<&NSObject>) {
+            if let Some(cb) = self.ivars().on_premium.borrow().as_ref() {
                 cb();
             }
         }
@@ -463,10 +473,15 @@ impl TopBar {
         view.addSubview(&cancel_signin_btn);
 
         let disc_cb = on_request_disconnect.clone();
+        let send_premium = send.clone();
         let account_menu_target: Retained<AccountMenuTarget> = unsafe {
             msg_send![
                 super(AccountMenuTarget::alloc(mtm).set_ivars(AccountMenuTargetIvars {
                     on_disconnect: RefCell::new(Some(Box::new(move || disc_cb()))),
+                    on_premium: RefCell::new(Some(Box::new(move || {
+                        send_premium(Message::TogglePremiumAudio)
+                    }))),
+                    premium: Cell::new(PremiumAudioState::SignedOut),
                 })),
                 init
             ]
@@ -583,6 +598,7 @@ impl TopBar {
     }
 
     pub fn render(&self, app: &App) {
+        self.account_menu_target.ivars().premium.set(app.premium_audio);
         let is_search = matches!(app.sidebar_selection, SidebarSelection::Search);
         self.last_sidebar_is_search.set(is_search);
 
@@ -702,6 +718,26 @@ impl TopBar {
                         name_item.setEnabled(false);
                         menu.addItem(&name_item);
                         menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+                        let premium = target.ivars().premium.get();
+                        let premium_title = match premium {
+                            PremiumAudioState::SignedOut => "Sign In for Premium Audio…",
+                            PremiumAudioState::SigningIn => "Signing In to YouTube Music…",
+                            PremiumAudioState::SignedIn => "Sign Out of YouTube Music",
+                        };
+                        let premium_item = unsafe {
+                            NSMenuItem::initWithTitle_action_keyEquivalent(
+                                NSMenuItem::alloc(mtm),
+                                &NSString::from_str(premium_title),
+                                Some(sel!(premiumClicked:)),
+                                ns_string!(""),
+                            )
+                        };
+                        premium_item.setEnabled(premium != PremiumAudioState::SigningIn);
+                        unsafe {
+                            premium_item.setTarget(Some(&target));
+                        }
+                        menu.addItem(&premium_item);
 
                         let disc_item = unsafe {
                             NSMenuItem::initWithTitle_action_keyEquivalent(

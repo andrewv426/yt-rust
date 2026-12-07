@@ -909,9 +909,9 @@ impl PlayerBar {
         self.remaining_label.setTextColor(Some(&rem_col));
 
         let seek_enabled = has_current
-            && app.player.webkit_started
+            && app.player.loaded
             && dur > 0.0
-            && !matches!(app.player.notice, Some(PlayerNotice::BlockedEmbed { .. }));
+            && !matches!(app.player.notice, Some(PlayerNotice::Unplayable { .. }));
         self.seek_slider.setEnabled(seek_enabled);
         self.seek_slider.ivars().duration_secs.set(dur);
         if !self.seek_slider.ivars().dragging.get() {
