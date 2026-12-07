@@ -25,7 +25,7 @@ use objc2_app_kit::{
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect, NSRectEdge,
+    NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge,
     NSSize, NSString, NSUserDefaults, ns_string,
 };
 
@@ -293,16 +293,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(windowDidMiniaturize:))]
-        fn window_did_miniaturize(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::WindowMinimizedChanged(true));
-        }
-
-        #[unsafe(method(windowDidDeminiaturize:))]
-        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::WindowMinimizedChanged(false));
-        }
-
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             NSApplication::sharedApplication(self.ivars().mtm).terminate(None);
@@ -388,16 +378,6 @@ define_class!(
             if let Some(cb) = self.ivars().on_appearance_changed.borrow().as_ref() {
                 cb();
             }
-        }
-
-        #[unsafe(method(appDidHide:))]
-        fn app_did_hide(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::AppHiddenChanged(true));
-        }
-
-        #[unsafe(method(appDidUnhide:))]
-        fn app_did_unhide(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Message::AppHiddenChanged(false));
         }
 
         #[unsafe(method(menuConnectOrDisconnect:))]
@@ -613,7 +593,6 @@ impl Ui {
     pub fn new(
         mtm: MainThreadMarker,
         send: Rc<dyn Fn(Message)>,
-        player_view: &NSView,
     ) -> Self {
         let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
         if let Some(ref d) = dark {
@@ -818,7 +797,7 @@ impl Ui {
         let now_playing = Rc::new(NowPlayingPanel::new(
             mtm,
             send.clone(),
-            player_view,
+            art_cache.clone(),
             on_add_to_playlist.clone(),
             on_toast.clone(),
         ));
@@ -1102,18 +1081,6 @@ impl Ui {
                         Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
                         None,
                     );
-                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                    &*self.coordinator,
-                    sel!(appDidHide:),
-                    Some(objc2_app_kit::NSApplicationDidHideNotification),
-                    None,
-                );
-                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-                    &*self.coordinator,
-                    sel!(appDidUnhide:),
-                    Some(objc2_app_kit::NSApplicationDidUnhideNotification),
-                    None,
-                );
             }
         }
 

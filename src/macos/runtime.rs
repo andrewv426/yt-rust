@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use block2::RcBlock;
@@ -17,13 +18,11 @@ use objc2_app_kit::{
     NSAccessibilityNotificationUserInfoKey, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn,
     NSAlertStyle, NSAppearance, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationDidHideNotification, NSApplicationDidUnhideNotification, NSModalResponseOK,
-    NSOpenPanel, NSWindowDidDeminiaturizeNotification, NSWindowDidMiniaturizeNotification,
-    NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSModalResponseOK,
+    NSOpenPanel, NSWorkspace,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSBundle, NSDictionary, NSNotification, NSNotificationCenter, NSNumber,
+    ns_string, NSArray, NSBundle, NSDictionary, NSNotification, NSNumber,
     NSObjectNSThreadPerformAdditions, NSRunLoopCommonModes, NSString, NSURL,
 };
 use url::Url;
@@ -31,10 +30,11 @@ use url::Url;
 use crate::app::{
     AccountGeneration, AccountState, App, Effect, LoadGeneration, Message, PlaybackStatus,
 };
-use crate::macos::player::{
-    ObservedPlaybackState, PlayerCommand, PlayerConfig, PlayerError, PlayerEvent,
-    PlayerGeneration, WebKitPlayer,
-};
+use crate::audio::engine::AudioPlayer;
+use crate::audio::jsc::JsChallengeSolver;
+use crate::audio::resolver::StreamResolver;
+use crate::audio::session::WebMusicSession;
+use crate::audio::{ObservedPlaybackState, PlayerCommand, PlayerError, PlayerEvent, PlayerGeneration};
 use crate::macos::ui::Ui;
 
 use oauth_config::{
@@ -124,28 +124,6 @@ define_class!(
     #[ivars = AppLifecycleIvars]
     struct AppLifecycleDelegate;
 
-    impl AppLifecycleDelegate {
-        #[unsafe(method(handleWindowDidMiniaturize:))]
-        fn handle_window_did_miniaturize(&self, _notification: &NSNotification) {
-            dispatch_to_controller(Message::WindowMinimizedChanged(true));
-        }
-
-        #[unsafe(method(handleWindowDidDeminiaturize:))]
-        fn handle_window_did_deminiaturize(&self, _notification: &NSNotification) {
-            dispatch_to_controller(Message::WindowMinimizedChanged(false));
-        }
-
-        #[unsafe(method(handleAppDidHide:))]
-        fn handle_app_did_hide(&self, _notification: &NSNotification) {
-            dispatch_to_controller(Message::AppHiddenChanged(true));
-        }
-
-        #[unsafe(method(handleAppDidUnhide:))]
-        fn handle_app_did_unhide(&self, _notification: &NSNotification) {
-            dispatch_to_controller(Message::AppHiddenChanged(false));
-        }
-    }
-
     unsafe impl NSObjectProtocol for AppLifecycleDelegate {}
 
     #[allow(non_snake_case)]
@@ -172,17 +150,10 @@ impl AppLifecycleDelegate {
     }
 }
 
-fn dispatch_to_controller(msg: Message) {
-    let ctrl = MAIN_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
-    if let Some(ctrl) = ctrl {
-        ctrl.dispatch(msg);
-    }
-}
-
 struct RuntimeController {
     mtm: MainThreadMarker,
     app: RefCell<App>,
-    player: WebKitPlayer,
+    player: AudioPlayer,
     ui: Ui,
     workers: WorkerPool,
     #[cfg(debug_assertions)]
@@ -335,18 +306,8 @@ impl RuntimeController {
                 self.workers
                     .remove_playlist_items(account_gen, mutation_id, playlist_id, item_ids);
             }
-            Effect::SetPlayerColumnVisible(visible) => {
-                if visible {
-                    // Reveal and lay out the player view before WebKitPlayer checks visibility.
-                    self.ui.render(&self.app.borrow());
-                    if let Some(content) = self.ui.window().contentView() {
-                        content.layoutSubtreeIfNeeded();
-                    }
-                    self.player.set_host_visible(true);
-                } else {
-                    self.player.set_host_visible(false);
-                }
-            }
+            // the column is layout only; audio keeps playing while it is hidden
+            Effect::SetPlayerColumnVisible(_) => {}
             Effect::LoadVideo {
                 load_gen,
                 entry_id: _,
@@ -384,19 +345,6 @@ impl RuntimeController {
             Effect::SetPlayerVolume(volume) => {
                 self.player.send(PlayerCommand::SetVolume { volume });
             }
-            Effect::RecreatePlayerAndCue {
-                load_gen,
-                entry_id: _,
-                video_id,
-                start_secs,
-            } => {
-                self.player.send(PlayerCommand::Load {
-                    generation: PlayerGeneration(load_gen.0),
-                    video_id,
-                    start_seconds: start_secs as f64,
-                    autoplay: false,
-                });
-            }
             Effect::OpenExternalUrl(url) => {
                 open_external_url(&url);
             }
@@ -428,27 +376,8 @@ impl RuntimeController {
         self.workers.start_browser_sign_in(generation);
     }
 
-    fn pause_before_native_modal(&self) {
-        let should_pause = matches!(
-            self.app.borrow().player.status,
-            PlaybackStatus::Playing | PlaybackStatus::Buffering
-        );
-        if should_pause {
-            let load_gen = {
-                let mut app = self.app.borrow_mut();
-                app.player.status = PlaybackStatus::Paused;
-                app.player.load_gen
-            };
-            self.player.send(PlayerCommand::Pause {
-                generation: PlayerGeneration(load_gen.0),
-            });
-            self.ui.render(&self.app.borrow());
-        }
-    }
-
     fn open_google_client_setup(&self, generation: AccountGeneration, error: ConfigLoadError) {
         const SETUP_URL: &str = "https://console.cloud.google.com/auth/clients/create";
-        self.pause_before_native_modal();
 
         let alert = NSAlert::new(self.mtm);
         alert.setAlertStyle(NSAlertStyle::Informational);
@@ -558,87 +487,48 @@ impl RuntimeController {
 
     fn shutdown(&self) {
         self.workers.shutdown();
-        self.player.teardown();
+        self.player.shutdown();
     }
 }
 
-fn handle_player_event(event: PlayerEvent, send: &Rc<dyn Fn(Message)>) {
+fn player_event_message(event: PlayerEvent) -> Message {
     match event {
-        PlayerEvent::StateChanged {
-            generation,
-            video_id: _,
-            state,
-            current_time_secs,
-            duration_secs,
-            ..
-        } => {
-            let load_gen = LoadGeneration(generation.0);
-            if duration_secs > 0.0 || current_time_secs > 0.0 {
-                send(Message::PlayerProgress {
-                    load_gen,
-                    position_secs: current_time_secs,
-                    duration_secs: (duration_secs > 0.0).then_some(duration_secs),
-                });
-            }
-            let mapped = match state {
-                ObservedPlaybackState::Playing => Some(PlaybackStatus::Playing),
-                ObservedPlaybackState::Buffering => Some(PlaybackStatus::Buffering),
-                ObservedPlaybackState::Paused | ObservedPlaybackState::Cued => {
-                    Some(PlaybackStatus::Paused)
-                }
-                ObservedPlaybackState::Unstarted | ObservedPlaybackState::Ended => None,
-            };
-            if let Some(status) = mapped {
-                send(Message::PlayerStateChanged { load_gen, status });
-            }
-        }
+        PlayerEvent::StreamResolved { generation, quality } => Message::PlayerStreamResolved {
+            load_gen: LoadGeneration(generation.0),
+            label: quality.display_label(),
+        },
+        PlayerEvent::StateChanged { generation, state } => Message::PlayerStateChanged {
+            load_gen: LoadGeneration(generation.0),
+            status: match state {
+                ObservedPlaybackState::Buffering => PlaybackStatus::Buffering,
+                ObservedPlaybackState::Playing => PlaybackStatus::Playing,
+                ObservedPlaybackState::Paused => PlaybackStatus::Paused,
+            },
+        },
         PlayerEvent::Progress {
             generation,
-            progress,
-            ..
-        } => {
-            send(Message::PlayerProgress {
+            position_secs,
+            duration_secs,
+        } => Message::PlayerProgress {
+            load_gen: LoadGeneration(generation.0),
+            position_secs,
+            duration_secs: (duration_secs > 0.0).then_some(duration_secs),
+        },
+        PlayerEvent::Ended { generation } => Message::PlayerEnded {
+            load_gen: LoadGeneration(generation.0),
+        },
+        PlayerEvent::Error { generation, error } => {
+            eprintln!("yt-rust: playback error: {error:?}");
+            let message = match error {
+                PlayerError::Unplayable { .. } => "This song can’t be played here.",
+                PlayerError::Playback { .. } => "Playback stopped because the stream failed.",
+                PlayerError::Output { .. } => "No audio output device is available.",
+            };
+            Message::PlayerFailed {
                 load_gen: LoadGeneration(generation.0),
-                position_secs: progress.current_time_secs,
-                duration_secs: (progress.duration_secs > 0.0).then_some(progress.duration_secs),
-            });
-        }
-        PlayerEvent::Ended { generation, .. } => {
-            send(Message::PlayerEnded {
-                load_gen: LoadGeneration(generation.0),
-            });
-        }
-        PlayerEvent::Error {
-            generation: Some(generation),
-            error,
-            ..
-        } => {
-            let load_gen = LoadGeneration(generation.0);
-            if error.is_embed_blocked() || matches!(error, PlayerError::InvalidVideo { .. }) {
-                send(Message::PlayerBlocked { load_gen });
-            } else if !matches!(error, PlayerError::WebContentTerminated) {
-                send(Message::PlayerStateChanged {
-                    load_gen,
-                    status: PlaybackStatus::Paused,
-                });
+                message: message.to_string(),
             }
         }
-        PlayerEvent::PausedForVisibility { generation, .. } => {
-            send(Message::PlayerStateChanged {
-                load_gen: LoadGeneration(generation.0),
-                status: PlaybackStatus::Paused,
-            });
-        }
-        PlayerEvent::WebContentProcessTerminated { .. } => {
-            send(Message::PlayerWebKitExited);
-        }
-        PlayerEvent::WebViewCreated
-        | PlayerEvent::Ready
-        | PlayerEvent::Recovered { .. }
-        | PlayerEvent::ExternalNavigationBlocked { .. }
-        | PlayerEvent::Error {
-            generation: None, ..
-        } => {}
     }
 }
 
@@ -685,14 +575,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ui_dispatcher.post(RuntimeEvent::AppMessage(message));
     });
 
-    let player_send = Rc::clone(&send);
-    let player = WebKitPlayer::new(mtm, PlayerConfig::default(), move |event| {
-        handle_player_event(event, &player_send);
-    })
-    .map_err(|err| format!("Failed to initialize WebKitPlayer: {err:?}"))?;
+    let http = reqwest::Client::new();
+    let resolver = Arc::new(StreamResolver::new(
+        http.clone(),
+        Arc::new(WebMusicSession::new_keychain()),
+        JsChallengeSolver::default_cache_dir(),
+    ));
+    let player_dispatcher = dispatcher.clone();
+    let player = AudioPlayer::new(
+        resolver,
+        http,
+        Arc::new(move |event| {
+            player_dispatcher.post(RuntimeEvent::AppMessage(player_event_message(event)));
+        }),
+    )?;
 
-    let player_view = player.view();
-    let ui = Ui::new(mtm, Rc::clone(&send), &player_view);
+    let ui = Ui::new(mtm, Rc::clone(&send));
 
     let controller = Rc::new(RuntimeController {
         mtm,
@@ -715,35 +613,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app_delegate = AppLifecycleDelegate::new(mtm);
     ns_app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
 
-    let center = NSNotificationCenter::defaultCenter();
-    let window_obj: &AnyObject = controller.ui.window();
-    unsafe {
-        center.addObserver_selector_name_object(
-            &app_delegate,
-            sel!(handleWindowDidMiniaturize:),
-            Some(NSWindowDidMiniaturizeNotification),
-            Some(window_obj),
-        );
-        center.addObserver_selector_name_object(
-            &app_delegate,
-            sel!(handleWindowDidDeminiaturize:),
-            Some(NSWindowDidDeminiaturizeNotification),
-            Some(window_obj),
-        );
-        center.addObserver_selector_name_object(
-            &app_delegate,
-            sel!(handleAppDidHide:),
-            Some(NSApplicationDidHideNotification),
-            None,
-        );
-        center.addObserver_selector_name_object(
-            &app_delegate,
-            sel!(handleAppDidUnhide:),
-            Some(NSApplicationDidUnhideNotification),
-            None,
-        );
-    }
-
     controller.ui.render(&controller.app.borrow());
     controller.ui.show();
 
@@ -759,9 +628,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     ns_app.run();
 
-    unsafe {
-        center.removeObserver(&app_delegate);
-    }
     ns_app.setDelegate(None);
     MAIN_CONTROLLER.with(|slot| {
         *slot.borrow_mut() = None;

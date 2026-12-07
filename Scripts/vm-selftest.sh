@@ -152,7 +152,7 @@ cd "$root"
 if [[ $mode == image ]]; then
   required_inputs=(Scripts/verify-image.sh)
 elif [[ $mode != backend ]]; then
-  required_inputs=(Cargo.toml Cargo.lock src Scripts/bundle.sh resources/Info.plist resources/player.html)
+  required_inputs=(Cargo.toml Cargo.lock src Scripts/bundle.sh resources/Info.plist resources/ejs)
 else
   required_inputs=(Cargo.toml Cargo.lock src)
 fi
@@ -180,7 +180,7 @@ if [[ $mode == image ]]; then
   inputs=(Scripts/verify-image.sh)
 else
   inputs=(Cargo.toml Cargo.lock src)
-  for path in Scripts .cargo/config.toml build.rs rust-toolchain.toml resources/Info.plist resources/player.html tests fixtures; do
+  for path in Scripts .cargo/config.toml build.rs rust-toolchain.toml resources/Info.plist resources/ejs tests fixtures; do
     [[ ! -e $path ]] || inputs+=("$path")
   done
 fi
