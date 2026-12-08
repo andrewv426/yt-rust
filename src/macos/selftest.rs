@@ -418,6 +418,46 @@ impl SelfTestRunner {
             appkit::find_view_by_id(mtm, window, "transport.playPause")
                 .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
         };
+        // Space toggles play/pause wherever focus is, except while typing in the search field.
+        {
+            let playing = || is_playing(self.mtm, &self.window);
+            let focus_targets = [
+                ("table", table_view.clone()),
+                ("seek slider", appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+                    .ok_or("missing transport.seek")?),
+                ("next button", appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.next")
+                    .ok_or("missing transport.next")?),
+            ];
+            for (name, view) in focus_targets {
+                appkit::focus_view(&self.window, &view);
+                let before = playing();
+                appkit::send_app_key_event(self.mtm, &self.window, " ", 49, NSEventModifierFlags::empty())?;
+                if playing() == before {
+                    return Err(format!("Space did not toggle playback with {name} focused"));
+                }
+                appkit::send_app_key_event(self.mtm, &self.window, " ", 49, NSEventModifierFlags::empty())?;
+                if playing() != before {
+                    return Err(format!("second Space did not restore playback with {name} focused"));
+                }
+            }
+        }
+
+        // Cmd+Right and Cmd+Left skip tracks from the keyboard.
+        let bar_title = |mtm, window: &NSWindow| {
+            appkit::find_visible_view_by_id(mtm, window, "bar.title")
+                .map(|v| appkit::extract_text(&v))
+                .unwrap_or_default()
+        };
+        appkit::focus_view(&self.window, &table_view);
+        appkit::send_app_key_event(self.mtm, &self.window, "\u{F703}", 124, NSEventModifierFlags::Command)?;
+        if !bar_title(self.mtm, &self.window).contains("Back In Black") {
+            return Err("Cmd+Right did not skip to the next track".to_string());
+        }
+        appkit::send_app_key_event(self.mtm, &self.window, "\u{F702}", 123, NSEventModifierFlags::Command)?;
+        if !bar_title(self.mtm, &self.window).contains("YouTube Developers Live") {
+            return Err("Cmd+Left did not return to the previous track".to_string());
+        }
+
         if has_output {
             // P-6: Seek slider to 50% once playing.
             appkit::wait_until("playing before seek", Duration::from_secs(15), || {
