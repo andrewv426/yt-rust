@@ -3,6 +3,7 @@ pub mod audio;
 pub mod auth;
 #[cfg(unix)]
 pub mod control;
+pub mod explore;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod model;

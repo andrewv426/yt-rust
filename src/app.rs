@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::{EntryId, Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::model::{EntryId, HomeFeed, Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::queue::{AdvanceCause, Queue, QueueEntry, RepeatMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,6 +17,9 @@ pub struct LoadGeneration(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MutationId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HomeGeneration(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarSelection {
@@ -53,6 +56,14 @@ pub enum SearchState {
         query: String,
         kind: SearchErrorKind,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeState {
+    Idle,
+    Loading,
+    Loaded(HomeFeed),
+    Error(SearchErrorKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +312,21 @@ pub enum Message {
     RetrySearchContinuation,
     Reload,
 
+    // Home
+    LoadHome,
+    HomeLoaded {
+        generation: HomeGeneration,
+        feed: HomeFeed,
+    },
+    HomeFailed {
+        generation: HomeGeneration,
+        kind: SearchErrorKind,
+    },
+    SetHomeShelfExpanded {
+        index: usize,
+        expanded: bool,
+    },
+
     // Search worker replies
     SearchFirstPageLoaded {
         generation: SearchGeneration,
@@ -485,6 +511,11 @@ pub enum Effect {
         token: String,
     },
 
+    // Home
+    FetchHome {
+        generation: HomeGeneration,
+    },
+
     // Account & playlists
     StartBrowserSignIn {
         generation: AccountGeneration,
@@ -558,6 +589,9 @@ pub struct App {
     pub search_input: String,
     pub search: SearchState,
     pub search_gen: SearchGeneration,
+    pub home: HomeState,
+    pub home_gen: HomeGeneration,
+    pub home_expanded: HashSet<usize>,
     pub account: AccountState,
     pub account_gen: AccountGeneration,
     pub playlist_view_gen: PlaylistViewGeneration,
@@ -588,6 +622,9 @@ impl App {
             search_input: String::new(),
             search: SearchState::Idle,
             search_gen: SearchGeneration(0),
+            home: HomeState::Idle,
+            home_gen: HomeGeneration(0),
+            home_expanded: HashSet::new(),
             account: AccountState::SignedOut,
             account_gen: AccountGeneration(0),
             playlist_view_gen: PlaylistViewGeneration(0),
@@ -760,6 +797,40 @@ impl App {
                     }
                 }
             },
+
+            Message::LoadHome => {
+                self.home_gen.0 += 1;
+                self.home = HomeState::Loading;
+                effects.push(Effect::FetchHome {
+                    generation: self.home_gen,
+                });
+            }
+
+            Message::HomeLoaded { generation, feed } => {
+                if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
+                    self.home_expanded.clear();
+                    self.home = HomeState::Loaded(feed);
+                }
+            }
+
+            Message::HomeFailed { generation, kind } => {
+                if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
+                    self.home = HomeState::Error(kind);
+                    let title = match kind {
+                        SearchErrorKind::Network => "Can’t reach YouTube Music",
+                        SearchErrorKind::UnreadableResponse => "Home isn’t working right now",
+                    };
+                    effects.push(Effect::Announce(title.to_string()));
+                }
+            }
+
+            Message::SetHomeShelfExpanded { index, expanded } => {
+                if expanded {
+                    self.home_expanded.insert(index);
+                } else {
+                    self.home_expanded.remove(&index);
+                }
+            }
 
             Message::RequestSearchContinuation | Message::RetrySearchContinuation => {
                 let is_retry = matches!(message, Message::RetrySearchContinuation);
@@ -2081,6 +2152,62 @@ mod tests {
         let eff = app.update(Message::PlayerEnded { load_gen });
         assert_eq!(app.queue.current_entry().unwrap().song.title, "Second");
         assert!(matches!(eff[0], Effect::LoadVideo { autoplay: true, .. }));
+    }
+
+    #[test]
+    fn home_load_drops_stale_replies_and_resets_expanded_shelves() {
+        let mut app = App::new(true);
+        assert_eq!(
+            app.update(Message::LoadHome),
+            vec![Effect::FetchHome { generation: HomeGeneration(1) }]
+        );
+        assert_eq!(app.home, HomeState::Loading);
+
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Old") });
+        assert_eq!(app.home, HomeState::Loading);
+
+        app.update(Message::HomeLoaded { generation: HomeGeneration(2), feed: home_feed("Trending") });
+        assert_eq!(app.home, HomeState::Loaded(home_feed("Trending")));
+
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: true });
+        assert!(app.home_expanded.contains(&0));
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: false });
+        assert!(app.home_expanded.is_empty());
+
+        app.update(Message::SetHomeShelfExpanded { index: 1, expanded: true });
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(3), feed: home_feed("Trending") });
+        assert!(app.home_expanded.is_empty());
+    }
+
+    #[test]
+    fn home_failure_sets_error_once_and_ignores_late_replies() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        let effects = app.update(Message::HomeFailed {
+            generation: HomeGeneration(1),
+            kind: SearchErrorKind::Network,
+        });
+        assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
+        assert_eq!(effects, vec![Effect::Announce("Can’t reach YouTube Music".into())]);
+
+        let late = app.update(Message::HomeFailed {
+            generation: HomeGeneration(1),
+            kind: SearchErrorKind::UnreadableResponse,
+        });
+        assert!(late.is_empty());
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Late") });
+        assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
+    }
+
+    fn home_feed(title: &str) -> HomeFeed {
+        HomeFeed {
+            shelves: vec![crate::model::HomeShelf::Ranked {
+                title: title.to_string(),
+                songs: vec![crate::model::ShelfSong { song: song("a", "A"), detail: None }],
+            }],
+        }
     }
 
     #[test]
