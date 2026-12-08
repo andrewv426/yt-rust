@@ -624,6 +624,14 @@ impl SelfTestRunner {
         appkit::wait_until("home.view after View > Home", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "home.view").is_some()
         })?;
+        let first_shelf = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.shelf.0")
+            .ok_or("missing the first Home shelf")?;
+        let first_shelf_title = appkit::extract_text(&first_shelf);
+        if !first_shelf_title.contains("Quick picks") {
+            return Err(format!("signed-in Home should lead with Quick picks, got '{first_shelf_title}'"));
+        }
+        appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.spbagny8OjM")
+            .ok_or("missing the first Quick pick")?;
         let shot = appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "06-home.png")?;
 
         let card = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.Q0qoa-8XN8I")

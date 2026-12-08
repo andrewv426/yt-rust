@@ -2386,12 +2386,14 @@ impl MainPanel {
                             Some(("Try Again", Box::new(move || send(Message::LoadHome)))),
                         );
                     }
-                    HomeState::Loaded(feed) => {
+                    HomeState::Loaded(_) => {
                         self.state_view.setHidden(true);
                         show_home = true;
                         self.home.set_visible(true);
-                        self.home
-                            .render(feed, &app.home_expanded, current_vid.as_ref(), is_playing);
+                        if let Some(feed) = app.home_feed() {
+                            self.home
+                                .render(&feed, &app.home_expanded, current_vid.as_ref(), is_playing);
+                        }
                     }
                 }
             }

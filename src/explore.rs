@@ -27,7 +27,7 @@ pub fn parse_explore(body: &str) -> Result<HomeFeed, SearchError> {
         ));
     }
     shelves.sort_by_key(|shelf| match shelf {
-        HomeShelf::Ranked { .. } => 0,
+        HomeShelf::Picks { .. } | HomeShelf::Ranked { .. } => 0,
         HomeShelf::Videos { .. } => 1,
     });
     Ok(HomeFeed { shelves })

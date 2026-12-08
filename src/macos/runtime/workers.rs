@@ -13,6 +13,7 @@ use crate::app::{
 use crate::auth::{AuthError, OAuthClientConfig, Session};
 use crate::control::{self, AddError, AddFn};
 use crate::model::{Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::my_mix::MixClient;
 use crate::song_search::{SearchError, SongSearchClient};
 use crate::youtube::{
     self, AddVideoResult, CreatePlaylistResult, PlaylistEntryAvailability, RemoveEntryResult,
@@ -37,6 +38,7 @@ pub struct AccountClients {
 pub struct WorkerPool {
     rt: Runtime,
     search_client: SongSearchClient,
+    mix_client: MixClient,
     account_clients: Arc<StdMutex<Option<AccountClients>>>,
     latest_search_gen: Arc<AtomicU64>,
     latest_account_gen: Arc<AtomicU64>,
@@ -49,6 +51,8 @@ impl WorkerPool {
     pub fn new(dispatch: Arc<dyn Fn(RuntimeEvent) + Send + Sync>) -> Result<Self, String> {
         let search_client =
             SongSearchClient::new().map_err(|err| format!("failed to create search client: {err}"))?;
+        let mix_client =
+            MixClient::new().map_err(|err| format!("failed to create mix client: {err}"))?;
         let rt = RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
             .thread_name("yt-rust-worker")
@@ -59,6 +63,7 @@ impl WorkerPool {
         Ok(Self {
             rt,
             search_client,
+            mix_client,
             account_clients: Arc::new(StdMutex::new(None)),
             latest_search_gen: Arc::new(AtomicU64::new(0)),
             latest_account_gen: Arc::new(AtomicU64::new(0)),
@@ -234,6 +239,29 @@ impl WorkerPool {
                     generation,
                     kind: map_search_error(&err),
                 },
+            };
+            dispatch(RuntimeEvent::AppMessage(msg));
+        });
+    }
+
+    pub fn fetch_for_you(&self, generation: AccountGeneration) {
+        let dispatch = Arc::clone(&self.dispatch);
+        let Some(clients) = self.clone_account_clients() else {
+            dispatch(RuntimeEvent::AppMessage(Message::ForYouUnavailable { generation }));
+            return;
+        };
+        let client = self.mix_client.clone();
+        self.rt.spawn(async move {
+            let songs = match clients.session.access_token().await {
+                Ok(token) => client.my_mix(token.as_str()).await.map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let msg = match songs {
+                Ok(songs) => Message::ForYouLoaded { generation, songs },
+                Err(err) => {
+                    eprintln!("yt-rust: Quick picks unavailable: {err}");
+                    Message::ForYouUnavailable { generation }
+                }
             };
             dispatch(RuntimeEvent::AppMessage(msg));
         });

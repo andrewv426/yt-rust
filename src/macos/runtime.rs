@@ -291,6 +291,9 @@ impl RuntimeController {
             Effect::FetchHome { generation } => {
                 self.workers.fetch_home(generation);
             }
+            Effect::FetchForYou { generation } => {
+                self.workers.fetch_for_you(generation);
+            }
             Effect::StartBrowserSignIn { generation } => {
                 self.handle_start_browser_sign_in(generation);
             }

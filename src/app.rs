@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::{EntryId, HomeFeed, Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::model::{
+    EntryId, HomeFeed, HomeShelf, Page, PlaylistId, PlaylistItemId, ShelfSong, Song, VideoId,
+};
 use crate::queue::{AdvanceCause, Queue, QueueEntry, RepeatMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +67,14 @@ pub enum HomeState {
     Loading,
     Loaded(HomeFeed),
     Error(SearchErrorKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForYouState {
+    SignedOut,
+    Loading,
+    Loaded(Vec<ShelfSong>),
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +337,13 @@ pub enum Message {
         index: usize,
         expanded: bool,
     },
+    ForYouLoaded {
+        generation: AccountGeneration,
+        songs: Vec<ShelfSong>,
+    },
+    ForYouUnavailable {
+        generation: AccountGeneration,
+    },
 
     // Search worker replies
     SearchFirstPageLoaded {
@@ -516,6 +533,9 @@ pub enum Effect {
     FetchHome {
         generation: HomeGeneration,
     },
+    FetchForYou {
+        generation: AccountGeneration,
+    },
 
     // Account & playlists
     StartBrowserSignIn {
@@ -593,6 +613,7 @@ pub struct App {
     pub home: HomeState,
     pub home_gen: HomeGeneration,
     pub home_expanded: HashSet<usize>,
+    pub for_you: ForYouState,
     pub account: AccountState,
     pub account_gen: AccountGeneration,
     pub playlist_view_gen: PlaylistViewGeneration,
@@ -626,6 +647,7 @@ impl App {
             home: HomeState::Idle,
             home_gen: HomeGeneration(0),
             home_expanded: HashSet::new(),
+            for_you: ForYouState::SignedOut,
             account: AccountState::SignedOut,
             account_gen: AccountGeneration(0),
             playlist_view_gen: PlaylistViewGeneration(0),
@@ -640,6 +662,22 @@ impl App {
             timed_out_reloads: HashMap::new(),
             retryable_mutations: HashMap::new(),
         }
+    }
+
+    /// Home's shelves: the listener's Quick picks when signed in, then the public Explore shelves.
+    pub fn home_feed(&self) -> Option<HomeFeed> {
+        let HomeState::Loaded(explore) = &self.home else {
+            return None;
+        };
+        let mut shelves = Vec::with_capacity(explore.shelves.len() + 1);
+        if let ForYouState::Loaded(songs) = &self.for_you {
+            shelves.push(HomeShelf::Picks {
+                title: "Quick picks".to_string(),
+                songs: songs.clone(),
+            });
+        }
+        shelves.extend(explore.shelves.iter().cloned());
+        Some(HomeFeed { shelves })
     }
 
     pub fn can_write_playlists(&self) -> bool {
@@ -794,7 +832,12 @@ impl App {
             }
 
             Message::Reload => match self.sidebar_selection.clone() {
-                SidebarSelection::Home => self.start_home_load(&mut effects),
+                SidebarSelection::Home => {
+                    self.start_home_load(&mut effects);
+                    if matches!(self.account, AccountState::Connected { .. }) {
+                        self.start_for_you(&mut effects);
+                    }
+                }
                 SidebarSelection::Search => {
                     let query = match &self.search {
                         SearchState::Loading { query }
@@ -838,6 +881,20 @@ impl App {
                     self.home_expanded.insert(index);
                 } else {
                     self.home_expanded.remove(&index);
+                }
+            }
+
+            Message::ForYouLoaded { generation, songs } => {
+                if generation == self.account_gen && self.for_you == ForYouState::Loading {
+                    // Quick picks takes the first slot, so expanded shelf indices no longer line up
+                    self.home_expanded.clear();
+                    self.for_you = ForYouState::Loaded(songs);
+                }
+            }
+
+            Message::ForYouUnavailable { generation } => {
+                if generation == self.account_gen && self.for_you == ForYouState::Loading {
+                    self.for_you = ForYouState::Unavailable;
                 }
             }
 
@@ -1875,6 +1932,13 @@ impl App {
         });
     }
 
+    fn start_for_you(&mut self, effects: &mut Vec<Effect>) {
+        self.for_you = ForYouState::Loading;
+        effects.push(Effect::FetchForYou {
+            generation: self.account_gen,
+        });
+    }
+
     fn start_search(&mut self, query: String, effects: &mut Vec<Effect>) {
         self.search_gen.0 += 1;
         self.search = SearchState::Loading {
@@ -1911,6 +1975,7 @@ impl App {
             generation: self.account_gen,
             page_token: None,
         });
+        self.start_for_you(effects);
     }
 
     fn start_playlist_load(&mut self, playlist_id: PlaylistId, effects: &mut Vec<Effect>) {
@@ -1933,6 +1998,7 @@ impl App {
         }
         self.playlist_content = None;
         self.new_playlist_sheet = None;
+        self.for_you = ForYouState::SignedOut;
         self.playlist_queues.clear();
         self.timed_out_reloads.clear();
         self.retryable_mutations.clear();
@@ -2257,6 +2323,56 @@ mod tests {
             app.update(Message::SelectSidebar(SidebarSelection::Home)),
             vec![Effect::FetchHome { generation: HomeGeneration(3) }]
         );
+    }
+
+    #[test]
+    fn quick_picks_load_with_the_account_and_lead_the_home_feed() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Trending") });
+        assert_eq!(app.for_you, ForYouState::SignedOut);
+
+        let effects = app.update(Message::RestoreSession { channel_name: None });
+        let generation = app.account_gen;
+        assert!(effects.contains(&Effect::FetchForYou { generation }));
+        assert_eq!(app.for_you, ForYouState::Loading);
+
+        let picks = vec![ShelfSong { song: song("mix1", "Mix One"), detail: None }];
+        app.update(Message::ForYouLoaded {
+            generation: AccountGeneration(generation.0 + 1),
+            songs: picks.clone(),
+        });
+        assert_eq!(app.for_you, ForYouState::Loading);
+
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: true });
+        app.update(Message::ForYouLoaded { generation, songs: picks.clone() });
+        assert!(app.home_expanded.is_empty());
+        let feed = app.home_feed().expect("home is loaded");
+        assert_eq!(
+            feed.shelves[0],
+            HomeShelf::Picks { title: "Quick picks".into(), songs: picks }
+        );
+        assert_eq!(feed.shelves[1].title(), "Trending");
+
+        app.update(Message::Disconnect);
+        assert_eq!(app.for_you, ForYouState::SignedOut);
+        assert_eq!(app.home_feed().expect("home is loaded").shelves.len(), 1);
+    }
+
+    #[test]
+    fn quick_picks_failure_leaves_explore_alone_and_reload_retries_it() {
+        let mut app = App::new(true);
+        app.update(Message::RestoreSession { channel_name: None });
+        let generation = app.account_gen;
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Trending") });
+        assert!(app.update(Message::ForYouUnavailable { generation }).is_empty());
+        assert_eq!(app.for_you, ForYouState::Unavailable);
+        assert_eq!(app.home_feed().expect("home is loaded").shelves.len(), 1);
+
+        let effects = app.update(Message::Reload);
+        assert!(effects.contains(&Effect::FetchHome { generation: HomeGeneration(2) }));
+        assert!(effects.contains(&Effect::FetchForYou { generation }));
     }
 
     fn home_feed(title: &str) -> HomeFeed {
