@@ -20,13 +20,14 @@ use objc2_foundation::{
 };
 
 use crate::app::{
-    App, BannerAction, BannerKind, ContinuationState, Message, NewPlaylistSource, PlaybackStatus,
-    PlaylistContentState, PlaylistEntry, PlaylistItemKind, PlaylistLoadError, PlaylistSummary,
-    SearchErrorKind, SearchState, SidebarSelection, UnavailableReason,
+    App, BannerAction, BannerKind, ContinuationState, HomeState, Message, NewPlaylistSource,
+    PlaybackStatus, PlaylistContentState, PlaylistEntry, PlaylistItemKind, PlaylistLoadError,
+    PlaylistSummary, SearchErrorKind, SearchState, SidebarSelection, UnavailableReason,
 };
 use crate::model::{PlaylistId, PlaylistItemId, Song, VideoId};
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::home::HomeView;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
@@ -1187,6 +1188,7 @@ pub struct MainPanel {
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
     pub view: Retained<SurfaceView>,
+    home: HomeView,
     // Banner
     banner_view: Retained<SurfaceView>,
     banner_icon: Retained<NSImageView>,
@@ -1700,7 +1702,7 @@ impl MainPanel {
 
         let state_title = make_wrapping_label(
             mtm,
-            "Search for songs",
+            "",
             &font_semibold(22.0),
             &color_text(),
             NSTextAlignment::Center,
@@ -1709,7 +1711,7 @@ impl MainPanel {
 
         let state_subtitle = make_wrapping_label(
             mtm,
-            "Type a song, artist, or album and press Return. Searches YouTube Music’s public catalog.",
+            "",
             &font_regular(14.0),
             &color_subdued(),
             NSTextAlignment::Center,
@@ -1736,11 +1738,30 @@ impl MainPanel {
         toast_label.setAlignment(NSTextAlignment::Center);
         toast_view.addSubview(&toast_label);
 
+        let home = {
+            let target = menu_target.clone();
+            HomeView::new(
+                mtm,
+                send.clone(),
+                art_cache.clone(),
+                Rc::new(move |song: &Song| {
+                    Some(build_song_menu(
+                        mtm,
+                        &target,
+                        vec![song.clone()],
+                        Some(song.video_id.clone()),
+                        Vec::new(),
+                    ))
+                }),
+            )
+        };
+
         view.addSubview(&banner_view);
         view.addSubview(&header_view);
         view.addSubview(&col_header_view);
         view.addSubview(&scroll_view);
         view.addSubview(&footer_view);
+        view.addSubview(&home.scroll);
         view.addSubview(&state_view);
         view.addSubview(&toast_view);
 
@@ -1768,6 +1789,7 @@ impl MainPanel {
             send,
             art_cache,
             view,
+            home,
             banner_view,
             banner_icon,
             banner_label,
@@ -2064,6 +2086,14 @@ impl MainPanel {
             }
         }
 
+        if !self.home.scroll.isHidden() {
+            self.home.scroll.setFrame(NSRect::new(
+                NSPoint::new(0.0, y),
+                NSSize::new(w, (h - y).max(0.0)),
+            ));
+            self.home.layout();
+        }
+
         // Table vs Centered State
         if self.show_table.get() {
             let col_hdr_h = 32.0;
@@ -2313,8 +2343,58 @@ impl MainPanel {
         let mut new_rows: Vec<TrackRowModel> = Vec::new();
         let mut is_loading = false;
         let mut view_key: Option<String> = None;
+        let mut show_home = false;
 
         match &app.sidebar_selection {
+            SidebarSelection::Home => {
+                self.is_playlist_mode.set(false);
+                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+                self.set_search_header_widgets(false);
+                self.header_view.setHidden(true);
+                self.show_table.set(false);
+                self.show_footer.set(false);
+                cont_hook.borrow_mut().eligible_is_search = None;
+
+                match &app.home {
+                    HomeState::Idle | HomeState::Loading => {
+                        is_loading = true;
+                        self.show_state_card(
+                            None,
+                            true,
+                            "Loading Home",
+                            "Checking what’s trending on YouTube Music.",
+                            None,
+                        );
+                    }
+                    HomeState::Error(kind) => {
+                        let (title, sub) = match kind {
+                            SearchErrorKind::Network => (
+                                "Can’t reach YouTube Music",
+                                "Check your connection and try again.",
+                            ),
+                            SearchErrorKind::UnreadableResponse => (
+                                "Home isn’t working right now",
+                                "YouTube Music sent a page this version can’t read.",
+                            ),
+                        };
+                        let send = self.send.clone();
+                        self.show_state_card(
+                            Some("exclamationmark.triangle"),
+                            false,
+                            title,
+                            sub,
+                            Some(("Try Again", Box::new(move || send(Message::LoadHome)))),
+                        );
+                    }
+                    HomeState::Loaded(feed) => {
+                        self.state_view.setHidden(true);
+                        show_home = true;
+                        self.home.set_visible(true);
+                        self.home
+                            .render(feed, &app.home_expanded, current_vid.as_ref(), is_playing);
+                    }
+                }
+            }
             SidebarSelection::Search => {
                 self.is_playlist_mode.set(false);
                 *self.menu_target.ivars().target_playlist.borrow_mut() = None;
@@ -2325,13 +2405,7 @@ impl MainPanel {
                         self.header_view.setHidden(true);
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        self.show_state_card(
-                            Some("magnifyingglass"),
-                            false,
-                            "Search for songs",
-                            "Type a song, artist, or album and press Return. Searches YouTube Music’s public catalog.",
-                            None,
-                        );
+                        self.state_view.setHidden(true);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     SearchState::Loading { query } => {
@@ -2590,6 +2664,8 @@ impl MainPanel {
             }
         }
 
+        self.home.set_visible(show_home);
+
         // 250 ms spinner delay handling
         if is_loading {
             if self.loading_since.get().is_none() {
@@ -2835,6 +2911,16 @@ fn build_song_menu_for_selection(
         }
     }
 
+    Some(build_song_menu(mtm, target, songs, first_vid, rem_items))
+}
+
+fn build_song_menu(
+    mtm: MainThreadMarker,
+    target: &SongMenuTarget,
+    songs: Vec<Song>,
+    first_vid: Option<VideoId>,
+    rem_items: Vec<(PlaylistItemId, String)>,
+) -> Retained<NSMenu> {
     *target.ivars().target_songs.borrow_mut() = songs.clone();
     *target.ivars().target_first_video.borrow_mut() = first_vid.clone();
     *target.ivars().target_remove_items.borrow_mut() = rem_items.clone();
@@ -2990,7 +3076,7 @@ fn build_song_menu_for_selection(
     unsafe { yt.setTarget(Some(target)) };
     menu.addItem(&yt);
 
-    Some(menu)
+    menu
 }
 
 fn track_flex_column_widths(avail_w: f64, hide_album: bool) -> (f64, f64) {

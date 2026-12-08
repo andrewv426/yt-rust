@@ -1,4 +1,5 @@
 pub mod art;
+pub mod home;
 pub mod library;
 pub mod main_panel;
 pub mod now_playing;
@@ -411,6 +412,11 @@ define_class!(
         #[unsafe(method(menuTogglePlayer:))]
         fn menu_toggle_player(&self, _sender: Option<&NSObject>) {
             (self.ivars().send)(Message::TogglePlayerColumn);
+        }
+
+        #[unsafe(method(menuHome:))]
+        fn menu_home(&self, _sender: Option<&NSObject>) {
+            (self.ivars().send)(Message::SelectSidebar(SidebarSelection::Home));
         }
 
         #[unsafe(method(menuReload:))]
@@ -1544,7 +1550,8 @@ impl Ui {
                 _ => None,
             };
             s.sidebar_is_playlist = matches!(app.sidebar_selection, SidebarSelection::Playlist(_));
-            s.search_reloadable = !matches!(app.search, crate::app::SearchState::Idle);
+            s.search_reloadable = app.sidebar_selection == SidebarSelection::Home
+                || !matches!(app.search, crate::app::SearchState::Idle);
             s.playlist_writable = match &app.sidebar_selection {
                 SidebarSelection::Playlist(pid) => {
                     app.playlists().iter().any(|p| &p.id == pid && p.writable)
@@ -1841,6 +1848,19 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
     // 4. View menu
     let view_menu_item = NSMenuItem::new(mtm);
     let view_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("View"));
+    let home_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Home"),
+            Some(sel!(menuHome:)),
+            ns_string!("h"),
+        )
+    };
+    home_item
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Shift | NSEventModifierFlags::Command);
+    unsafe { home_item.setTarget(Some(coord)) };
+    view_menu.addItem(&home_item);
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     let toggle_lib_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),

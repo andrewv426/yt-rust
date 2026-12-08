@@ -262,6 +262,14 @@ pub fn click_control(view: &NSView) -> Result<(), String> {
     Ok(())
 }
 
+pub fn press_view(view: &NSView) -> Result<(), String> {
+    if !NSAccessibility::accessibilityPerformPress(view) {
+        return Err("view did not accept an accessibility press".to_string());
+    }
+    pump_run_loop(0.08);
+    Ok(())
+}
+
 pub fn focus_view(window: &NSWindow, view: &NSView) -> bool {
     let responder: &NSResponder = view;
     let ok = window.makeFirstResponder(Some(responder));

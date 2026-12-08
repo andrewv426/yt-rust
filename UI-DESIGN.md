@@ -45,7 +45,7 @@ Use Inter for text, with SF Symbols and native controls. Artwork provides the ma
 |---|---|---|
 | Top bar | Traffic lights, a centered search pill, and the account control on the right. | full width, 64 tall |
 | Library panel | The playlist list, or the signed-out card. Collapses to a 72 pt tile rail. | 280 by default, 240 to 400, or a 72 pt rail |
-| Main panel | The search view or a playlist view. Absorbs resizing (lowest holding priority). | at least 360 |
+| Main panel | Home, the search view, or a playlist view. Absorbs resizing (lowest holding priority). | at least 360 |
 | Now Playing panel | Embed, title and artist, notices, and the queue card. | 420 by default, 392 to 560 |
 | Player bar | Track info, transport, progress, the panel toggle, and volume. | full width, 72 tall |
 
@@ -65,7 +65,8 @@ Use Inter for text, with SF Symbols and native controls. Artwork provides the ma
 | Connected | 32 pt circle holding the channel’s initial, on a color derived from the channel ID. Clicking it opens a menu with the channel name (disabled) and “Disconnect…”. |
 | Credential expired | Solid pill “Reconnect”. |
 
-- Clicking the search pill, or pressing ⌘F, returns the main panel to the search view and keeps the last query and results. The top bar has no other navigation, and no back or forward buttons.
+- **Home button** (`topbar.home`): a 48 pt circle on the elevated color, 8 pt left of the search pill. The button and pill are centered as one group. It shows `house.fill` while Home is showing and `house` otherwise, and highlights on hover.
+- Clicking the search pill, or pressing ⌘F, returns the main panel to the search view and keeps the last query and results. Before the first search, Home stays. The top bar has no other navigation, and no back or forward buttons.
 
 ## Library panel
 
@@ -91,9 +92,19 @@ Use Inter for text, with SF Symbols and native controls. Artwork provides the ma
 | Empty | “Create your first playlist” / “It’s private to you.” | New Playlist (write builds only) |
 | Expired | “Reconnect your Google account” / “Your access expired or was removed.” | Reconnect |
 
+## Home
+
+- Launch opens Home while the search field stays first responder. Fetching Home must not delay that focus.
+- View ▸ Home (⇧⌘H) and the Home button show it. Leaving a playlist because of disconnect or expired access also returns to Home.
+- **Source:** YouTube Music's signed-out Explore page (`FEmusic_explore`), fetched once per launch and again on ⌘R. Home shows the Trending shelf. Album, mood and podcast shelves are skipped until there is a view to open them, and music videos are left out. Shelf titles come from the server.
+- **Layout:** the main panel scrolls as one unit with 20 pt side padding and 36 pt between shelves. Each shelf has a 22 pt semibold title and a trailing Show all / Show less text button (`home.shelf.<n>.showAll`) when items are collapsed.
+  - **Trending rows** are 56 pt: rank, a 40 pt thumbnail, the title (14 pt medium) over "Artist · 3.6M views" (13 pt, subdued), and a "⋯" that appears on hover. At 640 pt of content width or more, rows run in two columns. Collapsed shows 5 rows per column.
+- **Interaction:** a click, Return, or VoiceOver press plays the song (Play Now). There is no selection on Home. "⋯" and right-click open the Song menu for that song. The current entry shows the equalizer and an accent title.
+- **States:** "Loading Home" with a spinner after 250 ms. Errors use the centered state: “Can’t reach YouTube Music” / “Check your connection and try again.” or “Home isn’t working right now” / “YouTube Music sent a page this version can’t read.”, each with Try Again.
+
 ## Search (search-first)
 
-- At launch, the search field is first responder and the main panel shows the idle state. Focusing the field must not wait for Keychain, network, or WebKit.
+- At launch, the search field is first responder and the main panel shows Home. Focusing the field must not wait for Keychain, network, or WebKit.
 - Return submits the query. There is no search-as-you-type (`sendsWholeSearchString = YES`). Esc clears the field text but keeps the current results.
 - ↓ in the field moves focus to the track list and selects row 1.
 - Submitting clears the list immediately and shows a loading state. A response from an older query generation is never displayed.
@@ -322,7 +333,9 @@ Main-panel states are centered (`content.state`). Each has a 40 pt SF Symbol (su
 
 | Surface | State | Title / sentence | Action |
 |---|---|---|---|
-| Search | Idle | “Search for songs” / “Type a song, artist, or album and press Return. Searches YouTube Music’s public catalog.” | none |
+| Home | Loading | Spinner, with “Loading Home” | none |
+| Home | Network error | “Can’t reach YouTube Music” / “Check your connection and try again.” | Try Again |
+| Home | Unreadable response | “Home isn’t working right now” / “YouTube Music sent a page this version can’t read.” | Try Again |
 | Search | Loading | Spinner, with `Searching for “q”…` | none |
 | Search | Empty | “No songs found” / `Nothing matched “q”. Check the spelling or try fewer words.` | none |
 | Search | Network error | “Can’t reach YouTube Music” / “Check your connection and try again.” | Try Again |
@@ -347,7 +360,7 @@ The unreadable-response state and the empty state must never be confused. Their 
 | yt-rust | About · Connect Google Account… / Disconnect “<channel>”… · Hide (⌘H) · Quit (⌘Q) |
 | File | New Playlist… (⌘N) · Close Window (⌘W, quits) |
 | Edit | Standard items · Find ▸ Search (⌘F) |
-| View | Collapse/Expand Library (⌃⌘S) · Show/Hide Now Playing (⌥⌘P) · Reload (⌘R: re-runs the search or reloads the playlist) · Enter Full Screen (⌃⌘F) |
+| View | Home (⇧⌘H) · Collapse/Expand Library (⌃⌘S) · Show/Hide Now Playing (⌥⌘P) · Reload (⌘R: refetches Home, re-runs the search or reloads the playlist) · Enter Full Screen (⌃⌘F) |
 | Song | Play Now (↩) · Play Next · Add to Queue · Add to Playlist ▸ · Remove from Playlist (⌫) · Remove from Queue (⌫) · Open on YouTube |
 | Controls | Play/Pause (Space) · Next (⌘→) · Previous (⌘←) · Increase Volume (⌘↑) · Decrease Volume (⌘↓) · Shuffle ✓ · Repeat ▸ Off / All / One · Clear Queue |
 
@@ -384,7 +397,7 @@ The unreadable-response state and the empty state must never be confused. Their 
 
 ### Accessibility identifiers (stable, for UI automation)
 
-`search.field` · `topbar.account` · `library.panel` · `library.toggle` · `library.new` · `library.card` · `library.connect` · `library.playlist.<PlaylistId>` · `content.header` · `content.play` · `content.table` · `content.state` · `content.state.title` · `content.state.action` · `content.footer` · `banner` · `banner.action` · `toast` · `player.pane` · `player.close` · `player.placeholder` · `player.web` · `player.title` · `player.subtitle` · `player.notice` · `player.notice.skip` · `player.notice.youtube` · `queue.header` · `queue.table` · `bar.title` · `bar.subtitle` · `bar.add` · `bar.playerToggle` · `transport.previous` · `transport.playPause` · `transport.next` · `transport.shuffle` · `transport.repeat` · `transport.seek` · `transport.elapsed` · `transport.remaining` · `transport.volume` · `sheet.newPlaylist.name` · `sheet.newPlaylist.create`
+`search.field` · `topbar.home` · `topbar.account` · `home.view` · `home.shelf.<n>` · `home.shelf.<n>.showAll` · `home.song.<VideoId>` · `library.panel` · `library.toggle` · `library.new` · `library.card` · `library.connect` · `library.playlist.<PlaylistId>` · `content.header` · `content.play` · `content.table` · `content.state` · `content.state.title` · `content.state.action` · `content.footer` · `banner` · `banner.action` · `toast` · `player.pane` · `player.close` · `player.placeholder` · `player.web` · `player.title` · `player.subtitle` · `player.notice` · `player.notice.skip` · `player.notice.youtube` · `queue.header` · `queue.table` · `bar.title` · `bar.subtitle` · `bar.add` · `bar.playerToggle` · `transport.previous` · `transport.playPause` · `transport.next` · `transport.shuffle` · `transport.repeat` · `transport.seek` · `transport.elapsed` · `transport.remaining` · `transport.volume` · `sheet.newPlaylist.name` · `sheet.newPlaylist.create`
 
 ## Acceptance criteria (Tart VM UI run)
 

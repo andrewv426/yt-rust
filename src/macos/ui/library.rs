@@ -901,7 +901,7 @@ impl LibraryPanel {
 
             let selected_pid = match &app.sidebar_selection {
                 SidebarSelection::Playlist(pid) => Some(pid),
-                SidebarSelection::Search => None,
+                SidebarSelection::Home | SidebarSelection::Search => None,
             };
 
             let new_models: Vec<LibraryRowModel> = playlists
