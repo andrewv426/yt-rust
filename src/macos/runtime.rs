@@ -670,6 +670,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     controller.ui.render(&controller.app.borrow());
     controller.ui.show();
+    controller.dispatch(Message::LoadHome);
 
     #[cfg(debug_assertions)]
     if selftest_active {

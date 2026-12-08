@@ -97,6 +97,7 @@ impl SelfTestRunner {
         self.run_step("playback, queue, transport, and visibility", Self::check_playback_and_queue);
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
+        self.run_step("Home from the View menu and play from a card", Self::check_home_shelves);
 
         self.write_report();
         app.terminate(None);
@@ -129,11 +130,14 @@ impl SelfTestRunner {
         if !appkit::is_view_focused(&self.window, &search_field) {
             return Err("search.field is not first responder at launch".to_string());
         }
-        let state_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
-            .ok_or("missing content.state.title")?;
-        let title_text = appkit::extract_text(&state_title);
-        if !title_text.contains("Search for songs") {
-            return Err(format!("unexpected content.state.title: '{title_text}'"));
+        appkit::wait_until("Home shelves at launch", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.yBLebDvxH_U").is_some()
+        })?;
+        let first_row = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.yBLebDvxH_U")
+            .ok_or("missing the first Trending row")?;
+        let row_text = appkit::extract_text(&first_row);
+        if !row_text.contains("LA NOCHE PERFECTA") {
+            return Err(format!("unexpected first Trending row: '{row_text}'"));
         }
 
         let lib_connect = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
@@ -612,6 +616,23 @@ impl SelfTestRunner {
             appkit::table_row_count(&playlist_table) == 1
         })?;
 
+        Ok(shot)
+    }
+
+    fn check_home_shelves(&mut self) -> Result<String, String> {
+        appkit::invoke_menu_item_by_title(self.mtm, &["Home"])?;
+        appkit::wait_until("home.view after View > Home", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.view").is_some()
+        })?;
+        let shot = appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "06-home.png")?;
+
+        let card = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.Q0qoa-8XN8I")
+            .ok_or("missing the New music videos card")?;
+        appkit::press_view(&card)?;
+        appkit::wait_until("bar.title shows the pressed card", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("OWA"))
+        })?;
         Ok(shot)
     }
 
