@@ -269,6 +269,38 @@ pub fn focus_view(window: &NSWindow, view: &NSView) -> bool {
     ok
 }
 
+/// Sends a key press through `NSApplication`, like a real keystroke, so menu shortcuts fire.
+/// `send_key_event` goes straight to the window and skips them.
+pub fn send_app_key_event(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    chars: &str,
+    key_code: u16,
+    flags: NSEventModifierFlags,
+) -> Result<(), String> {
+    let app = NSApplication::sharedApplication(mtm);
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let chars_ns = NSString::from_str(chars);
+    for (event_type, offset) in [(NSEventType::KeyDown, 0.0), (NSEventType::KeyUp, 0.01)] {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            event_type,
+            NSPoint::new(0.0, 0.0),
+            flags,
+            uptime + offset,
+            window.windowNumber(),
+            None,
+            &chars_ns,
+            &chars_ns,
+            false,
+            key_code,
+        )
+        .ok_or("failed to create key NSEvent")?;
+        app.sendEvent(&event);
+    }
+    pump_run_loop(0.15);
+    Ok(())
+}
+
 pub fn send_key_event(
     window: &NSWindow,
     chars: &str,
