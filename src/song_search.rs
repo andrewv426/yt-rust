@@ -1163,7 +1163,7 @@ mod tests {
             .expect("client")
             .with_browse_endpoint(endpoint);
         let feed = client.explore().await.expect("explore");
-        assert_eq!(feed.shelves.len(), 2);
+        assert_eq!(feed.shelves.len(), 1);
 
         let raw_req = handle.await.expect("server join");
         let lower_req = raw_req.to_ascii_lowercase();

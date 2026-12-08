@@ -31,17 +31,13 @@ const HEADER_H: f64 = 28.0;
 const HEADER_GAP: f64 = 12.0;
 const ROW_H: f64 = 56.0;
 const ROW_COL_GAP: f64 = 24.0;
-const CARD_GAP_X: f64 = 16.0;
-const CARD_GAP_Y: f64 = 20.0;
-const CARD_MIN_W: f64 = 240.0;
-const CARD_TEXT_H: f64 = 47.0;
 const TWO_COLUMN_MIN_W: f64 = 640.0;
 
+// Trending rows lead with a rank; Quick picks rows lead with the thumbnail and end with a duration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ItemShape {
-    Row,
+    Ranked,
     Pick,
-    Card,
 }
 
 pub struct HomeItemIvars {
@@ -60,7 +56,6 @@ pub struct HomeItemIvars {
     play_glyph: Retained<NSImageView>,
     eq: Retained<EqualizerView>,
     more: Retained<ActionButton>,
-    fab: Retained<ActionButton>,
     on_activate: RefCell<Option<Box<dyn Fn()>>>,
     on_menu: RefCell<Option<Box<dyn Fn() -> Option<Retained<NSMenu>>>>>,
 }
@@ -84,7 +79,7 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            if self.ivars().shape != ItemShape::Card && self.ivars().hovered.get() {
+            if self.ivars().hovered.get() {
                 color_row_hover().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 4.0, 4.0)
                     .fill();
@@ -93,13 +88,13 @@ define_class!(
 
         #[unsafe(method(drawFocusRingMask))]
         fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.focus_rect(), 4.0, 4.0)
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 4.0, 4.0)
                 .fill();
         }
 
         #[unsafe(method(focusRingMaskBounds))]
         fn focus_ring_mask_bounds(&self) -> NSRect {
-            self.focus_rect()
+            self.bounds()
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -153,16 +148,17 @@ define_class!(
             self.ivars().on_menu.borrow().as_ref().and_then(|cb| cb())
         }
 
-        // labels and artwork would swallow clicks, so the whole item answers except its buttons
+        // labels and artwork would swallow clicks, so the whole row answers except its "⋯" button
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
             let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
-            let ivars = self.ivars();
+            let more = &self.ivars().more;
             hit.map(|hit| {
-                let on_button = [&ivars.more, &ivars.fab]
-                    .into_iter()
-                    .any(|button| !button.isHidden() && hit.isDescendantOf(button));
-                if on_button { hit } else { Retained::into_super(self.retain()) }
+                if !more.isHidden() && hit.isDescendantOf(more) {
+                    hit
+                } else {
+                    Retained::into_super(self.retain())
+                }
             })
         }
 
@@ -195,8 +191,6 @@ impl HomeItemView {
         let eq = EqualizerView::new(mtm);
         let more = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         more.set_symbol("ellipsis", 14.0, "More actions");
-        let fab = ActionButton::new(mtm, ButtonStyle::AccentCircle);
-        fab.set_symbol("play.fill", 15.0, "Play");
         for label in [&title, &subtitle, &rank, &duration] {
             label.setAccessibilityElement(false);
         }
@@ -218,7 +212,6 @@ impl HomeItemView {
             play_glyph,
             eq,
             more,
-            fab,
             on_activate: RefCell::new(None),
             on_menu: RefCell::new(None),
         });
@@ -228,21 +221,15 @@ impl HomeItemView {
         view.addSubview(&iv.title);
         view.addSubview(&iv.subtitle);
         match shape {
-            ItemShape::Row => {
-                view.addSubview(&iv.rank);
-                view.addSubview(&iv.play_glyph);
-                view.addSubview(&iv.eq);
-                view.addSubview(&iv.more);
-            }
+            ItemShape::Ranked => view.addSubview(&iv.rank),
             ItemShape::Pick => {
                 view.addSubview(&iv.art_overlay);
-                view.addSubview(&iv.play_glyph);
-                view.addSubview(&iv.eq);
                 view.addSubview(&iv.duration);
-                view.addSubview(&iv.more);
             }
-            ItemShape::Card => view.addSubview(&iv.fab),
         }
+        view.addSubview(&iv.play_glyph);
+        view.addSubview(&iv.eq);
+        view.addSubview(&iv.more);
         view.setAccessibilityElement(true);
         view.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
         view.sync_visuals();
@@ -257,26 +244,22 @@ impl HomeItemView {
         iv.subtitle.setStringValue(&NSString::from_str(&byline));
         iv.rank.setStringValue(&NSString::from_str(&(index + 1).to_string()));
         iv.duration.setStringValue(&NSString::from_str(&format_duration(song.duration_secs)));
-        let target_px = if iv.shape == ItemShape::Card { 640 } else { 80 };
-        art_cache.bind_art_sized(&iv.art, song.thumbnail_url.as_deref(), target_px, ArtFallbackKind::Song);
+        art_cache.bind_art_sized(&iv.art, song.thumbnail_url.as_deref(), 80, ArtFallbackKind::Song);
         self.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
             "home.song.{}",
             song.video_id.0
         ))));
-        let mut ax = song.title.clone();
+        let mut ax = match iv.shape {
+            ItemShape::Ranked => format!("{}. {}", index + 1, song.title),
+            ItemShape::Pick => song.title.clone(),
+        };
         if !byline.is_empty() {
             ax.push_str(", ");
             ax.push_str(&byline);
         }
-        match iv.shape {
-            ItemShape::Row => ax = format!("{}. {ax}", index + 1),
-            ItemShape::Pick => {
-                if let Some(secs) = song.duration_secs {
-                    ax.push_str(", ");
-                    ax.push_str(&format_accessible_duration(secs));
-                }
-            }
-            ItemShape::Card => {}
+        if let (ItemShape::Pick, Some(secs)) = (iv.shape, song.duration_secs) {
+            ax.push_str(", ");
+            ax.push_str(&format_accessible_duration(secs));
         }
         *iv.ax_base.borrow_mut() = ax;
         self.sync_ax_label();
@@ -304,10 +287,8 @@ impl HomeItemView {
         let iv = self.ivars();
         let hovered = iv.hovered.get();
         let current = iv.current.get();
-        // hover-only buttons stay in the AX tree, so fade them instead of hiding
-        let reveal = if hovered { 1.0 } else { 0.0 };
-        iv.more.setAlphaValue(reveal);
-        iv.fab.setAlphaValue(reveal);
+        // the hover-only button stays in the AX tree, so fade it instead of hiding
+        iv.more.setAlphaValue(if hovered { 1.0 } else { 0.0 });
         iv.rank.setHidden(hovered || current);
         iv.art_overlay.setHidden(!(hovered || current));
         iv.play_glyph.setHidden(!hovered || current);
@@ -331,25 +312,12 @@ impl HomeItemView {
         }
     }
 
-    fn art_height(&self) -> f64 {
-        (self.bounds().size.height - CARD_TEXT_H).max(0.0)
-    }
-
-    fn focus_rect(&self) -> NSRect {
-        match self.ivars().shape {
-            ItemShape::Row | ItemShape::Pick => self.bounds(),
-            ItemShape::Card => NSRect::new(
-                NSPoint::ZERO,
-                NSSize::new(self.bounds().size.width, self.art_height()),
-            ),
-        }
-    }
-
     fn layout_contents(&self) {
         let iv = self.ivars();
         let w = self.bounds().size.width;
+        iv.more.setFrame(NSRect::new(NSPoint::new(w - 32.0, 14.0), NSSize::new(28.0, 28.0)));
         match iv.shape {
-            ItemShape::Row => {
+            ItemShape::Ranked => {
                 iv.rank.setFrame(NSRect::new(NSPoint::new(0.0, 18.0), NSSize::new(32.0, 20.0)));
                 iv.play_glyph.setFrame(NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(16.0, 16.0)));
                 iv.eq.setFrame(NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(16.0, 16.0)));
@@ -357,7 +325,6 @@ impl HomeItemView {
                 let text_w = (w - 96.0 - 36.0).max(40.0);
                 iv.title.setFrame(NSRect::new(NSPoint::new(96.0, 9.0), NSSize::new(text_w, 18.0)));
                 iv.subtitle.setFrame(NSRect::new(NSPoint::new(96.0, 29.0), NSSize::new(text_w, 17.0)));
-                iv.more.setFrame(NSRect::new(NSPoint::new(w - 32.0, 14.0), NSSize::new(28.0, 28.0)));
             }
             ItemShape::Pick => {
                 let art = NSRect::new(NSPoint::new(8.0, 8.0), NSSize::new(40.0, 40.0));
@@ -369,17 +336,6 @@ impl HomeItemView {
                 iv.title.setFrame(NSRect::new(NSPoint::new(60.0, 9.0), NSSize::new(text_w, 18.0)));
                 iv.subtitle.setFrame(NSRect::new(NSPoint::new(60.0, 29.0), NSSize::new(text_w, 17.0)));
                 iv.duration.setFrame(NSRect::new(NSPoint::new(w - 84.0, 18.0), NSSize::new(48.0, 20.0)));
-                iv.more.setFrame(NSRect::new(NSPoint::new(w - 32.0, 14.0), NSSize::new(28.0, 28.0)));
-            }
-            ItemShape::Card => {
-                let art_h = self.art_height();
-                iv.art.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, art_h)));
-                iv.fab.setFrame(NSRect::new(
-                    NSPoint::new(w - 48.0, (art_h - 48.0).max(0.0)),
-                    NSSize::new(40.0, 40.0),
-                ));
-                iv.title.setFrame(NSRect::new(NSPoint::new(0.0, art_h + 10.0), NSSize::new(w, 18.0)));
-                iv.subtitle.setFrame(NSRect::new(NSPoint::new(0.0, art_h + 30.0), NSSize::new(w, 17.0)));
             }
         }
     }
@@ -398,7 +354,6 @@ fn byline(entry: &ShelfSong) -> String {
 }
 
 struct Section {
-    rows: bool,
     title: Retained<NSTextField>,
     toggle: Retained<ActionButton>,
     items: Vec<Retained<HomeItemView>>,
@@ -495,9 +450,8 @@ impl HomeView {
         let mut sections = Vec::new();
         for (index, shelf) in feed.shelves.iter().enumerate() {
             let shape = match shelf {
-                HomeShelf::Ranked { .. } => ItemShape::Row,
+                HomeShelf::Ranked { .. } => ItemShape::Ranked,
                 HomeShelf::Picks { .. } => ItemShape::Pick,
-                HomeShelf::Videos { .. } => ItemShape::Card,
             };
             let title = make_label(self.mtm, shelf.title(), &font_semibold(22.0), &color_text());
             title.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("home.shelf.{index}"))));
@@ -513,8 +467,7 @@ impl HomeView {
                 .enumerate()
                 .map(|(i, entry)| self.make_item(shape, entry, i))
                 .collect();
-            let rows = shape != ItemShape::Card;
-            sections.push(Section { rows, title, toggle, items });
+            sections.push(Section { title, toggle, items });
         }
         *self.sections.borrow_mut() = sections;
     }
@@ -523,14 +476,10 @@ impl HomeView {
         let item = HomeItemView::new(self.mtm, shape);
         item.set_song(entry, index, &self.art_cache);
 
-        let play: Rc<dyn Fn()> = {
-            let send = self.send.clone();
-            let song = entry.song.clone();
-            Rc::new(move || send(Message::PlayNow(vec![song.clone()])))
-        };
-        let play_item = play.clone();
-        *item.ivars().on_activate.borrow_mut() = Some(Box::new(move || play_item()));
-        item.ivars().fab.set_on_click(move || play());
+        let send = self.send.clone();
+        let song = entry.song.clone();
+        *item.ivars().on_activate.borrow_mut() =
+            Some(Box::new(move || send(Message::PlayNow(vec![song.clone()]))));
 
         let menu_for_item = self.song_menu.clone();
         let song = entry.song.clone();
@@ -592,48 +541,24 @@ impl HomeView {
             let total = section.items.len();
             let items_y = y + HEADER_H + HEADER_GAP;
 
-            let (collapsed, body_h) = if section.rows {
-                let columns = if inner >= TWO_COLUMN_MIN_W { 2 } else { 1 };
-                let collapsed = columns * 5;
-                let shown = if is_expanded { total } else { total.min(collapsed) };
-                let per_column = shown.div_ceil(columns).max(1);
-                let col_w = (inner - ROW_COL_GAP * (columns - 1) as f64) / columns as f64;
-                for (i, item) in section.items.iter().enumerate() {
-                    item.setHidden(i >= shown);
-                    if i >= shown {
-                        continue;
-                    }
-                    let (col, row) = (i / per_column, i % per_column);
-                    item.setFrame(NSRect::new(
-                        NSPoint::new(PAD_X + col as f64 * (col_w + ROW_COL_GAP), items_y + row as f64 * ROW_H),
-                        NSSize::new(col_w, ROW_H),
-                    ));
-                    item.layout_contents();
+            let columns = if inner >= TWO_COLUMN_MIN_W { 2 } else { 1 };
+            let collapsed = columns * 5;
+            let shown = if is_expanded { total } else { total.min(collapsed) };
+            let per_column = shown.div_ceil(columns).max(1);
+            let col_w = (inner - ROW_COL_GAP * (columns - 1) as f64) / columns as f64;
+            for (i, item) in section.items.iter().enumerate() {
+                item.setHidden(i >= shown);
+                if i >= shown {
+                    continue;
                 }
-                (collapsed, per_column as f64 * ROW_H)
-            } else {
-                let columns = (((inner + CARD_GAP_X) / (CARD_MIN_W + CARD_GAP_X)).floor() as usize).max(2);
-                let card_w = (inner - CARD_GAP_X * (columns - 1) as f64) / columns as f64;
-                let card_h = (card_w * 9.0 / 16.0).round() + CARD_TEXT_H;
-                let shown = if is_expanded { total } else { total.min(columns) };
-                let rows = shown.div_ceil(columns).max(1);
-                for (i, item) in section.items.iter().enumerate() {
-                    item.setHidden(i >= shown);
-                    if i >= shown {
-                        continue;
-                    }
-                    let (col, row) = (i % columns, i / columns);
-                    item.setFrame(NSRect::new(
-                        NSPoint::new(
-                            PAD_X + col as f64 * (card_w + CARD_GAP_X),
-                            items_y + row as f64 * (card_h + CARD_GAP_Y),
-                        ),
-                        NSSize::new(card_w, card_h),
-                    ));
-                    item.layout_contents();
-                }
-                (columns, rows as f64 * card_h + (rows - 1) as f64 * CARD_GAP_Y)
-            };
+                let (col, row) = (i / per_column, i % per_column);
+                item.setFrame(NSRect::new(
+                    NSPoint::new(PAD_X + col as f64 * (col_w + ROW_COL_GAP), items_y + row as f64 * ROW_H),
+                    NSSize::new(col_w, ROW_H),
+                ));
+                item.layout_contents();
+            }
+            let body_h = per_column as f64 * ROW_H;
 
             let toggle_w = 80.0;
             section.title.setFrame(NSRect::new(
