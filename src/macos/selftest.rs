@@ -97,7 +97,7 @@ impl SelfTestRunner {
         self.run_step("playback, queue, transport, and visibility", Self::check_playback_and_queue);
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
-        self.run_step("Home from the View menu and play from a card", Self::check_home_shelves);
+        self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
 
         self.write_report();
         app.terminate(None);
@@ -626,12 +626,12 @@ impl SelfTestRunner {
         })?;
         let shot = appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "06-home.png")?;
 
-        let card = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.Q0qoa-8XN8I")
-            .ok_or("missing the New music videos card")?;
-        appkit::press_view(&card)?;
-        appkit::wait_until("bar.title shows the pressed card", Duration::from_secs(5), || {
+        let row = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.FPl3OLmWLCY")
+            .ok_or("missing the second Trending row")?;
+        appkit::press_view(&row)?;
+        appkit::wait_until("bar.title shows the pressed row", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
-                .is_some_and(|v| appkit::extract_text(&v).contains("OWA"))
+                .is_some_and(|v| appkit::extract_text(&v).contains("Sazón"))
         })?;
         Ok(shot)
     }

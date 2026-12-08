@@ -16,7 +16,7 @@ pub fn parse_explore(body: &str) -> Result<HomeFeed, SearchError> {
         .ok_or_else(|| SearchError::IncompatibleResponse("missing explore sections".into()))?;
 
     // shelf kind comes from the item renderer, so localized or reordered titles still parse
-    let mut shelves: Vec<HomeShelf> = sections
+    let shelves: Vec<HomeShelf> = sections
         .iter()
         .filter_map(|section| section.get("musicCarouselShelfRenderer"))
         .filter_map(parse_shelf)
@@ -26,10 +26,6 @@ pub fn parse_explore(body: &str) -> Result<HomeFeed, SearchError> {
             "no recognized explore shelves".into(),
         ));
     }
-    shelves.sort_by_key(|shelf| match shelf {
-        HomeShelf::Ranked { .. } => 0,
-        HomeShelf::Videos { .. } => 1,
-    });
     Ok(HomeFeed { shelves })
 }
 
@@ -48,16 +44,6 @@ fn parse_shelf(shelf: &Value) -> Option<HomeShelf> {
             .filter_map(parse_list_item)
             .collect();
         (!songs.is_empty()).then_some(HomeShelf::Ranked { title, songs })
-    } else if first
-        .pointer("/musicTwoRowItemRenderer/navigationEndpoint/watchEndpoint")
-        .is_some()
-    {
-        let songs: Vec<ShelfSong> = items
-            .iter()
-            .filter_map(|item| item.get("musicTwoRowItemRenderer"))
-            .filter_map(parse_two_row_item)
-            .collect();
-        (!songs.is_empty()).then_some(HomeShelf::Videos { title, songs })
     } else {
         None
     }
@@ -88,33 +74,6 @@ fn parse_list_item(item: &Value) -> Option<ShelfSong> {
             ),
             artists,
             album,
-            duration_secs: None,
-        },
-        detail,
-    })
-}
-
-fn parse_two_row_item(item: &Value) -> Option<ShelfSong> {
-    let video_id = item
-        .pointer("/navigationEndpoint/watchEndpoint/videoId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())?;
-    let title = item
-        .get("title")
-        .map(extract_plain_text)
-        .filter(|title| !title.is_empty())?;
-    let (artists, detail) = item.get("subtitle").map(split_byline).unwrap_or_default();
-
-    Some(ShelfSong {
-        song: Song {
-            video_id: VideoId(video_id.to_owned()),
-            title,
-            thumbnail_url: largest_thumbnail(
-                item.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails"),
-            ),
-            artists,
-            album: None,
             duration_secs: None,
         },
         detail,
@@ -163,12 +122,10 @@ mod tests {
     const UNRECOGNIZED_FIXTURE: &str = include_str!("../fixtures/explore/unrecognized.json");
 
     #[test]
-    fn parses_trending_first_and_skips_albums_moods_and_podcasts() {
+    fn parses_trending_and_skips_albums_moods_podcasts_and_music_videos() {
         let feed = parse_explore(EXPLORE_FIXTURE).expect("explore fixture parses");
         let titles: Vec<&str> = feed.shelves.iter().map(HomeShelf::title).collect();
-        assert_eq!(titles, ["Trending", "New music videos"]);
-        assert!(matches!(feed.shelves[0], HomeShelf::Ranked { .. }));
-        assert!(matches!(feed.shelves[1], HomeShelf::Videos { .. }));
+        assert_eq!(titles, ["Trending"]);
 
         let trending = feed.shelves[0].songs();
         assert_eq!(trending.len(), 3);
@@ -188,12 +145,6 @@ mod tests {
         assert_eq!(trending[2].song.album.as_deref(), Some("NITROUS"));
         assert_eq!(trending[2].detail, None);
 
-        let videos = feed.shelves[1].songs();
-        assert_eq!(videos.len(), 2);
-        assert_eq!(videos[0].song.video_id, VideoId("Q0qoa-8XN8I".into()));
-        assert_eq!(videos[0].song.title, "OWA");
-        assert_eq!(videos[1].song.artists, ["Myke Towers", "Rauw Alejandro"]);
-        assert_eq!(videos[1].detail.as_deref(), Some("11M views"));
     }
 
     #[test]

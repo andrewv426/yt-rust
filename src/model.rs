@@ -35,19 +35,18 @@ pub struct ShelfSong {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeShelf {
     Ranked { title: String, songs: Vec<ShelfSong> },
-    Videos { title: String, songs: Vec<ShelfSong> },
 }
 
 impl HomeShelf {
     pub fn title(&self) -> &str {
         match self {
-            Self::Ranked { title, .. } | Self::Videos { title, .. } => title,
+            Self::Ranked { title, .. } => title,
         }
     }
 
     pub fn songs(&self) -> &[ShelfSong] {
         match self {
-            Self::Ranked { songs, .. } | Self::Videos { songs, .. } => songs,
+            Self::Ranked { songs, .. } => songs,
         }
     }
 }

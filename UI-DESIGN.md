@@ -96,10 +96,9 @@ Use Inter for text, with SF Symbols and native controls. Artwork provides the ma
 
 - Launch opens Home while the search field stays first responder. Fetching Home must not delay that focus.
 - View ▸ Home (⇧⌘H) and the Home button show it. Leaving a playlist because of disconnect or expired access also returns to Home.
-- **Source:** YouTube Music's signed-out Explore page (`FEmusic_explore`), fetched once per launch and again on ⌘R. Only shelves the app can play appear, Trending first, then New music videos. Album, mood and podcast shelves are skipped until there is a view to open them. Shelf titles come from the server.
+- **Source:** YouTube Music's signed-out Explore page (`FEmusic_explore`), fetched once per launch and again on ⌘R. Home shows the Trending shelf. Album, mood and podcast shelves are skipped until there is a view to open them, and music videos are left out. Shelf titles come from the server.
 - **Layout:** the main panel scrolls as one unit with 20 pt side padding and 36 pt between shelves. Each shelf has a 22 pt semibold title and a trailing Show all / Show less text button (`home.shelf.<n>.showAll`) when items are collapsed.
   - **Trending rows** are 56 pt: rank, a 40 pt thumbnail, the title (14 pt medium) over "Artist · 3.6M views" (13 pt, subdued), and a "⋯" that appears on hover. At 640 pt of content width or more, rows run in two columns. Collapsed shows 5 rows per column.
-  - **Video cards** fill whole rows, each at least 240 pt wide, with 16:9 art over the title and byline. Collapsed shows one row. Hover reveals a 40 pt accent-fill play circle on the art.
 - **Interaction:** a click, Return, or VoiceOver press plays the song (Play Now). There is no selection on Home. "⋯" and right-click open the Song menu for that song. The current entry shows the equalizer and an accent title.
 - **States:** "Loading Home" with a spinner after 250 ms. Errors use the centered state: “Can’t reach YouTube Music” / “Check your connection and try again.” or “Home isn’t working right now” / “YouTube Music sent a page this version can’t read.”, each with Try Again.
 
