@@ -696,7 +696,7 @@ fn join_segment_text(segment: &[RunPiece<'_>]) -> String {
     out.trim().to_string()
 }
 
-fn parse_duration_secs(text: &str) -> Option<u64> {
+pub(crate) fn parse_duration_secs(text: &str) -> Option<u64> {
     let trimmed = text.trim();
     let mut parts = trimmed.split(':');
     let first = parts.next()?;
