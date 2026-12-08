@@ -442,6 +442,10 @@ impl ArtView {
         self.ivars().image.borrow().is_some()
     }
 
+    pub fn image(&self) -> Option<Retained<NSImage>> {
+        self.ivars().image.borrow().clone()
+    }
+
     pub fn set_image(&self, img: Option<Retained<NSImage>>) {
         let changed = {
             let cur = self.ivars().image.borrow();
