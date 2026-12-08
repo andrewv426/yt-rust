@@ -158,13 +158,14 @@ The track list is an `NSTableView` with custom row and cell views. It has a plai
 
 | Action | Trigger | Effect |
 |---|---|---|
-| Play Now | Double-click, Return, hover play button | Inserts new entries right after the current entry, makes the first one current, and plays it. |
+| Play Now | Double-click, Return, hover play button | On a single row in Search or a playlist, replaces the queue with that whole list and starts at the row. Otherwise (multi-select, and the menu’s Play Now) inserts new entries right after the current entry, makes the first one current, and plays it. |
 | Play Next | Menu | Inserts right after the current entry. The newest Play Next ends up first. Playback is not interrupted. Toast: “Playing next”. |
 | Add to Queue | Menu | Appends to the end. Playback is not interrupted. Toast: “Added to queue”. |
 | Open on YouTube | Menu | Opens `youtube.com/watch?v=<id>` in the default browser, and pauses first if the song is the current entry. |
 | Remove from Queue | Delete key in the queue card | Removes those entries. Removing the current entry acts as Next first. If the queue becomes empty, playback stops and the panel shows its placeholder. |
 
 - Play Now, Play Next and Add to Queue create new `EntryId`s, so the same song can be queued twice.
+- Previous restarts the current track when it is more than 3 s in or there is no history. Otherwise it goes back to the previous entry.
 - In the queue card, double-click or Return plays that entry.
 - When the queue was empty, Play Next and Add to Queue make the first entry current but do not play it. The Now Playing panel opens, and the placeholder reads “Press play to start”. WebKit starts only when playback starts.
 - **Visible selection:** a queue command updates the current-entry highlight, the panel and bar titles, and the artist synchronously, before the embed loads. This keeps the 100 ms target.
