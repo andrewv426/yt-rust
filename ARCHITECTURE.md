@@ -41,6 +41,14 @@ Two separate Google sign-ins exist. The OAuth grant reads and edits playlists th
 
 Give `VideoId`, `PlaylistId`, `PlaylistItemId`, and local queue `EntryId` distinct Rust types. Two entries can reference the same video. Removing a playlist row uses its server-issued playlist-item ID, while skipping a queued occurrence uses its local entry ID. Preserve playlist order and represent unavailable rows explicitly. Each collection read returns `Page<T> { items, next_page_token }`.
 
+## Playlist cache
+
+Opening a playlist for the first time loads one page. The app keeps the rows, their server order, and the next page token in memory for the 16 most recently visited playlists. A request can finish while another playlist is on screen. Returning to the first playlist reuses that result or the request already in progress. Disconnecting clears the playlist state.
+
+After five minutes, reopening a playlist shows its saved rows while the app checks the pages you previously loaded. **Reload** runs the same check immediately. Each page has its own URL and can have its own ETag, a version identifier supplied by YouTube. The client sends the ETag with its request. A 304 response reuses the saved page body. Changed pages supply new rows and page tokens. The client retains up to 64 tagged page bodies of at most 256 KiB each. [YouTube conditional retrieval](https://developers.google.com/youtube/data/getting-started#etags)
+
+A confirmed append supplies the new playlist-item ID. A confirmed delete identifies the occurrence to remove. The app applies both to complete cached playlists, even when another playlist is visible. If a write changes a partially loaded list, its old continuation token can skip a song. The app refreshes the visible list or discards the inactive copy so the next visit reads the new order.
+
 ## Three paths through the app
 
 **Connect the library.** Bind an ephemeral loopback port before opening the system browser. Use authorization code with PKCE S256, a fresh state value, and a bounded callback lifetime. Exchange the code in Rust and store the refresh token in macOS Keychain. Request `youtube.force-ssl` for the release that includes playlist editing, or `youtube.readonly` for the initial read-only build. On disconnect, revoke the grant, clear the local credential and account-derived state, and invalidate in-flight responses. Keep tokens out of the player page. [Desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Playlist write scopes](https://developers.google.com/youtube/v3/docs/playlistItems/insert)

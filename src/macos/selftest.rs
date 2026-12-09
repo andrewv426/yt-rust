@@ -523,6 +523,21 @@ impl SelfTestRunner {
                 .is_some_and(|v| appkit::extract_text(&v).contains("Songs"))
         })?;
 
+        let reads = fixtures::first_page_reads();
+        appkit::select_table_row_by_cell_id(
+            self.mtm, &self.window, "library.panel", "library.playlist.PL_DRIVE_001",
+        )?;
+        appkit::wait_until("cached Drive rows visible", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Drive"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                    .and_then(|v| appkit::resolve_table_view(&v))
+                    .is_some_and(|t| appkit::table_row_count(&t) >= 3)
+        })?;
+        if fixtures::first_page_reads() != reads {
+            return Err("reopening Drive issued another playlist request".into());
+        }
+
         // A-3: Create new playlist via library.new button + sheet.
         let new_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.new")
             .ok_or("missing library.new")?;

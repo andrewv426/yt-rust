@@ -29,7 +29,6 @@ use url::Url;
 
 use crate::app::{
     AccountGeneration, AccountState, App, Effect, LoadGeneration, Message, PlaybackStatus,
-    SidebarSelection,
 };
 use crate::audio::engine::AudioPlayer;
 use crate::audio::jsc::JsChallengeSolver;
@@ -188,13 +187,6 @@ impl RuntimeController {
                     self.dispatch(Message::RestoreSession { channel_name });
                 }
             }
-            RuntimeEvent::PlaylistEditedElsewhere { playlist_id } => {
-                let showing = self.app.borrow().sidebar_selection
-                    == SidebarSelection::Playlist(playlist_id);
-                if showing {
-                    self.dispatch(Message::Reload);
-                }
-            }
             RuntimeEvent::StartupRestoreAuthExpired => {
                 let can_expire = {
                     let app = self.app.borrow();
@@ -308,9 +300,10 @@ impl RuntimeController {
                 view_gen,
                 playlist_id,
                 page_token,
+                min_items,
             } => {
                 self.workers
-                    .fetch_playlist_entries(account_gen, view_gen, playlist_id, page_token);
+                    .fetch_playlist_entries(account_gen, view_gen, playlist_id, page_token, min_items);
             }
             Effect::CreatePlaylist { account_gen, title } => {
                 self.workers.create_playlist(account_gen, title);

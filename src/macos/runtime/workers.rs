@@ -23,8 +23,6 @@ pub enum RuntimeEvent {
     AppMessage(Message),
     StartupRestoreReady { channel_name: Option<String> },
     StartupRestoreAuthExpired,
-    /// A control-socket client added a song, so a view of that playlist is stale.
-    PlaylistEditedElsewhere { playlist_id: PlaylistId },
 }
 
 #[derive(Clone)]
@@ -414,6 +412,7 @@ impl WorkerPool {
         view_gen: PlaylistViewGeneration,
         playlist_id: PlaylistId,
         page_token: Option<String>,
+        min_items: usize,
     ) {
         if self.latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
             return;
@@ -441,10 +440,20 @@ impl WorkerPool {
         let dispatch = Arc::clone(&self.dispatch);
 
         self.rt.spawn(async move {
-            let res = clients
-                .youtube
-                .playlist_entries(&playlist_id, page_token.as_deref())
-                .await;
+            let res = match page_token.as_deref() {
+                None => {
+                    clients
+                        .youtube
+                        .playlist_entries_prefix(&playlist_id, min_items)
+                        .await
+                }
+                Some(token) => {
+                    clients
+                        .youtube
+                        .playlist_entries(&playlist_id, Some(token))
+                        .await
+                }
+            };
             if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                 return;
             }
@@ -592,12 +601,18 @@ impl WorkerPool {
         let dispatch = Arc::clone(&self.dispatch);
 
         self.rt.spawn(async move {
+            let mut added_entries = Vec::with_capacity(video_ids.len());
             for video_id in &video_ids {
                 if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                     return;
                 }
                 match clients.youtube.add_video(&playlist_id, video_id).await {
-                    Ok(AddVideoResult::Added(_) | AddVideoResult::ReconciledAdded { .. }) => {}
+                    Ok(
+                        AddVideoResult::Added(entry)
+                        | AddVideoResult::ReconciledAdded { entry, .. },
+                    ) => {
+                        added_entries.push(to_app_playlist_entry(entry));
+                    }
                     Ok(AddVideoResult::Unconfirmed { .. }) => {
                         if latest_account_gen.load(Ordering::SeqCst) == account_gen.0 {
                             dispatch(RuntimeEvent::AppMessage(Message::PlaylistMutationFailed {
@@ -612,6 +627,12 @@ impl WorkerPool {
                     Err(err) => {
                         if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                             return;
+                        }
+                        if !added_entries.is_empty() {
+                            dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                                account_gen,
+                                playlist_id: playlist_id.clone(),
+                            }));
                         }
                         if let Some(error) = map_mutation_error(err) {
                             dispatch(RuntimeEvent::AppMessage(Message::PlaylistMutationFailed {
@@ -628,6 +649,7 @@ impl WorkerPool {
             if latest_account_gen.load(Ordering::SeqCst) == account_gen.0 {
                 dispatch(RuntimeEvent::AppMessage(
                     Message::PlaylistMutationSucceeded {
+                        added_entries,
                         account_gen,
                         mutation_id,
                         playlist_id,
@@ -661,7 +683,7 @@ impl WorkerPool {
         let dispatch = Arc::clone(&self.dispatch);
 
         self.rt.spawn(async move {
-            for item_id in &item_ids {
+            for (i, item_id) in item_ids.iter().enumerate() {
                 if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                     return;
                 }
@@ -684,6 +706,12 @@ impl WorkerPool {
                         if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                             return;
                         }
+                        if i != 0 {
+                            dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                                account_gen,
+                                playlist_id: playlist_id.clone(),
+                            }));
+                        }
                         if let Some(error) = map_mutation_error(err) {
                             dispatch(RuntimeEvent::AppMessage(Message::PlaylistMutationFailed {
                                 account_gen,
@@ -699,6 +727,7 @@ impl WorkerPool {
             if latest_account_gen.load(Ordering::SeqCst) == account_gen.0 {
                 dispatch(RuntimeEvent::AppMessage(
                     Message::PlaylistMutationSucceeded {
+                        added_entries: vec![],
                         account_gen,
                         mutation_id,
                         playlist_id,
@@ -717,7 +746,9 @@ impl WorkerPool {
     ) {
         let account_clients = Arc::clone(&self.account_clients);
         let dispatch = Arc::clone(&self.dispatch);
+        let latest_account_gen = Arc::clone(&self.latest_account_gen);
         let add: AddFn = Arc::new(move |playlist_id, video_id| {
+            let account_gen = AccountGeneration(latest_account_gen.load(Ordering::SeqCst));
             let clients = account_clients
                 .lock()
                 .expect("account_clients lock poisoned")
@@ -729,10 +760,19 @@ impl WorkerPool {
                 };
                 match clients.youtube.add_video(&playlist_id, &video_id).await {
                     Ok(AddVideoResult::Added(_) | AddVideoResult::ReconciledAdded { .. }) => {
-                        dispatch(RuntimeEvent::PlaylistEditedElsewhere { playlist_id });
+                        dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                            account_gen,
+                            playlist_id,
+                        }));
                         Ok(())
                     }
-                    Ok(AddVideoResult::Unconfirmed { .. }) => Err(AddError::Unconfirmed),
+                    Ok(AddVideoResult::Unconfirmed { .. }) => {
+                        dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                            account_gen,
+                            playlist_id,
+                        }));
+                        Err(AddError::Unconfirmed)
+                    }
                     Err(err) => Err(match map_mutation_error(err) {
                         None => AddError::SignedOut,
                         Some(PlaylistMutationError::AuthExpired) => AddError::AuthExpired,

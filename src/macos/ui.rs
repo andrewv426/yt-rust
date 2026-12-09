@@ -1506,7 +1506,7 @@ impl Ui {
                 let mut current_pending: HashMap<PlaylistId, (String, bool)> = HashMap::new();
                 for pl in app.playlists() {
                     if app.playlist_has_pending_edits(&pl.id) {
-                        let removing = match &app.playlist_content {
+                        let removing = match app.playlist_content() {
                             Some(PlaylistContentState::Loaded { entries, .. })
                                 if app.sidebar_selection == SidebarSelection::Playlist(pl.id.clone()) =>
                             {
