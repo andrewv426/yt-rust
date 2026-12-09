@@ -6,12 +6,14 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::app::{
-    self, AccountGeneration, CreatePlaylistError, Message, MutationId, PlaylistLoadError,
-    PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind, SearchGeneration,
+    self, AccountGeneration, CatalogErrorKind, CatalogGeneration, CreatePlaylistError, Message,
+    MutationId, PlaylistLoadError, PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind,
+    SearchGeneration,
 };
+use crate::catalog::{self, CatalogError};
 use crate::auth::{AuthError, OAuthClientConfig, Session};
 use crate::control::{self, AddError, AddFn};
-use crate::model::{Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::model::{CatalogRequest, Credit, Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::song_search::{SearchError, SongSearchClient};
 use crate::youtube::{
     self, AddVideoResult, CreatePlaylistResult, PlaylistEntryAvailability, RemoveEntryResult,
@@ -221,6 +223,36 @@ impl WorkerPool {
         });
 
         self.replace_search_task(handle.abort_handle());
+    }
+
+    pub fn fetch_search_matches(&self, generation: SearchGeneration, query: String) {
+        let client = self.search_client.clone();
+        let latest_gen = Arc::clone(&self.latest_search_gen);
+        let dispatch = Arc::clone(&self.dispatch);
+        self.rt.spawn(async move {
+            let res = catalog::search_matches(&client, &query).await;
+            if latest_gen.load(Ordering::SeqCst) != generation.0 {
+                return;
+            }
+            match res {
+                Ok(matches) => {
+                    dispatch(RuntimeEvent::AppMessage(Message::SearchMatchesLoaded { generation, matches }));
+                }
+                Err(err) => eprintln!("artist and album matches failed: {err}"),
+            }
+        });
+    }
+
+    pub fn fetch_catalog(&self, generation: CatalogGeneration, request: CatalogRequest) {
+        let client = self.search_client.clone();
+        let dispatch = Arc::clone(&self.dispatch);
+        self.rt.spawn(async move {
+            let msg = match catalog::load_page(&client, &request).await {
+                Ok(page) => Message::CatalogLoaded { generation, page },
+                Err(err) => Message::CatalogFailed { generation, kind: map_catalog_error(&err) },
+            };
+            dispatch(RuntimeEvent::AppMessage(msg));
+        });
     }
 
     pub fn start_browser_sign_in(&self, generation: AccountGeneration) {
@@ -842,7 +874,7 @@ pub fn to_app_playlist_entry(yt: youtube::PlaylistEntry) -> app::PlaylistEntry {
             video_id,
             title: yt.title,
             thumbnail_url: yt.thumbnail_url,
-            artists: yt.channel_title.into_iter().collect(),
+            artists: yt.channel_title.into_iter().map(Credit::unlinked).collect(),
             album: None,
             duration_secs: None,
         })
@@ -888,6 +920,16 @@ pub fn map_search_error(err: &SearchError) -> SearchErrorKind {
         SearchError::HttpStatus(_)
         | SearchError::IncompatibleResponse(_)
         | SearchError::InvalidContinuationToken => SearchErrorKind::UnreadableResponse,
+    }
+}
+
+pub fn map_catalog_error(err: &CatalogError) -> CatalogErrorKind {
+    match err {
+        CatalogError::NotFound => CatalogErrorKind::NotFound,
+        CatalogError::Search(err) => match map_search_error(err) {
+            SearchErrorKind::Network => CatalogErrorKind::Network,
+            SearchErrorKind::UnreadableResponse => CatalogErrorKind::UnreadableResponse,
+        },
     }
 }
 
@@ -1041,7 +1083,7 @@ mod tests {
                     song.thumbnail_url.as_deref(),
                     Some("https://i.ytimg.com/vi/VID1/mqdefault.jpg")
                 );
-                assert_eq!(song.artists, vec!["Artist".to_string()]);
+                assert_eq!(song.artists, vec![Credit::unlinked("Artist")]);
             }
             other => panic!("expected playable, got {other:?}"),
         }
@@ -1149,7 +1191,7 @@ mod tests {
             .await
         });
         let pool = pool.with_search_client(
-            SongSearchClient::with_endpoint(format!("{search_base}/search")).unwrap(),
+            SongSearchClient::with_base_url(search_base).unwrap(),
         );
 
         pool.sync_generations(SearchGeneration(1), AccountGeneration(1));

@@ -288,6 +288,12 @@ impl RuntimeController {
             Effect::FetchSearchContinuation { generation, token } => {
                 self.workers.fetch_search_continuation(generation, token);
             }
+            Effect::FetchSearchMatches { generation, query } => {
+                self.workers.fetch_search_matches(generation, query);
+            }
+            Effect::FetchCatalog { generation, request } => {
+                self.workers.fetch_catalog(generation, request);
+            }
             Effect::StartBrowserSignIn { generation } => {
                 self.handle_start_browser_sign_in(generation);
             }

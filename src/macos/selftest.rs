@@ -93,6 +93,7 @@ impl SelfTestRunner {
         self.run_step("launch search focus and signed-out state", Self::check_launch_state);
         self.run_step("search space insertion, results, and metadata", Self::check_search_results);
         self.run_step("keyboard navigation and search continuation", Self::check_search_navigation_and_continuation);
+        self.run_step("artist and album pages from matches and row links", Self::check_catalog_navigation);
         self.run_step("empty search and network error retry", Self::check_empty_and_error_retry);
         self.run_step("playback, queue, transport, and visibility", Self::check_playback_and_queue);
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
@@ -252,6 +253,121 @@ impl SelfTestRunner {
         })?;
         let after_rows = appkit::table_row_count(&table);
         Ok(format!("rows {initial_rows} -> {after_rows}"))
+    }
+
+    fn check_catalog_navigation(&mut self) -> Result<String, String> {
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::submit_search_field(&self.window, &search_field, "daft punk")?;
+        appkit::wait_until("artist match above the songs", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+                .is_some_and(|b| appkit::extract_text(&b).contains("Daft Punk"))
+        })?;
+        let matches_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "02a-search-matches.png",
+        )?;
+
+        let artist_match = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+            .ok_or("missing search.match.0")?;
+        appkit::click_control(&artist_match)?;
+        let artist_rows = self.wait_for_catalog("Artist", "Daft Punk", 8)?;
+        let table = self.content_table()?;
+        if !appkit::table_row_text(&table, 0).contains("Instant Crush") {
+            return Err(format!("artist page row 0: '{}'", appkit::table_row_text(&table, 0)));
+        }
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "02b-artist-page.png")?;
+
+        let back = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.back")
+            .ok_or("missing content.back")?;
+        appkit::click_control(&back)?;
+        appkit::wait_until("search results back with matches", Duration::from_secs(5), || {
+            let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .map(|h| appkit::extract_text(&h))
+                .unwrap_or_default();
+            header.contains("Songs")
+                && header.contains("daft punk")
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0").is_some()
+        })?;
+
+        let table = self.content_table()?;
+        let row = (0..appkit::table_row_count(&table))
+            .find(|&r| appkit::table_row_text(&table, r).contains("Harder, Better"))
+            .ok_or("no Harder, Better, Faster, Stronger row")?;
+        let album_col = table.columnWithIdentifier(objc2_foundation::ns_string!("album"));
+        let cell = table
+            .viewAtColumn_row_makeIfNecessary(album_col, row as isize, true)
+            .ok_or("missing album cell")?;
+        let album_link = find_descendant_by_id(&cell, "track.album").ok_or("missing track.album link")?;
+        if !appkit::extract_text(&album_link).contains("Discovery") {
+            return Err(format!("album link reads '{}'", appkit::extract_text(&album_link)));
+        }
+        appkit::click_control(&album_link)?;
+        self.wait_for_catalog("Album", "Discovery", 14)?;
+        let table = self.content_table()?;
+        let expected = [
+            "One More Time", "Aerodynamic", "Digital Love", "Harder, Better, Faster, Stronger",
+            "Crescendolls", "Nightvision", "Superheroes", "High Life", "Something About Us",
+            "Voyager", "Veridis Quo", "Short Circuit", "Face to Face", "Too Long",
+        ];
+        for (i, title) in expected.iter().enumerate() {
+            table.scrollRowToVisible(i as isize);
+            appkit::pump_run_loop(0.08);
+            let text = appkit::table_row_text(&table, i);
+            if !text.contains(title) {
+                return Err(format!("album row {i} should be '{title}', got '{text}'"));
+            }
+        }
+        table.scrollRowToVisible(0);
+        appkit::pump_run_loop(0.08);
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "02c-album-page.png")?;
+
+        let title_col = table.columnWithIdentifier(objc2_foundation::ns_string!("title"));
+        let cell = table
+            .viewAtColumn_row_makeIfNecessary(title_col, 0, true)
+            .ok_or("missing title cell")?;
+        let artist_link = find_descendant_by_id(&cell, "track.artist").ok_or("missing track.artist link")?;
+        appkit::click_control(&artist_link)?;
+        self.wait_for_catalog("Artist", "Daft Punk", 8)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Back"])?;
+        self.wait_for_catalog("Album", "Discovery", 14)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Back"])?;
+        appkit::wait_until("search results after two Backs", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.back").is_none()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                    .is_some_and(|h| appkit::extract_text(&h).contains("Songs"))
+        })?;
+        appkit::submit_search_field(&self.window, &search_field, "discovery daft punk")?;
+        appkit::wait_until("album match without song results", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+                .is_some_and(|button| appkit::extract_text(&button).contains("Discovery"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table").is_none()
+        })?;
+        let album_match = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+            .ok_or("missing Discovery search match")?;
+        appkit::click_control(&album_match)?;
+        self.wait_for_catalog("Album", "Discovery", 14)?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Back"])?;
+        Ok(format!("artist rows={artist_rows}, album rows=14 in order, {matches_shot}"))
+    }
+
+    fn content_table(&self) -> Result<Retained<objc2_app_kit::NSTableView>, String> {
+        let view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .ok_or("missing content.table")?;
+        appkit::resolve_table_view(&view).ok_or_else(|| "content.table is not an NSTableView".to_string())
+    }
+
+    fn wait_for_catalog(&self, kind: &str, title: &str, rows: usize) -> Result<usize, String> {
+        appkit::wait_until(&format!("{kind} page for {title}"), Duration::from_secs(5), || {
+            let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .map(|h| appkit::extract_text(&h))
+                .unwrap_or_default();
+            header.contains(kind)
+                && header.contains(title)
+                && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) == rows)
+        })?;
+        Ok(rows)
     }
 
     fn check_empty_and_error_retry(&mut self) -> Result<String, String> {
@@ -707,6 +823,13 @@ fn click_button_titled_in_view(root: &objc2_app_kit::NSView, title: &str) {
     for sub in root.subviews().iter() {
         click_button_titled_in_view(&sub, title);
     }
+}
+
+fn find_descendant_by_id(root: &objc2_app_kit::NSView, id: &str) -> Option<Retained<objc2_app_kit::NSView>> {
+    if appkit::view_identifier(root).as_deref() == Some(id) && !root.isHidden() {
+        return Some(root.retain());
+    }
+    root.subviews().iter().find_map(|sub| find_descendant_by_id(&sub, id))
 }
 
 fn oauth_browser_test() -> bool {

@@ -20,11 +20,13 @@ use objc2_foundation::{
 };
 
 use crate::app::{
-    App, BannerAction, BannerKind, ContinuationState, Message, NewPlaylistSource, PlaybackStatus,
-    PlaylistContentState, PlaylistEntry, PlaylistItemKind, PlaylistLoadError, PlaylistSummary,
-    SearchErrorKind, SearchState, SidebarSelection, UnavailableReason,
+    App, BannerAction, BannerKind, CatalogContent, CatalogErrorKind, ContinuationState, Message,
+    NewPlaylistSource, PlaybackStatus, PlaylistContentState, PlaylistEntry, PlaylistItemKind,
+    PlaylistLoadError, PlaylistSummary, SearchErrorKind, SearchState, SidebarSelection,
+    UnavailableReason,
 };
-use crate::model::{PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::catalog::MAX_SEARCH_MATCHES;
+use crate::model::{CatalogKind, CatalogRequest, PlaylistId, PlaylistItemId, Song, VideoId};
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::sheets::RemoveConfirmState;
@@ -116,12 +118,10 @@ impl TrackRowModel {
                 }
                 parts.push(song.title.clone());
                 if !song.artists.is_empty() {
-                    parts.push(song.artists.join(", "));
+                    parts.push(song.artist_names());
                 }
-                if let Some(album) = &song.album {
-                    if !album.is_empty() {
-                        parts.push(album.clone());
-                    }
+                if let Some(album) = song.album_name() {
+                    parts.push(album.to_string());
                 }
                 if let Some(dur) = song.duration_secs {
                     parts.push(format_accessible_duration(dur));
@@ -328,6 +328,7 @@ pub struct TitleCellIvars {
     art: Retained<ArtView>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
+    credits: RefCell<Vec<Retained<ActionButton>>>,
     is_current: Cell<bool>,
     is_playable: Cell<bool>,
 }
@@ -359,6 +360,13 @@ define_class!(
             self.ivars()
                 .subtitle
                 .setFrame(NSRect::new(NSPoint::new(tx, 29.0), NSSize::new(tw, 16.0)));
+            let mut x = tx - 4.0;
+            let right = b.size.width - 4.0;
+            for btn in self.ivars().credits.borrow().iter().filter(|b| !b.isHidden()) {
+                let w = btn.fitting_width().min((right - x).max(0.0));
+                btn.setFrame(NSRect::new(NSPoint::new(x, 28.0), NSSize::new(w, 18.0)));
+                x += w;
+            }
         }
     }
 );
@@ -372,6 +380,7 @@ impl TitleCellView {
             art: art.clone(),
             title: title.clone(),
             subtitle: subtitle.clone(),
+            credits: RefCell::new(Vec::new()),
             is_current: Cell::new(false),
             is_playable: Cell::new(true),
         };
@@ -383,6 +392,38 @@ impl TitleCellView {
         v.addSubview(&title);
         v.addSubview(&subtitle);
         v
+    }
+
+    fn bind_credits(&self, song: Option<&Song>, send: &Rc<dyn Fn(Message)>) {
+        let artists = song.map(|s| s.artists.as_slice()).unwrap_or_default();
+        let mut pool = self.ivars().credits.borrow_mut();
+        while pool.len() < artists.len() {
+            let btn = ActionButton::new(self.mtm(), ButtonStyle::Text);
+            btn.setAccessibilityIdentifier(Some(ns_string!("track.artist")));
+            self.addSubview(&btn);
+            pool.push(btn);
+        }
+        for (i, btn) in pool.iter().enumerate() {
+            let (Some(song), Some(credit)) = (song, artists.get(i)) else {
+                btn.setHidden(true);
+                continue;
+            };
+            let label = if i + 1 < artists.len() { format!("{},", credit.name) } else { credit.name.clone() };
+            btn.set_label_text(&label);
+            let ax = format!("Go to artist {}", credit.name);
+            btn.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
+            btn.setToolTip(Some(&NSString::from_str(&ax)));
+            btn.setHidden(false);
+            let request = song.artist_request(i);
+            let send = send.clone();
+            btn.set_on_click(move || {
+                if let Some(request) = &request {
+                    send(Message::OpenCatalog(request.clone()));
+                }
+            });
+        }
+        self.ivars().subtitle.setHidden(!artists.is_empty());
+        self.setNeedsLayout(true);
     }
 
     fn set_selected(&self, selected: bool) {
@@ -399,6 +440,7 @@ impl TitleCellView {
 
 pub struct AlbumCellIvars {
     label: Retained<NSTextField>,
+    link: Retained<ActionButton>,
 }
 
 define_class!(
@@ -421,6 +463,11 @@ define_class!(
                 NSPoint::new(4.0, ((b.size.height - 16.0) * 0.5).round()),
                 NSSize::new((b.size.width - 8.0).max(20.0), 16.0),
             ));
+            let link = &self.ivars().link;
+            link.setFrame(NSRect::new(
+                NSPoint::new(0.0, ((b.size.height - 18.0) * 0.5).round()),
+                NSSize::new(link.fitting_width().min((b.size.width - 4.0).max(20.0)), 18.0),
+            ));
         }
     }
 );
@@ -428,14 +475,35 @@ define_class!(
 impl AlbumCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let label = make_label(mtm, "—", &font_regular(13.0), &color_subdued());
+        let link = ActionButton::new(mtm, ButtonStyle::Text);
+        link.setAccessibilityIdentifier(Some(ns_string!("track.album")));
         let this = Self::alloc(mtm).set_ivars(AlbumCellIvars {
             label: label.clone(),
+            link: link.clone(),
         });
         let v: Retained<Self> = unsafe {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(140.0, 56.0))]
         };
         v.addSubview(&label);
+        v.addSubview(&link);
         v
+    }
+
+    fn bind(&self, song: Option<&Song>, send: &Rc<dyn Fn(Message)>) {
+        let request = song.and_then(Song::album_request);
+        let link = &self.ivars().link;
+        self.ivars().label.setHidden(request.is_some());
+        link.setHidden(request.is_none());
+        if let Some(request) = request {
+            let name = request.title().to_string();
+            link.set_label_text(&name);
+            let ax = format!("Go to album {name}");
+            link.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
+            link.setToolTip(Some(&NSString::from_str(&ax)));
+            let send = send.clone();
+            link.set_on_click(move || send(Message::OpenCatalog(request.clone())));
+        }
+        self.setNeedsLayout(true);
     }
 }
 
@@ -701,15 +769,9 @@ impl TrackTableDelegate {
                             .title
                             .setStringValue(&NSString::from_str(&song.title));
                         cell.set_selected(selected);
-                        let artists = if song.artists.is_empty() {
-                            "Unknown artist".to_string()
-                        } else {
-                            song.artists.join(", ")
-                        };
-                        cell.ivars()
-                            .subtitle
-                            .setStringValue(&NSString::from_str(&artists));
+                        cell.ivars().subtitle.setStringValue(ns_string!("Unknown artist"));
                         cell.ivars().subtitle.setTextColor(Some(&color_subdued()));
+                        cell.bind_credits(Some(song), &self.ivars().send);
                     }
                     TrackRowKind::PlaylistUnavailable { reason, .. } => {
                         cell.ivars().is_playable.set(false);
@@ -730,6 +792,7 @@ impl TrackTableDelegate {
                         cell.set_selected(selected);
                         cell.ivars().subtitle.setStringValue(ns_string!("Unavailable"));
                         cell.ivars().subtitle.setTextColor(Some(&color_subdued()));
+                        cell.bind_credits(None, &self.ivars().send);
                     }
                 }
                 Some(cell.into_super())
@@ -745,13 +808,8 @@ impl TrackTableDelegate {
                     c.setIdentifier(Some(id));
                     c
                 };
-                let text = model
-                    .song()
-                    .and_then(|s| s.album.as_deref())
-                    .filter(|a| !a.is_empty())
-                    .unwrap_or("—");
-                cell.ivars().label.setStringValue(&NSString::from_str(text));
                 cell.ivars().label.setTextColor(Some(&color_subdued()));
+                cell.bind(model.song(), &self.ivars().send);
                 Some(cell.into_super())
             }
             "duration" => {
@@ -1031,6 +1089,7 @@ pub struct SongMenuTargetIvars {
     target_first_video: RefCell<Option<VideoId>>,
     target_playlist: RefCell<Option<(PlaylistId, String, bool)>>,
     target_remove_items: RefCell<Vec<(PlaylistItemId, String)>>,
+    target_catalog: RefCell<Vec<CatalogRequest>>,
     on_toast: Rc<dyn Fn(&str)>,
     on_request_remove: Rc<dyn Fn(RemoveConfirmState)>,
 }
@@ -1112,6 +1171,17 @@ define_class!(
                 item_ids,
                 first_song_title: first_title,
             });
+        }
+
+        #[unsafe(method(openCatalog:))]
+        fn open_catalog(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else {
+                return;
+            };
+            let request = self.ivars().target_catalog.borrow().get(item.tag() as usize).cloned();
+            if let Some(request) = request {
+                (self.ivars().send)(Message::OpenCatalog(request));
+            }
         }
 
         #[unsafe(method(openOnYouTube:))]
@@ -1197,6 +1267,8 @@ pub struct MainPanel {
     header_view: Retained<SurfaceView>,
     search_title_label: Retained<NSTextField>,
     search_subtitle_label: Retained<NSTextField>,
+    match_btns: Vec<Retained<ActionButton>>,
+    back_btn: Retained<ActionButton>,
     playlist_cover: Retained<ArtView>,
     playlist_kind_label: Retained<NSTextField>,
     playlist_title_label: Retained<NSTextField>,
@@ -1240,6 +1312,7 @@ pub struct MainPanel {
     has_banner: Cell<bool>,
     has_banner_action: Cell<bool>,
     is_playlist_mode: Cell<bool>,
+    is_catalog_mode: Cell<bool>,
     show_table: Cell<bool>,
     show_footer: Cell<bool>,
     footer_failed: Cell<bool>,
@@ -1339,6 +1412,26 @@ impl MainPanel {
         let playlist_more_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         playlist_more_btn.set_symbol("ellipsis", 18.0, "Playlist options");
 
+        let match_btns: Vec<Retained<ActionButton>> = (0..MAX_SEARCH_MATCHES)
+            .map(|i| {
+                let btn = ActionButton::new(mtm, ButtonStyle::OutlinedPill);
+                btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("search.match.{i}"))));
+                btn.setHidden(true);
+                header_view.addSubview(&btn);
+                btn
+            })
+            .collect();
+
+        let back_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        back_btn.set_symbol("chevron.left", 15.0, "Back");
+        back_btn.setAccessibilityIdentifier(Some(ns_string!("content.back")));
+        back_btn.setHidden(true);
+        {
+            let send = send.clone();
+            back_btn.set_on_click(move || send(Message::CatalogBack));
+        }
+        header_view.addSubview(&back_btn);
+
         header_view.addSubview(&search_title_label);
         header_view.addSubview(&search_subtitle_label);
         header_view.addSubview(&playlist_cover);
@@ -1420,6 +1513,7 @@ impl MainPanel {
                     target_first_video: RefCell::new(None),
                     target_playlist: RefCell::new(None),
                     target_remove_items: RefCell::new(Vec::new()),
+                    target_catalog: RefCell::new(Vec::new()),
                     on_toast: on_toast.clone(),
                     on_request_remove: on_request_remove.clone(),
                 })),
@@ -1776,6 +1870,8 @@ impl MainPanel {
             header_view,
             search_title_label,
             search_subtitle_label,
+            match_btns,
+            back_btn,
             playlist_cover,
             playlist_kind_label,
             playlist_title_label,
@@ -1811,6 +1907,7 @@ impl MainPanel {
             has_banner: Cell::new(false),
             has_banner_action: Cell::new(false),
             is_playlist_mode: Cell::new(false),
+            is_catalog_mode: Cell::new(false),
             show_table: Cell::new(false),
             show_footer: Cell::new(false),
             footer_failed: Cell::new(false),
@@ -2004,7 +2101,10 @@ impl MainPanel {
                 let title_font_sz = if narrow { 28.0 } else { 40.0 };
                 self.playlist_title_label.setFont(Some(&font_semibold(title_font_sz)));
 
-                let hero_h = art_sz + 12.0;
+                let top = if self.is_catalog_mode.get() { 40.0 } else { 0.0 };
+                self.back_btn
+                    .setFrame(NSRect::new(NSPoint::new(-6.0, 0.0), NSSize::new(32.0, 32.0)));
+                let hero_h = art_sz + 12.0 + top;
                 let action_h = 72.0;
                 let total_hdr_h = hero_h + action_h;
 
@@ -2013,7 +2113,7 @@ impl MainPanel {
                     NSSize::new(inner_w, total_hdr_h),
                 ));
                 self.playlist_cover.setFrame(NSRect::new(
-                    NSPoint::new(0.0, 6.0),
+                    NSPoint::new(0.0, 6.0 + top),
                     NSSize::new(art_sz, art_sz),
                 ));
                 let meta_x = art_sz + 20.0;
@@ -2021,7 +2121,7 @@ impl MainPanel {
                 let title_sz = self
                     .playlist_title_label
                     .sizeThatFits(NSSize::new(meta_w, 120.0));
-                let bottom_y = 6.0 + art_sz;
+                let bottom_y = 6.0 + top + art_sz;
                 let max_th = (bottom_y - 22.0 - 24.0).max(36.0);
                 let th = title_sz.height.ceil().min(max_th).max(36.0);
                 self.playlist_summary_label.setFrame(NSRect::new(
@@ -2033,7 +2133,7 @@ impl MainPanel {
                     NSSize::new(meta_w, th),
                 ));
                 self.playlist_kind_label.setFrame(NSRect::new(
-                    NSPoint::new(meta_x, (bottom_y - 22.0 - th - 20.0).max(4.0)),
+                    NSPoint::new(meta_x, (bottom_y - 22.0 - th - 20.0).max(4.0 + top)),
                     NSSize::new(meta_w, 16.0),
                 ));
 
@@ -2047,7 +2147,19 @@ impl MainPanel {
                 ));
                 y += total_hdr_h + 4.0;
             } else {
-                let hdr_h = 56.0;
+                let mut x = 0.0;
+                let mut match_y = 62.0;
+                let mut hdr_h = 56.0;
+                for btn in self.match_btns.iter().filter(|b| !b.isHidden()) {
+                    let w = (btn.fitting_width() + 20.0).min(inner_w);
+                    if x > 0.0 && x + w > inner_w {
+                        x = 0.0;
+                        match_y += 38.0;
+                    }
+                    btn.setFrame(NSRect::new(NSPoint::new(x, match_y), NSSize::new(w, 30.0)));
+                    x += w + 8.0;
+                    hdr_h = match_y + 38.0;
+                }
                 self.header_view.setFrame(NSRect::new(
                     NSPoint::new(pad_x, y),
                     NSSize::new(inner_w, hdr_h),
@@ -2314,15 +2426,169 @@ impl MainPanel {
         let mut is_loading = false;
         let mut view_key: Option<String> = None;
 
-        match &app.sidebar_selection {
-            SidebarSelection::Search => {
+        if app.catalog.is_empty() {
+            self.is_catalog_mode.set(false);
+            self.back_btn.setHidden(true);
+            self.playlist_kind_label.setStringValue(ns_string!("Playlist"));
+            self.play_playlist_btn.set_symbol("play.fill", 20.0, "Play playlist");
+            let send = self.send.clone();
+            self.play_playlist_btn.set_on_click(move || send(Message::PlayPlaylist));
+        }
+
+        match (app.catalog.last(), &app.sidebar_selection) {
+            (Some(view), _) => {
+                self.is_playlist_mode.set(true);
+                self.is_catalog_mode.set(true);
+                self.set_search_header_widgets(false);
+                self.set_playlist_header_widgets(true);
+                self.playlist_more_btn.setHidden(true);
+                self.back_btn.setHidden(false);
+                self.header_view.setHidden(false);
+                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+
+                let kind = view.request.kind();
+                let page = match &view.content {
+                    CatalogContent::Loaded(page) => Some(page),
+                    _ => None,
+                };
+                let thumbnail = match (page, &view.request) {
+                    (Some(page), _) => page.target.thumbnail_url.as_deref(),
+                    (None, CatalogRequest::Browse(target)) => target.thumbnail_url.as_deref(),
+                    (None, CatalogRequest::Lookup { .. }) => None,
+                };
+                self.art_cache.bind_art_sized(&self.playlist_cover, thumbnail, 544, ArtFallbackKind::Playlist);
+                self.playlist_kind_label.setStringValue(&NSString::from_str(kind.label()));
+                self.playlist_title_label.setStringValue(&NSString::from_str(view.title()));
+                self.playlist_title_label.setTextColor(Some(&color_text()));
+                let summary = page.map(|page| {
+                    let count = page.songs.len();
+                    let unit = if count == 1 { "song" } else { "songs" };
+                    match &page.target.subtitle {
+                        Some(sub) => format!("{sub} • {count} {unit}"),
+                        None => format!("{count} {unit}"),
+                    }
+                });
+                self.playlist_summary_label
+                    .setStringValue(&NSString::from_str(summary.as_deref().unwrap_or("")));
+                self.playlist_summary_label.setTextColor(Some(&color_subdued()));
+                let play_label = match kind {
+                    CatalogKind::Artist => "Play artist",
+                    CatalogKind::Album => "Play album",
+                };
+                self.play_playlist_btn.set_symbol("play.fill", 20.0, play_label);
+                let send = self.send.clone();
+                self.play_playlist_btn.set_on_click(move || send(Message::PlayCatalog));
+                self.play_playlist_btn.set_loading(false);
+                self.play_playlist_btn
+                    .setEnabled(page.is_some_and(|page| !page.songs.is_empty()));
+                self.show_footer.set(false);
+                self.footer_view.setHidden(true);
+                cont_hook.borrow_mut().eligible_is_search = None;
+
+                match &view.content {
+                    CatalogContent::Loading => {
+                        is_loading = true;
+                        self.play_playlist_btn.set_loading(true);
+                        self.show_table.set(false);
+                        self.show_state_card(None, true, &format!("Loading “{}”…", view.title()), "", None);
+                    }
+                    CatalogContent::Error(error) => {
+                        self.show_table.set(false);
+                        let not_found = format!("Couldn’t find “{}”", view.title());
+                        let (title, sub) = match error {
+                            CatalogErrorKind::Network => (
+                                "Can’t reach YouTube Music",
+                                "Check your connection and try again.",
+                            ),
+                            CatalogErrorKind::UnreadableResponse => (
+                                "This page isn’t working right now",
+                                "YouTube Music sent a page this version can’t read.",
+                            ),
+                            CatalogErrorKind::NotFound => (
+                                not_found.as_str(),
+                                "YouTube Music has no page that matches this name.",
+                            ),
+                        };
+                        let send = self.send.clone();
+                        self.show_state_card(
+                            Some("exclamationmark.triangle"),
+                            false,
+                            title,
+                            sub,
+                            Some(("Try Again", Box::new(move || send(Message::RetryCatalog)))),
+                        );
+                    }
+                    CatalogContent::Loaded(page) if page.songs.is_empty() => {
+                        self.show_table.set(false);
+                        self.show_state_card(
+                            Some("music.note.list"),
+                            false,
+                            "No songs here",
+                            "YouTube Music doesn’t list any songs on this page.",
+                            None,
+                        );
+                    }
+                    CatalogContent::Loaded(page) => {
+                        self.show_table.set(true);
+                        view_key = Some(format!("catalog:{}", view.generation.0));
+                        self.state_view.setHidden(true);
+                        self.col_header_view.setHidden(false);
+                        self.scroll_view.setHidden(false);
+                        for (idx, song) in page.songs.iter().enumerate() {
+                            let cur = current_vid.as_ref() == Some(&song.video_id);
+                            new_rows.push(TrackRowModel {
+                                kind: TrackRowKind::SearchSong { index: idx, song: song.clone() },
+                                is_current_video: cur,
+                                is_playing: cur && is_playing,
+                                playlist_writable: false,
+                            });
+                        }
+                    }
+                }
+            }
+            (None, SidebarSelection::Search) => {
                 self.is_playlist_mode.set(false);
                 *self.menu_target.ivars().target_playlist.borrow_mut() = None;
-                self.set_search_header_widgets(false);
+                let query = match &app.search {
+                    SearchState::Idle => None,
+                    SearchState::Loading { query }
+                    | SearchState::Error { query, .. }
+                    | SearchState::Loaded { query, .. } => Some(query),
+                };
+                let has_matches = !app.search_matches.is_empty();
+                let has_songs = matches!(&app.search, SearchState::Loaded { results, .. } if !results.is_empty());
+                let show_header = has_matches || has_songs;
+                self.set_search_header_widgets(show_header);
+                self.header_view.setHidden(!show_header);
+                if let Some(query) = query.filter(|_| show_header) {
+                    self.search_title_label.setStringValue(if has_songs {
+                        ns_string!("Songs")
+                    } else {
+                        ns_string!("Matches")
+                    });
+                    self.search_subtitle_label.setStringValue(&NSString::from_str(&format!(
+                        "Results for “{query}”"
+                    )));
+                    self.search_subtitle_label.setTextColor(Some(&color_subdued()));
+                }
+                for (i, btn) in self.match_btns.iter().enumerate() {
+                    let Some(target) = app.search_matches.get(i) else {
+                        btn.setHidden(true);
+                        continue;
+                    };
+                    btn.set_label_text(&format!("{} · {}", target.title, target.kind.label()));
+                    let ax = format!("Go to {} {}", target.kind.label().to_lowercase(), target.title);
+                    btn.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
+                    btn.setToolTip(target.subtitle.as_deref().map(NSString::from_str).as_deref());
+                    btn.setHidden(false);
+                    let request = CatalogRequest::Browse(target.clone());
+                    let send = self.send.clone();
+                    btn.set_on_click(move || send(Message::OpenCatalog(request.clone())));
+                }
+
 
                 match &app.search {
                     SearchState::Idle => {
-                        self.header_view.setHidden(true);
                         self.show_table.set(false);
                         self.show_footer.set(false);
                         self.show_state_card(
@@ -2336,7 +2602,6 @@ impl MainPanel {
                     }
                     SearchState::Loading { query } => {
                         is_loading = true;
-                        self.header_view.setHidden(true);
                         self.show_table.set(false);
                         self.show_footer.set(false);
                         self.show_state_card(
@@ -2348,9 +2613,7 @@ impl MainPanel {
                         );
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
-                    SearchState::Error { query, kind } => {
-                        let _ = query;
-                        self.header_view.setHidden(true);
+                    SearchState::Error { kind, .. } => {
                         self.show_table.set(false);
                         self.show_footer.set(false);
                         let (title, sub) = match kind {
@@ -2380,27 +2643,17 @@ impl MainPanel {
                         continuation,
                     } => {
                         if results.is_empty() {
-                            self.header_view.setHidden(true);
                             self.show_table.set(false);
                             self.show_footer.set(false);
                             self.show_state_card(
                                 Some("magnifyingglass"),
                                 false,
                                 "No songs found",
-                                &format!("Nothing matched “{query}”. Check the spelling or try fewer words."),
+                                &format!("No tracks matched “{query}”."),
                                 None,
                             );
                             cont_hook.borrow_mut().eligible_is_search = None;
                         } else {
-                            self.set_search_header_widgets(true);
-                            self.header_view.setHidden(false);
-                            self.search_title_label.setStringValue(ns_string!("Songs"));
-                            self.search_subtitle_label
-                                .setStringValue(&NSString::from_str(&format!(
-                                    "Results for “{query}”"
-                                )));
-                            self.search_subtitle_label.setTextColor(Some(&color_subdued()));
-
                             self.show_table.set(true);
                             view_key = Some(format!("search:{}", app.search_gen.0));
                             self.state_view.setHidden(true);
@@ -2431,7 +2684,7 @@ impl MainPanel {
                     }
                 }
             }
-            SidebarSelection::Playlist(pid) => {
+            (None, SidebarSelection::Playlist(pid)) => {
                 self.is_playlist_mode.set(true);
                 self.set_search_header_widgets(false);
                 self.set_playlist_header_widgets(true);
@@ -2678,6 +2931,11 @@ impl MainPanel {
     fn set_search_header_widgets(&self, show: bool) {
         self.search_title_label.setHidden(!show);
         self.search_subtitle_label.setHidden(!show);
+        if !show {
+            for btn in &self.match_btns {
+                btn.setHidden(true);
+            }
+        }
         if show {
             self.set_playlist_header_widgets(false);
         }
@@ -2975,6 +3233,39 @@ fn build_song_menu_for_selection(
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+    let mut requests = Vec::new();
+    if let [song] = songs.as_slice() {
+        let artist_requests: Vec<CatalogRequest> =
+            (0..song.artists.len()).filter_map(|i| song.artist_request(i)).collect();
+        let direct = (artist_requests.len() == 1).then_some(0);
+        let go_artist = catalog_menu_item(mtm, target, "Go to Artist", "person.crop.circle", direct);
+        go_artist.setEnabled(!artist_requests.is_empty());
+        if artist_requests.len() > 1 {
+            let sub = NSMenu::new(mtm);
+            sub.setAutoenablesItems(false);
+            for (i, request) in artist_requests.iter().enumerate() {
+                sub.addItem(&catalog_menu_item(mtm, target, request.title(), "person", Some(i)));
+            }
+            go_artist.setSubmenu(Some(&sub));
+        }
+        requests.extend(artist_requests);
+        menu.addItem(&go_artist);
+
+        let album_request = song.album_request();
+        let go_album = catalog_menu_item(
+            mtm,
+            target,
+            "Go to Album",
+            "square.stack",
+            album_request.as_ref().map(|_| requests.len()),
+        );
+        go_album.setEnabled(album_request.is_some());
+        requests.extend(album_request);
+        menu.addItem(&go_album);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
+    *target.ivars().target_catalog.borrow_mut() = requests;
+
     let yt = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
@@ -2991,6 +3282,31 @@ fn build_song_menu_for_selection(
     menu.addItem(&yt);
 
     Some(menu)
+}
+
+fn catalog_menu_item(
+    mtm: MainThreadMarker,
+    target: &SongMenuTarget,
+    title: &str,
+    symbol: &str,
+    tag: Option<usize>,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            tag.map(|_| sel!(openCatalog:)),
+            ns_string!(""),
+        )
+    };
+    if let Some(tag) = tag {
+        item.setTag(tag as isize);
+    }
+    if let Some(img) = symbol_image_semibold(symbol, 13.0) {
+        item.setImage(Some(&img));
+    }
+    unsafe { item.setTarget(Some(target)) };
+    item
 }
 
 fn track_flex_column_widths(avail_w: f64, hide_album: bool) -> (f64, f64) {

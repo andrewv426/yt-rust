@@ -3,9 +3,9 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Page, Song, VideoId};
+use crate::model::{BrowseId, Credit, Page, Song, VideoId};
 
-const INNERTUBE_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+const INNERTUBE_BASE_URL: &str = "https://music.youtube.com/youtubei/v1";
 const SONGS_FILTER_PARAMS: &str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D";
 const CLIENT_NAME: &str = "WEB_REMIX";
 const CLIENT_VERSION: &str = "1.20241201.01.00";
@@ -32,22 +32,23 @@ pub enum SearchError {
 #[derive(Debug, Clone)]
 pub struct SongSearchClient {
     http: reqwest::Client,
-    endpoint: String,
+    base_url: String,
 }
 
 impl SongSearchClient {
     pub fn new() -> Result<Self, SearchError> {
-        Self::with_endpoint(INNERTUBE_SEARCH_URL)
+        Self::with_base_url(INNERTUBE_BASE_URL)
     }
 
-    pub fn with_endpoint(endpoint: impl Into<String>) -> Result<Self, SearchError> {
+    /// `base_url` is the InnerTube root, e.g. `https://music.youtube.com/youtubei/v1`
+    pub fn with_base_url(base_url: impl Into<String>) -> Result<Self, SearchError> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|err| SearchError::Network(err.to_string()))?;
         Ok(Self {
             http,
-            endpoint: endpoint.into(),
+            base_url: base_url.into(),
         })
     }
 
@@ -65,7 +66,7 @@ impl SongSearchClient {
             query: trimmed,
             params: SONGS_FILTER_PARAMS,
         };
-        let body = self.post_json(&payload).await?;
+        let body = self.post_json("search", &payload).await?;
         parse_first_page(&body)
     }
 
@@ -79,14 +80,31 @@ impl SongSearchClient {
             context: InnertubeContext::web_remix(),
             continuation: trimmed,
         };
-        let body = self.post_json(&payload).await?;
+        let body = self.post_json("search", &payload).await?;
         parse_continuation_page(&body)
     }
 
-    async fn post_json<T: Serialize>(&self, payload: &T) -> Result<String, SearchError> {
+    /// Unfiltered search, the one that carries top artist and album matches.
+    pub async fn search_all(&self, query: &str) -> Result<String, SearchError> {
+        let payload = UnfilteredSearchRequest {
+            context: InnertubeContext::web_remix(),
+            query: query.trim(),
+        };
+        self.post_json("search", &payload).await
+    }
+
+    pub async fn browse(&self, browse_id: &str) -> Result<String, SearchError> {
+        let payload = BrowseRequest {
+            context: InnertubeContext::web_remix(),
+            browse_id,
+        };
+        self.post_json("browse", &payload).await
+    }
+
+    async fn post_json<T: Serialize>(&self, path: &str, payload: &T) -> Result<String, SearchError> {
         let response = self
             .http
-            .post(&self.endpoint)
+            .post(format!("{}/{path}?prettyPrint=false", self.base_url))
             .header(reqwest::header::ORIGIN, ORIGIN)
             .header(reqwest::header::REFERER, REFERER)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -196,6 +214,19 @@ struct SearchRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct UnfilteredSearchRequest<'a> {
+    context: InnertubeContext<'a>,
+    query: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseRequest<'a> {
+    context: InnertubeContext<'a>,
+    browse_id: &'a str,
+}
+
+#[derive(Serialize)]
 struct ContinuationRequest<'a> {
     context: InnertubeContext<'a>,
     continuation: &'a str,
@@ -228,7 +259,7 @@ struct InnertubeClient<'a> {
     gl: &'a str,
 }
 
-fn reject_top_level_error(root: &Value) -> Result<(), SearchError> {
+pub(crate) fn reject_top_level_error(root: &Value) -> Result<(), SearchError> {
     if !root.is_object() {
         return Err(SearchError::IncompatibleResponse(
             "response root is not a JSON object".to_string(),
@@ -349,7 +380,7 @@ fn extract_continuation_token(shelf: &Value) -> Option<String> {
     None
 }
 
-fn parse_song_item(renderer: &Value, index: usize) -> Result<Song, SearchError> {
+pub(crate) fn parse_song_item(renderer: &Value, index: usize) -> Result<Song, SearchError> {
     let video_id = extract_video_id(renderer).ok_or_else(|| {
         SearchError::IncompatibleResponse(format!("song row {index} is missing a videoId"))
     })?;
@@ -396,19 +427,45 @@ fn parse_song_item(renderer: &Value, index: usize) -> Result<Song, SearchError> 
     if duration_secs.is_none() {
         duration_secs = extract_fixed_column_duration(renderer);
     }
+    //artist song lists put the album in its own column
+    let album = album.or_else(|| {
+        flex_columns.iter().skip(2).find_map(|col| {
+            let runs = col.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")?.as_array()?;
+            runs.iter().find_map(|run| {
+                let browse = run.pointer("/navigationEndpoint/browseEndpoint")?;
+                let id = browse.get("browseId")?.as_str()?;
+                let page_type = browse
+                    .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                    .and_then(Value::as_str);
+                let is_album = page_type == Some("MUSIC_PAGE_TYPE_ALBUM") || id.starts_with("MPREb_");
+                if !is_album {
+                    return None;
+                }
+                Some(Credit::linked(run.get("text")?.as_str()?.trim(), id))
+            })
+        })
+    });
 
     Ok(Song {
-        thumbnail_url: renderer.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-            .and_then(Value::as_array)
-            .and_then(|images| images.iter().rev().filter_map(|image| image.get("url")?.as_str())
-                .find(|url| url.starts_with("https://")))
-            .map(str::to_owned),
+        thumbnail_url: best_thumbnail(renderer.get("thumbnail")),
         video_id: VideoId(video_id),
         title,
         artists,
         album,
         duration_secs,
     })
+}
+
+/// largest https thumbnail under a `musicThumbnailRenderer`
+pub(crate) fn best_thumbnail(thumbnail: Option<&Value>) -> Option<String> {
+    thumbnail?
+        .pointer("/musicThumbnailRenderer/thumbnail/thumbnails")?
+        .as_array()?
+        .iter()
+        .rev()
+        .filter_map(|image| image.get("url")?.as_str())
+        .find(|url| url.starts_with("https://"))
+        .map(str::to_owned)
 }
 
 fn extract_video_id(renderer: &Value) -> Option<String> {
@@ -475,7 +532,7 @@ fn extract_fixed_column_duration(renderer: &Value) -> Option<u64> {
     None
 }
 
-fn extract_plain_text(text_obj: &Value) -> String {
+pub(crate) fn extract_plain_text(text_obj: &Value) -> String {
     if let Some(runs) = text_obj.get("runs").and_then(Value::as_array) {
         let mut combined = String::new();
         for run in runs {
@@ -500,7 +557,7 @@ struct RunPiece<'a> {
     has_nav: bool,
 }
 
-fn parse_metadata_column(text_obj: &Value) -> (Vec<String>, Option<String>, Option<u64>) {
+fn parse_metadata_column(text_obj: &Value) -> (Vec<Credit>, Option<Credit>, Option<u64>) {
     let mut segments: Vec<Vec<RunPiece<'_>>> = vec![Vec::new()];
 
     if let Some(runs) = text_obj.get("runs").and_then(Value::as_array) {
@@ -578,10 +635,13 @@ fn parse_metadata_column(text_obj: &Value) -> (Vec<String>, Option<String>, Opti
     let mut album_idx = None;
     let mut album = None;
     for (idx, seg) in rest.iter().enumerate() {
-        if seg.iter().any(is_album_piece) {
+        if let Some(piece) = seg.iter().find(|p| is_album_piece(p)) {
             let text = join_segment_text(seg);
             if !text.is_empty() {
-                album = Some(text);
+                album = Some(Credit {
+                    name: text,
+                    browse_id: piece.browse_id.map(|id| BrowseId(id.to_string())),
+                });
                 album_idx = Some(idx);
                 break;
             }
@@ -614,7 +674,7 @@ fn parse_metadata_column(text_obj: &Value) -> (Vec<String>, Option<String>, Opti
                 && parse_duration_secs(&text).is_none()
                 && !is_view_or_play_count(&text)
             {
-                album = Some(text);
+                album = Some(Credit::unlinked(text));
                 break;
             }
         }
@@ -648,7 +708,7 @@ fn is_album_piece(piece: &RunPiece<'_>) -> bool {
             .is_some_and(|id| id.starts_with("MPREb_"))
 }
 
-fn extract_artists(segment: &[RunPiece<'_>]) -> Vec<String> {
+fn extract_artists(segment: &[RunPiece<'_>]) -> Vec<Credit> {
     let mut artists = Vec::new();
     for piece in segment {
         let trimmed = piece.text.trim();
@@ -658,7 +718,12 @@ fn extract_artists(segment: &[RunPiece<'_>]) -> Vec<String> {
         if !piece.has_nav && matches!(trimmed, "," | "&") {
             continue;
         }
-        artists.push(trimmed.to_string());
+        //only artist pages browse as artists, uploader channels get looked up by name
+        let browse_id = piece
+            .browse_id
+            .filter(|_| piece.page_type == Some("MUSIC_PAGE_TYPE_ARTIST"))
+            .map(|id| BrowseId(id.to_string()));
+        artists.push(Credit { name: trimmed.to_string(), browse_id });
     }
     artists
 }
@@ -727,6 +792,7 @@ fn is_view_or_play_count(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Credit;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -763,24 +829,24 @@ mod tests {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/hIMMxILHagqf_V5itwkb97bNtsPheyYai6_lDgsWzZ3b8yAyN1uq0PlKapRkFU6yVAQMfKE0qDnqrosWQQ=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("MfO6EYbVBFw".to_string()),
                     title: "Digital Love (Radio Edit)".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("Digital Love".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("Digital Love", "MPREb_Arz8hqNc8Ns")),
                     duration_secs: Some(4 * 60 + 1),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/qrY7xjdjqL0FEneZKHk845JeeFjdWOgexUa_BhsUxskJ2iflhzpbofqGJZBcPHDGU9JjoZflE4yn3P74=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("JhulBGMA7G4".to_string()),
                     title: "Harder, Better, Faster, Stronger".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("Discovery".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("Discovery", "MPREb_7ltM34kr0mH")),
                     duration_secs: Some(3 * 60 + 47),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/krM0KEoLIpAlhIVElhwK2BA7ltTcqXV8KUR4R7arZABEjKkEmVcVmhAu-kyDW7jXw8eZPawgONGs-g4drQ=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("uSFXOBaqiR8".to_string()),
                     title: "Veridis Quo (Edit)".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("Veridis Quo".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("Veridis Quo", "MPREb_ACdoDdB5hLk")),
                     duration_secs: Some(2 * 60 + 45),
                 },
                 Song {
@@ -788,18 +854,18 @@ mod tests {
                     video_id: VideoId("khnokW3Mw24".to_string()),
                     title: "Instant Crush (feat. Julian Casablancas)".to_string(),
                     artists: vec![
-                        "Daft Punk".to_string(),
-                        "Julian Casablancas".to_string(),
+                        Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA"),
+                        Credit::linked("Julian Casablancas", "UCWhpbdGLnR8XtXLr0yl2nYA"),
                     ],
-                    album: Some("Random Access Memories".to_string()),
+                    album: Some(Credit::linked("Random Access Memories", "MPREb_K8qWMWVqXGi")),
                     duration_secs: Some(5 * 60 + 38),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/wY7kATQ2X8UkxWku6-JuLMCfjoIP4V5Mc9B24wV_bNcombU5iOTEPIgRax9iuIpgGcBbsTuF2lhsSyPO=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("NOMa56y_Was".to_string()),
                     title: "End of Line (From \"TRON: Legacy\"/Score)".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("TRON: Legacy".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("TRON: Legacy", "MPREb_BQHrCwSBM37")),
                     duration_secs: Some(2 * 60 + 37),
                 },
             ]
@@ -818,32 +884,32 @@ mod tests {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/5wx-BRD9YluvTOH8B-tmX7HPsJYWvMYOpYW3fKAyw2aC0359SXB5ntI6W_EUmLWhSXg9C_2hQTAsL6Wi=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("Cnm5UZlcJzU".to_string()),
                     title: "The Son of Flynn (Remixed by Ki:Theory)".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("TRON: Legacy Reconfigured".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("TRON: Legacy Reconfigured", "MPREb_HsRdpN0CvLO")),
                     duration_secs: Some(4 * 60 + 52),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/5wx-BRD9YluvTOH8B-tmX7HPsJYWvMYOpYW3fKAyw2aC0359SXB5ntI6W_EUmLWhSXg9C_2hQTAsL6Wi=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("LXetZiLyiIw".to_string()),
                     title: "Solar Sailer (Remixed by Pretty Lights)".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("TRON: Legacy Reconfigured".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("TRON: Legacy Reconfigured", "MPREb_HsRdpN0CvLO")),
                     duration_secs: Some(4 * 60 + 33),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/wY7kATQ2X8UkxWku6-JuLMCfjoIP4V5Mc9B24wV_bNcombU5iOTEPIgRax9iuIpgGcBbsTuF2lhsSyPO=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("0mcSoEQ9UOU".to_string()),
                     title: "Rectifier (From \"TRON: Legacy\"/Score)".to_string(),
-                    artists: vec!["Daft Punk".to_string()],
-                    album: Some("TRON: Legacy".to_string()),
+                    artists: vec![Credit::linked("Daft Punk", "UCRr1xG_2WIDs18a6cIiCxeA")],
+                    album: Some(Credit::linked("TRON: Legacy", "MPREb_BQHrCwSBM37")),
                     duration_secs: Some(2 * 60 + 15),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/TDi8v62WJ6d-EcnAAAuAUIioLbBaxbUHGRvGRKmqBZ35fluw70DCbQUd4b2-d9T6IQaL1LCzKgOA8Vgm=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("kDfejbzHp_U".to_string()),
                     title: "Mothership Reconnection [(Daft Punk Remix)] (feat. Parliament & Funkadelic)".to_string(),
-                    artists: vec!["Scott Grooves".to_string()],
-                    album: Some("Musique, Vol. 1".to_string()),
+                    artists: vec![Credit::linked("Scott Grooves", "UCQxiQhT1-6jdiBYOGlOsZmg")],
+                    album: Some(Credit::linked("Musique, Vol. 1", "MPREb_ZPoXVFnedOB")),
                     duration_secs: Some(4 * 60 + 1),
                 },
             ]
@@ -860,7 +926,7 @@ mod tests {
                     thumbnail_url: Some("https://i.ytimg.com/vi/uRZAQRhPHuE/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3mqWGuBNpANc1OmJghx7R7Iz51TSw".to_owned()),
                     video_id: VideoId("uRZAQRhPHuE".to_string()),
                     title: "Rush E | Impossible Piano Remix | Black MIDI".to_string(),
-                    artists: vec!["BOOSTutorial Piano".to_string()],
+                    artists: vec![Credit::unlinked("BOOSTutorial Piano")],
                     album: None,
                     duration_secs: Some(2 * 60 + 31),
                 },
@@ -868,23 +934,23 @@ mod tests {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/pKhkm6Zw4FV8GV-ixQBLJdKseWTAhIg65tDlm-x1h2PCzJTZ4ErqtOpIzt4AVEFFBhcJ8KsDD0eunNfzKg=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("fkcY515RFzY".to_string()),
                     title: "Excellent Piano Music".to_string(),
-                    artists: vec!["Deep Sleep Music Academy".to_string()],
-                    album: Some("Relaxing Piano Music".to_string()),
+                    artists: vec![Credit::linked("Deep Sleep Music Academy", "UCUo-jiyfwvyy7kSyV_kx_HA")],
+                    album: Some(Credit::linked("Relaxing Piano Music", "MPREb_xwY2SMEhhEh")),
                     duration_secs: Some(2 * 60 + 31),
                 },
                 Song {
                     thumbnail_url: Some("https://yt3.googleusercontent.com/E2PMQR6RwUnOQuQKZ8lahbxLbBQP2S2w7wb1F6_geF3HEQBKZKF7Qn4G6qv5UBppd50bPmtOvfdvd3jW=w120-h120-l90-rj".to_owned()),
                     video_id: VideoId("Ddl-PS0q70E".to_string()),
                     title: "Rush E".to_string(),
-                    artists: vec!["Sheet Music Boss".to_string()],
-                    album: Some("Rush Collection".to_string()),
+                    artists: vec![Credit::linked("Sheet Music Boss", "UCdrVkVOyKz0qqduGT55Cy0A")],
+                    album: Some(Credit::linked("Rush Collection", "MPREb_ALOlwAxP8tn")),
                     duration_secs: Some(2 * 60 + 25),
                 },
                 Song {
                     thumbnail_url: Some("https://i.ytimg.com/vi/WxnxkVu_OKs/hqdefault.jpg?sqp=-oaymwEWCJADEOEBIAQqCggAEOADGC0guwJIWg&rs=AMzJL3l0_YxPs1GXLxrjj2FsTY8fyTNNaA".to_owned()),
                     video_id: VideoId("WxnxkVu_OKs".to_string()),
                     title: "Rush E (Hard)｜Cover by Dreaming Piano".to_string(),
-                    artists: vec!["Dreaming Piano".to_string()],
+                    artists: vec![Credit::unlinked("Dreaming Piano")],
                     album: None,
                     duration_secs: Some(60 + 27),
                 },
@@ -1023,8 +1089,8 @@ mod tests {
                     thumbnail_url: None,
                     video_id: VideoId("vid1".to_string()),
                     title: "The Story of O.J.".to_string(),
-                    artists: vec!["JAŸ-Z".to_string()],
-                    album: Some("4:44".to_string()),
+                    artists: vec![Credit::linked("JAŸ-Z", "UC1")],
+                    album: Some(Credit::linked("4:44", "MPREb_1")),
                     duration_secs: Some(3 * 60 + 52),
                 },
                 Song {
@@ -1032,9 +1098,9 @@ mod tests {
                     video_id: VideoId("vid2".to_string()),
                     title: "Long Mix".to_string(),
                     artists: vec![
-                        "Jesse & Joy".to_string(),
-                        "Artist B".to_string(),
-                        "Artist C".to_string(),
+                        Credit::linked("Jesse & Joy", "UC2"),
+                        Credit::linked("Artist B", "UC3"),
+                        Credit::linked("Artist C", "UC4"),
                     ],
                     album: None,
                     duration_secs: Some(3600 + 2 * 60 + 3),
@@ -1080,13 +1146,13 @@ mod tests {
             socket.write_all(reply.as_bytes()).await.expect("write");
             String::from_utf8_lossy(&total).to_string()
         });
-        (format!("http://{addr}/youtubei/v1/search"), handle)
+        (format!("http://{addr}/youtubei/v1"), handle)
     }
 
     #[tokio::test]
     async fn client_sends_signed_out_songs_request_and_continuation() {
         let (endpoint, handle) = serve_once("200 OK", FIRST_PAGE_FIXTURE).await;
-        let client = SongSearchClient::with_endpoint(endpoint).expect("client");
+        let client = SongSearchClient::with_base_url(endpoint).expect("client");
         let page = client.search_songs("daft punk").await.expect("search");
         assert_eq!(page.items.len(), 5);
         assert!(page.next_page_token.is_some());
@@ -1101,7 +1167,7 @@ mod tests {
         assert!(raw_req.contains(r#""clientName":"WEB_REMIX""#));
 
         let (cont_endpoint, cont_handle) = serve_once("200 OK", CONTINUATION_FIXTURE).await;
-        let cont_client = SongSearchClient::with_endpoint(cont_endpoint).expect("client");
+        let cont_client = SongSearchClient::with_base_url(cont_endpoint).expect("client");
         let cont_page = cont_client
             .more_songs(page.next_page_token.as_deref().unwrap())
             .await
@@ -1118,7 +1184,7 @@ mod tests {
     #[tokio::test]
     async fn client_reports_http_status_empty_token_and_whitespace_query() {
         let (endpoint, _handle) = serve_once("503 Service Unavailable", "{}").await;
-        let client = SongSearchClient::with_endpoint(endpoint).expect("client");
+        let client = SongSearchClient::with_base_url(endpoint).expect("client");
         let err = client.search_songs("daft punk").await.expect_err("503");
         assert_eq!(err, SearchError::HttpStatus(503));
 

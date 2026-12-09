@@ -507,13 +507,13 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
-    use crate::model::VideoId;
+    use crate::model::{Credit, VideoId};
 
     fn song(id: &str, title: &str) -> Song {
         Song {
             video_id: VideoId(id.to_string()),
             title: title.to_string(),
-            artists: vec!["Artist".to_string()],
+            artists: vec![Credit::unlinked("Artist")],
             album: None,
             thumbnail_url: None,
             duration_secs: Some(180),

@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::{EntryId, Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::model::{
+    CatalogPage, CatalogRequest, CatalogTarget, EntryId, Page, PlaylistId, PlaylistItemId, Song,
+    VideoId,
+};
 use crate::queue::{AdvanceCause, Queue, QueueEntry, RepeatMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,6 +20,9 @@ pub struct LoadGeneration(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MutationId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CatalogGeneration(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarSelection {
@@ -53,6 +59,48 @@ pub enum SearchState {
         query: String,
         kind: SearchErrorKind,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogErrorKind {
+    Network,
+    UnreadableResponse,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogContent {
+    Loading,
+    Loaded(CatalogPage),
+    Error(CatalogErrorKind),
+}
+
+/// An artist or album page opened over the current search or playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogView {
+    pub generation: CatalogGeneration,
+    pub request: CatalogRequest,
+    pub content: CatalogContent,
+}
+
+impl CatalogView {
+    pub fn title(&self) -> &str {
+        match &self.content {
+            CatalogContent::Loaded(page) => &page.target.title,
+            _ => self.request.title(),
+        }
+    }
+
+    fn shows(&self, request: &CatalogRequest) -> bool {
+        let CatalogRequest::Browse(wanted) = request else {
+            return self.request == *request;
+        };
+        match (&self.content, &self.request) {
+            (CatalogContent::Loaded(page), _) => page.target.browse_id == wanted.browse_id,
+            (_, CatalogRequest::Browse(target)) => target.browse_id == wanted.browse_id,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +367,23 @@ pub enum Message {
         generation: SearchGeneration,
         requested_token: String,
     },
+    SearchMatchesLoaded {
+        generation: SearchGeneration,
+        matches: Vec<CatalogTarget>,
+    },
+
+    OpenCatalog(CatalogRequest),
+    CatalogBack,
+    RetryCatalog,
+    PlayCatalog,
+    CatalogLoaded {
+        generation: CatalogGeneration,
+        page: CatalogPage,
+    },
+    CatalogFailed {
+        generation: CatalogGeneration,
+        kind: CatalogErrorKind,
+    },
 
     // Account & auth
     StartSignIn,
@@ -484,6 +549,14 @@ pub enum Effect {
         generation: SearchGeneration,
         token: String,
     },
+    FetchSearchMatches {
+        generation: SearchGeneration,
+        query: String,
+    },
+    FetchCatalog {
+        generation: CatalogGeneration,
+        request: CatalogRequest,
+    },
 
     // Account & playlists
     StartBrowserSignIn {
@@ -558,6 +631,10 @@ pub struct App {
     pub search_input: String,
     pub search: SearchState,
     pub search_gen: SearchGeneration,
+    pub search_matches: Vec<CatalogTarget>,
+    /// catalog pages opened over the sidebar view, last one on screen
+    pub catalog: Vec<CatalogView>,
+    pub catalog_gen: CatalogGeneration,
     pub account: AccountState,
     pub account_gen: AccountGeneration,
     pub playlist_view_gen: PlaylistViewGeneration,
@@ -588,6 +665,9 @@ impl App {
             search_input: String::new(),
             search: SearchState::Idle,
             search_gen: SearchGeneration(0),
+            search_matches: Vec::new(),
+            catalog: Vec::new(),
+            catalog_gen: CatalogGeneration(0),
             account: AccountState::SignedOut,
             account_gen: AccountGeneration(0),
             playlist_view_gen: PlaylistViewGeneration(0),
@@ -658,6 +738,9 @@ impl App {
     }
 
     pub fn window_title_and_subtitle(&self) -> (String, Option<String>) {
+        if let Some(view) = self.catalog.last() {
+            return (view.title().to_string(), Some(view.request.kind().label().to_string()));
+        }
         match &self.sidebar_selection {
             SidebarSelection::Search => match &self.search {
                 SearchState::Idle => ("Search".to_string(), None),
@@ -698,8 +781,10 @@ impl App {
         match message {
             Message::SelectSidebar(selection) => {
                 if self.sidebar_selection == selection {
+                    self.catalog.clear();
                     return effects;
                 }
+                self.catalog.clear();
                 self.sidebar_selection = selection.clone();
                 if let SidebarSelection::Playlist(playlist_id) = selection {
                     self.start_playlist_load(playlist_id, &mut effects);
@@ -726,6 +811,7 @@ impl App {
                 self.sidebar_selection = SidebarSelection::Search;
                 self.playlist_view_gen.0 += 1;
                 self.playlist_content = None;
+                self.catalog.clear();
                 self.start_search(query, &mut effects);
             }
 
@@ -738,8 +824,13 @@ impl App {
                 };
                 if let Some(query) = query {
                     self.sidebar_selection = SidebarSelection::Search;
+                    self.catalog.clear();
                     self.start_search(query, &mut effects);
                 }
+            }
+
+            Message::Reload if !self.catalog.is_empty() => {
+                self.reload_catalog(&mut effects);
             }
 
             Message::Reload => match self.sidebar_selection.clone() {
@@ -859,6 +950,68 @@ impl App {
                     {
                         *continuation = ContinuationState::Failed;
                     }
+                }
+            }
+
+            Message::SearchMatchesLoaded { generation, matches } => {
+                if generation == self.search_gen {
+                    self.search_matches = matches;
+                }
+            }
+
+            Message::OpenCatalog(request) => {
+                if self.catalog.last().is_some_and(|view| view.shows(&request)) {
+                    return effects;
+                }
+                self.catalog_gen.0 += 1;
+                self.catalog.push(CatalogView {
+                    generation: self.catalog_gen,
+                    request: request.clone(),
+                    content: CatalogContent::Loading,
+                });
+                effects.push(Effect::FetchCatalog { generation: self.catalog_gen, request });
+            }
+
+            Message::CatalogBack => {
+                self.catalog.pop();
+            }
+
+            Message::RetryCatalog => {
+                if matches!(self.catalog.last(), Some(CatalogView { content: CatalogContent::Error(_), .. })) {
+                    self.reload_catalog(&mut effects);
+                }
+            }
+
+            Message::PlayCatalog => {
+                if let Some(CatalogView { content: CatalogContent::Loaded(page), .. }) = self.catalog.last()
+                    && !page.songs.is_empty()
+                {
+                    let songs = page.songs.clone();
+                    return self.update(Message::PlayNow(songs));
+                }
+            }
+
+            Message::CatalogLoaded { generation, page } => {
+                let is_top = self.catalog.last().is_some_and(|v| v.generation == generation);
+                let Some(view) = self.catalog.iter_mut().find(|v| v.generation == generation) else {
+                    return effects;
+                };
+                if view.content != CatalogContent::Loading {
+                    return effects;
+                }
+                if is_top {
+                    let count = page.songs.len();
+                    let unit = if count == 1 { "song" } else { "songs" };
+                    effects.push(Effect::Announce(format!("{}, {count} {unit}", page.target.title)));
+                }
+                view.content = CatalogContent::Loaded(page);
+            }
+
+            Message::CatalogFailed { generation, kind } => {
+                if let Some(view) = self.catalog.iter_mut().find(|v| v.generation == generation)
+                    && view.content == CatalogContent::Loading
+                {
+                    view.content = CatalogContent::Error(kind);
                 }
             }
 
@@ -1792,9 +1945,27 @@ impl App {
         self.search = SearchState::Loading {
             query: query.clone(),
         };
+        self.search_matches.clear();
         effects.push(Effect::FetchSearchFirstPage {
             generation: self.search_gen,
+            query: query.clone(),
+        });
+        effects.push(Effect::FetchSearchMatches {
+            generation: self.search_gen,
             query,
+        });
+    }
+
+    fn reload_catalog(&mut self, effects: &mut Vec<Effect>) {
+        let Some(view) = self.catalog.last_mut() else {
+            return;
+        };
+        self.catalog_gen.0 += 1;
+        view.generation = self.catalog_gen;
+        view.content = CatalogContent::Loading;
+        effects.push(Effect::FetchCatalog {
+            generation: self.catalog_gen,
+            request: view.request.clone(),
         });
     }
 
@@ -2063,6 +2234,7 @@ fn playable_songs(entries: &[PlaylistEntry]) -> Vec<Song> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{BrowseId, CatalogKind, Credit};
 
     #[test]
     fn audio_keeps_playing_and_advances_with_the_now_playing_column_hidden() {
@@ -2101,9 +2273,9 @@ mod tests {
         Song {
             video_id: VideoId(id.to_string()),
             title: title.to_string(),
-            artists: vec!["Daft Punk".to_string()],
+            artists: vec![Credit::unlinked("Daft Punk")],
             thumbnail_url: None,
-            album: Some("Discovery".to_string()),
+            album: Some(Credit::unlinked("Discovery")),
             duration_secs: Some(320),
         }
     }
@@ -2192,6 +2364,109 @@ mod tests {
             }
             other => panic!("unexpected search state: {other:?}"),
         }
+    }
+
+    fn catalog_target(kind: CatalogKind, id: &str, title: &str) -> CatalogTarget {
+        CatalogTarget {
+            kind,
+            browse_id: BrowseId(id.to_string()),
+            title: title.to_string(),
+            subtitle: None,
+            thumbnail_url: None,
+        }
+    }
+
+    fn fetched_catalog(effects: &[Effect]) -> (CatalogGeneration, CatalogRequest) {
+        match effects {
+            [Effect::FetchCatalog { generation, request }] => (*generation, request.clone()),
+            other => panic!("expected one catalog fetch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_matches_arrive_beside_songs_and_drop_when_stale() {
+        let mut app = App::default();
+        let effects = app.update(Message::SubmitSearch("daft punk".to_string()));
+        let first = app.search_gen;
+        assert!(effects.contains(&Effect::FetchSearchMatches { generation: first, query: "daft punk".to_string() }));
+
+        let artist = catalog_target(CatalogKind::Artist, "UC_daft", "Daft Punk");
+        app.update(Message::SearchMatchesLoaded { generation: first, matches: vec![artist.clone()] });
+        assert_eq!(app.search_matches, vec![artist.clone()]);
+
+        app.update(Message::SubmitSearch("discovery".to_string()));
+        assert!(app.search_matches.is_empty());
+        app.update(Message::SearchMatchesLoaded { generation: first, matches: vec![artist] });
+        assert!(app.search_matches.is_empty());
+    }
+
+    #[test]
+    fn catalog_pages_stack_over_search_and_back_restores_the_results() {
+        let mut app = App::default();
+        app.update(Message::SubmitSearch("daft punk".to_string()));
+        app.update(Message::SearchFirstPageLoaded {
+            generation: app.search_gen,
+            page: Page { items: vec![song("v1", "One More Time")], next_page_token: Some("tok".to_string()) },
+        });
+        let search_before = app.search.clone();
+
+        let artist = CatalogRequest::Browse(catalog_target(CatalogKind::Artist, "UC_daft", "Daft Punk"));
+        let (artist_gen, request) = fetched_catalog(&app.update(Message::OpenCatalog(artist.clone())));
+        assert_eq!(request, artist);
+        assert_eq!(app.window_title_and_subtitle(), ("Daft Punk".to_string(), Some("Artist".to_string())));
+
+        let album = CatalogRequest::Lookup {
+            kind: CatalogKind::Album,
+            name: "Discovery".to_string(),
+            artist: Some("Daft Punk".to_string()),
+        };
+        let (album_gen, _) = fetched_catalog(&app.update(Message::OpenCatalog(album)));
+        let tracks = vec![song("a1", "One More Time"), song("a2", "Aerodynamic"), song("a3", "Digital Love")];
+        let page = CatalogPage {
+            target: catalog_target(CatalogKind::Album, "MPREb_discovery", "Discovery"),
+            songs: tracks.clone(),
+        };
+        app.update(Message::CatalogLoaded { generation: album_gen, page: page.clone() });
+        assert_eq!(app.catalog.len(), 2);
+        assert_eq!(app.catalog[1].content, CatalogContent::Loaded(page));
+
+        let same = CatalogRequest::Browse(catalog_target(CatalogKind::Album, "MPREb_discovery", "Discovery"));
+        assert!(app.update(Message::OpenCatalog(same)).is_empty());
+
+        app.update(Message::PlayCatalog);
+        let queued: Vec<&str> = app.queue.entries().iter().map(|e| e.song.video_id.0.as_str()).collect();
+        assert_eq!(queued, ["a1", "a2", "a3"]);
+
+        app.update(Message::CatalogFailed { generation: artist_gen, kind: CatalogErrorKind::Network });
+        assert_eq!(app.catalog[0].content, CatalogContent::Error(CatalogErrorKind::Network));
+
+        app.update(Message::CatalogBack);
+        let (retry_gen, _) = fetched_catalog(&app.update(Message::RetryCatalog));
+        assert_ne!(retry_gen, artist_gen);
+        app.update(Message::CatalogLoaded {
+            generation: artist_gen,
+            page: CatalogPage { target: catalog_target(CatalogKind::Artist, "UC_daft", "Daft Punk"), songs: Vec::new() },
+        });
+        assert_eq!(app.catalog[0].content, CatalogContent::Loading);
+
+        app.update(Message::CatalogBack);
+        assert!(app.catalog.is_empty());
+        assert_eq!(app.search, search_before);
+        assert_eq!(app.window_title_and_subtitle().0, "Songs");
+    }
+
+    #[test]
+    fn new_search_or_sidebar_pick_closes_catalog_pages() {
+        let mut app = App::default();
+        let artist = CatalogRequest::Browse(catalog_target(CatalogKind::Artist, "UC_daft", "Daft Punk"));
+        app.update(Message::OpenCatalog(artist.clone()));
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        assert!(app.catalog.is_empty());
+
+        app.update(Message::OpenCatalog(artist));
+        let effects = app.update(Message::SubmitSearch("justice".to_string()));
+        assert!(app.catalog.is_empty());
+        assert!(matches!(effects[0], Effect::FetchSearchFirstPage { .. }));
     }
 
     #[test]

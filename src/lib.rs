@@ -1,6 +1,7 @@
 pub mod app;
 pub mod audio;
 pub mod auth;
+pub mod catalog;
 #[cfg(unix)]
 pub mod control;
 #[cfg(target_os = "macos")]
