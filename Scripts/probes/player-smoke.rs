@@ -72,9 +72,11 @@ fn run_checks(tally: &mut Tally) -> Result<(), Box<dyn Error>> {
     )?;
 
     let generation = PlayerGeneration(1);
+    let video_id = VideoId("M7lc1UVf-VE".into());
+    player.preload(Some(video_id.clone()));
     player.send(PlayerCommand::Load {
         generation,
-        video_id: VideoId("M7lc1UVf-VE".into()),
+        video_id,
         start_seconds: 0.,
         autoplay: true,
     });
