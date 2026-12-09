@@ -53,6 +53,8 @@ Load the sidebar with `playlists.list(mine=true)` and the selected playlist with
 
 **Unlock Premium audio.** Connecting a Google Account via the single system-browser OAuth flow (`com.yt-rust.oauth`) also authenticates `StreamResolver` against YouTube's `TVHTML5` InnerTube clients with `Authorization: Bearer`. For YouTube Premium accounts this unlocks 256 kbps streams (`774` Opus / `141` AAC) using the 8-digit `*tcl` player script preprocessed once per YouTube player version (about 1.5 s in JavaScriptCore) and cached under `~/Library/Application Support/yt-rust/ejs`. Disconnecting drops back to anonymous playback.
 
+The active song downloads ahead in three workers. They retain compressed blocks in memory for seeking. The decoder keeps about four seconds of PCM ready for the output device. Once the current stream resolves, the engine can resolve the next queue entry and fetch its first 64 KiB. Playback takes over that work even if the request is still running. A different queue choice cancels the speculative request. The engine uses a fresh resolution if the preload failed or is more than five minutes old.
+
 ## First build and performance checks
 
 1. **Prove playback in a packaged Mac app first.** Play one known song, seek, switch entries during buffering, and minimize the window while it keeps playing. Check stale events, age-restricted and region-locked songs, and the signed-in path with a Premium account.
