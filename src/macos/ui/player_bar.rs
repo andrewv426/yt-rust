@@ -759,7 +759,7 @@ impl PlayerBar {
             let artists = if entry.song.artists.is_empty() {
                 "Unknown artist".to_string()
             } else {
-                entry.song.artists.join(", ")
+                entry.song.artist_names()
             };
             self.track_subtitle
                 .setStringValue(&NSString::from_str(&artists));

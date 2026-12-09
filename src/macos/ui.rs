@@ -418,6 +418,11 @@ define_class!(
             (self.ivars().send)(Message::Reload);
         }
 
+        #[unsafe(method(menuBack:))]
+        fn menu_back(&self, _sender: Option<&NSObject>) {
+            (self.ivars().send)(Message::CatalogBack);
+        }
+
         #[unsafe(method(menuSongPlayNow:))]
         fn menu_song_play_now(&self, _sender: Option<&NSObject>) {
             if let Some(cb) = self.ivars().on_song_play_now.borrow().as_ref() {
@@ -537,6 +542,7 @@ struct AppSnapshotForUi {
     channel_name: Option<String>,
     sidebar_is_playlist: bool,
     search_reloadable: bool,
+    catalog_open: bool,
     playlist_writable: bool,
     queue_empty: bool,
     can_prev: bool,
@@ -1413,8 +1419,13 @@ impl Ui {
                     if act == sel!(menuNewPlaylist:) {
                         return s.can_write;
                     }
+                    if act == sel!(menuBack:) {
+                        return s.catalog_open;
+                    }
                     if act == sel!(menuReload:) {
-                        return if s.sidebar_is_playlist {
+                        return if s.catalog_open {
+                            true
+                        } else if s.sidebar_is_playlist {
                             s.account_connected
                         } else {
                             s.search_reloadable
@@ -1545,6 +1556,7 @@ impl Ui {
             };
             s.sidebar_is_playlist = matches!(app.sidebar_selection, SidebarSelection::Playlist(_));
             s.search_reloadable = !matches!(app.search, crate::app::SearchState::Idle);
+            s.catalog_open = !app.catalog.is_empty();
             s.playlist_writable = match &app.sidebar_selection {
                 SidebarSelection::Playlist(pid) => {
                     app.playlists().iter().any(|p| &p.id == pid && p.writable)
@@ -1877,6 +1889,17 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
     };
     unsafe { reload_item.setTarget(Some(coord)) };
     view_menu.addItem(&reload_item);
+
+    let back_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Back"),
+            Some(sel!(menuBack:)),
+            ns_string!("["),
+        )
+    };
+    unsafe { back_item.setTarget(Some(coord)) };
+    view_menu.addItem(&back_item);
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     let fs_item = unsafe {

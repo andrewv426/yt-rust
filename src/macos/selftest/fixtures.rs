@@ -2,15 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::app::{
-    Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistPrivacy, PlaylistSummary,
-    SearchErrorKind, UnavailableReason,
+    CatalogErrorKind, Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistPrivacy,
+    PlaylistSummary, SearchErrorKind, UnavailableReason,
 };
-use crate::model::{Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::catalog;
+use crate::model::{CatalogPage, CatalogRequest, Credit, Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::song_search;
 
 const SEARCH_FIRST_PAGE_JSON: &str = include_str!("../../../fixtures/search/first_page.json");
 const SEARCH_CONTINUATION_JSON: &str = include_str!("../../../fixtures/search/continuation.json");
 const SEARCH_EMPTY_JSON: &str = include_str!("../../../fixtures/search/empty.json");
+const CATALOG_ARTIST_SEARCH_JSON: &str = include_str!("../../../fixtures/catalog/search_artist.json");
+const CATALOG_ALBUM_SEARCH_JSON: &str = include_str!("../../../fixtures/catalog/search_album.json");
+const CATALOG_ARTIST_JSON: &str = include_str!("../../../fixtures/catalog/artist_page.json");
+const CATALOG_ARTIST_SONGS_JSON: &str = include_str!("../../../fixtures/catalog/artist_songs.json");
+const CATALOG_ALBUM_JSON: &str = include_str!("../../../fixtures/catalog/album_page.json");
 
 struct FixtureStore {
     error_once_failed: bool,
@@ -105,32 +111,32 @@ fn playable_test_songs() -> Vec<Song> {
             video_id: VideoId("M7lc1UVf-VE".to_string()),
             title: "YouTube Developers Live".to_string(),
             thumbnail_url: None,
-            artists: vec!["Google Developers".to_string()],
-            album: Some("Dev Talks".to_string()),
+            artists: vec![Credit::unlinked("Google Developers")],
+            album: Some(Credit::unlinked("Dev Talks")),
             duration_secs: Some(1344),
         },
         Song {
             video_id: VideoId("FGBhQbmPwH8".to_string()),
             title: "One More Time".to_string(),
             thumbnail_url: None,
-            artists: vec!["Daft Punk".to_string()],
-            album: Some("Discovery".to_string()),
+            artists: vec![Credit::unlinked("Daft Punk")],
+            album: Some(Credit::unlinked("Discovery")),
             duration_secs: Some(320),
         },
         Song {
             video_id: VideoId("K0HSD_i2DvA".to_string()),
             title: "Around the World".to_string(),
             thumbnail_url: None,
-            artists: vec!["Daft Punk".to_string()],
-            album: Some("Homework".to_string()),
+            artists: vec![Credit::unlinked("Daft Punk")],
+            album: Some(Credit::unlinked("Homework")),
             duration_secs: Some(241),
         },
         Song {
             video_id: VideoId("pAgnJDJN4VA".to_string()),
             title: "Back In Black".to_string(),
             thumbnail_url: None,
-            artists: vec!["AC/DC".to_string()],
-            album: Some("Back In Black".to_string()),
+            artists: vec![Credit::unlinked("AC/DC")],
+            album: Some(Credit::unlinked("Back In Black")),
             duration_secs: Some(255),
         },
     ]
@@ -141,8 +147,8 @@ fn initial_drive_entries() -> Vec<PlaylistEntry> {
         video_id: VideoId("FGBhQbmPwH8".to_string()),
         title: "One More Time".to_string(),
         thumbnail_url: None,
-        artists: vec!["Daft Punk".to_string()],
-        album: Some("Discovery".to_string()),
+        artists: vec![Credit::unlinked("Daft Punk")],
+        album: Some(Credit::unlinked("Discovery")),
         duration_secs: Some(320),
     };
     vec![
@@ -177,6 +183,25 @@ fn initial_drive_entries() -> Vec<PlaylistEntry> {
     ]
 }
 
+fn catalog_page(request: &CatalogRequest) -> Option<CatalogPage> {
+    let target = match request {
+        CatalogRequest::Browse(target) => target.clone(),
+        CatalogRequest::Lookup { kind, name, artist } => {
+            let matches = catalog::parse_search_matches(CATALOG_ARTIST_SEARCH_JSON).ok()?;
+            catalog::pick_match(&matches, *kind, name, artist.as_deref())?
+        }
+    };
+    match target.browse_id.0.as_str() {
+        "MPREb_7ltM34kr0mH" => catalog::parse_album_page(CATALOG_ALBUM_JSON, &target).ok(),
+        "UCRr1xG_2WIDs18a6cIiCxeA" => {
+            let artist = catalog::parse_artist_page(CATALOG_ARTIST_JSON).ok()?;
+            let songs = catalog::parse_song_list(CATALOG_ARTIST_SONGS_JSON).ok();
+            Some(artist.into_page(target, songs))
+        }
+        _ => None,
+    }
+}
+
 /// Provide deterministic fixture replies for provider and external-browser effects during `YTRUST_SELFTEST`.
 /// Returns `None` for player, window, and accessibility effects so the real AppKit and audio paths execute.
 pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
@@ -191,7 +216,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
                     kind: SearchErrorKind::Network,
                 }]);
             }
-            if trimmed == "qqxzv zzkkjw 0000" {
+            if matches!(trimmed, "qqxzv zzkkjw 0000" | "discovery daft punk") {
                 let page = song_search::parse_first_page(SEARCH_EMPTY_JSON)
                     .expect("empty search fixture parses");
                 return Some(vec![Message::SearchFirstPageLoaded {
@@ -216,7 +241,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
                             video_id: VideoId("M7lc1UVf-VE".to_string()),
                             title: "Stale Target Track".to_string(),
                             thumbnail_url: None,
-                            artists: vec!["Test Artist".to_string()],
+                            artists: vec![Credit::unlinked("Test Artist")],
                             album: None,
                             duration_secs: Some(60),
                         }],
@@ -251,6 +276,24 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
                 page,
             }])
         }
+
+        Effect::FetchSearchMatches { generation, query } => {
+            let source = match query.trim() {
+                "daft punk" => Some(CATALOG_ARTIST_SEARCH_JSON),
+                "discovery daft punk" => Some(CATALOG_ALBUM_SEARCH_JSON),
+                _ => None,
+            };
+            let mut matches = source
+                .map(|body| catalog::parse_search_matches(body).expect("catalog search fixture parses"))
+                .unwrap_or_default();
+            matches.truncate(catalog::MAX_SEARCH_MATCHES);
+            Some(vec![Message::SearchMatchesLoaded { generation: *generation, matches }])
+        }
+
+        Effect::FetchCatalog { generation, request } => Some(vec![match catalog_page(request) {
+            Some(page) => Message::CatalogLoaded { generation: *generation, page },
+            None => Message::CatalogFailed { generation: *generation, kind: CatalogErrorKind::NotFound },
+        }]),
 
         Effect::StartBrowserSignIn { .. } if super::oauth_browser_test() => None,
         Effect::StartBrowserSignIn { generation } => {
@@ -388,7 +431,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
                         video_id: vid.clone(),
                         title: format!("Track {}", vid.0),
                         thumbnail_url: None,
-                        artists: vec!["Unknown Artist".to_string()],
+                        artists: vec![Credit::unlinked("Unknown Artist")],
                         album: None,
                         duration_secs: Some(180),
                     });

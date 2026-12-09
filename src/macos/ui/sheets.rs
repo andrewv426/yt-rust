@@ -1946,14 +1946,14 @@ mod tests {
         AccountGeneration, AccountState, PlaylistContentState, PlaylistEntry, PlaylistItemKind,
         PlaylistPrivacy, PlaylistsLoadState, SidebarSelection,
     };
-    use crate::model::{Page, VideoId};
+    use crate::model::{Credit, Page, VideoId};
 
     fn sample_song(id: &str, title: &str) -> Song {
         Song {
             video_id: VideoId(id.to_string()),
             title: title.to_string(),
-            artists: vec!["Daft Punk".to_string()],
-            album: Some("Discovery".to_string()),
+            artists: vec![Credit::unlinked("Daft Punk")],
+            album: Some(Credit::unlinked("Discovery")),
             duration_secs: Some(320),
             thumbnail_url: Some(format!("https://img.example/{id}.jpg")),
         }

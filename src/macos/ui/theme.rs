@@ -575,7 +575,6 @@ pub struct ActionButtonIvars {
     has_active_dot: Cell<bool>,
     is_accent_active: Cell<bool>,
     is_loading: Cell<bool>,
-    title_text: RefCell<String>,
     symbol_name: RefCell<Option<String>>,
     symbol_size: Cell<f64>,
     avatar_bg: RefCell<Option<Retained<NSColor>>>,
@@ -591,7 +590,6 @@ impl Default for ActionButtonIvars {
             has_active_dot: Cell::new(false),
             is_accent_active: Cell::new(false),
             is_loading: Cell::new(false),
-            title_text: RefCell::new(String::new()),
             symbol_name: RefCell::new(None),
             symbol_size: Cell::new(16.0),
             avatar_bg: RefCell::new(None),
@@ -842,15 +840,9 @@ define_class!(
                     }
                 }
             } else {
-                let text = self.ivars().title_text.borrow().clone();
-                if !text.is_empty() {
-                    let font = match style {
-                        ButtonStyle::SolidPill | ButtonStyle::OutlinedPill => font_semibold(12.5),
-                        ButtonStyle::Avatar => font_semibold(14.0),
-                        ButtonStyle::Text => font_medium(12.5),
-                        _ => font_semibold(13.0),
-                    };
-                    let ns_text = NSString::from_str(&text);
+                let ns_text = self.title();
+                if ns_text.length() != 0 {
+                    let font = title_font(style);
                     let attrs = make_text_attrs(&font, &fg);
                     let measured: NSSize =
                         unsafe { msg_send![&*ns_text, sizeWithAttributes: &*attrs] };
@@ -891,6 +883,15 @@ define_class!(
         }
     }
 );
+
+fn title_font(style: ButtonStyle) -> Retained<NSFont> {
+    match style {
+        ButtonStyle::SolidPill | ButtonStyle::OutlinedPill => font_semibold(12.5),
+        ButtonStyle::Avatar => font_semibold(14.0),
+        ButtonStyle::Text => font_medium(12.5),
+        _ => font_semibold(13.0),
+    }
+}
 
 fn make_text_attrs(
     font: &NSFont,
@@ -942,16 +943,25 @@ impl ActionButton {
     }
 
     pub fn set_label_text(&self, text: &str) {
-        *self.ivars().title_text.borrow_mut() = text.to_string();
+        let title = NSString::from_str(text);
+        self.setTitle(&title);
         *self.ivars().symbol_name.borrow_mut() = None;
-        self.setAccessibilityLabel(Some(&NSString::from_str(text)));
+        self.setAccessibilityLabel(Some(&title));
         NSView::setNeedsDisplay(self, true);
+    }
+
+    /// width of the title text plus the 4 pt inset on each side
+    pub fn fitting_width(&self) -> f64 {
+        let text = self.title();
+        let attrs = make_text_attrs(&title_font(self.ivars().style.get()), &color_text());
+        let measured: NSSize = unsafe { msg_send![&*text, sizeWithAttributes: &*attrs] };
+        measured.width.ceil() + 8.0
     }
 
     pub fn set_symbol(&self, symbol: &str, point_size: f64, ax_label: &str) {
         *self.ivars().symbol_name.borrow_mut() = Some(symbol.to_string());
         self.ivars().symbol_size.set(point_size);
-        *self.ivars().title_text.borrow_mut() = String::new();
+        self.setTitle(objc2_foundation::ns_string!(""));
         self.setAccessibilityLabel(Some(&NSString::from_str(ax_label)));
         self.setToolTip(Some(&NSString::from_str(ax_label)));
         NSView::setNeedsDisplay(self, true);
