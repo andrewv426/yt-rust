@@ -49,6 +49,8 @@ After five minutes, reopening a playlist shows its saved rows while the app chec
 
 A confirmed append supplies the new playlist-item ID. A confirmed delete identifies the occurrence to remove. The app applies both to complete cached playlists, even when another playlist is visible. If a write changes a partially loaded list, its old continuation token can skip a song. The app refreshes the visible list or discards the inactive copy so the next visit reads the new order.
 
+AppKit retains the title, artist labels, and artwork view for up to 96 recently displayed playlist occurrences. Returning to a playlist reattaches those views to table cells. When the current playlist changes, the table compares playlist-item IDs to find inserted, deleted, and moved rows. Selection and the top visible row follow their item IDs when those items still exist.
+
 ## Three paths through the app
 
 **Connect the library.** Bind an ephemeral loopback port before opening the system browser. Use authorization code with PKCE S256, a fresh state value, and a bounded callback lifetime. Exchange the code in Rust and store the refresh token in macOS Keychain. Request `youtube.force-ssl` for the release that includes playlist editing, or `youtube.readonly` for the initial read-only build. On disconnect, revoke the grant, clear the local credential and account-derived state, and invalidate in-flight responses. Keep tokens out of the player page. [Desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Playlist write scopes](https://developers.google.com/youtube/v3/docs/playlistItems/insert)
