@@ -2457,7 +2457,7 @@ impl MainPanel {
                 ));
                 self.playlist_summary_label.setTextColor(Some(&color_subdued()));
 
-                match &app.playlist_content {
+                match app.playlist_content() {
                     None | Some(PlaylistContentState::Loading) => {
                         is_loading = true;
                         self.play_playlist_btn.setEnabled(false);
