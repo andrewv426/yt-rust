@@ -514,6 +514,13 @@ impl SelfTestRunner {
                     .is_some_and(|t| appkit::table_row_count(&t) >= 3)
         })?;
 
+        let drive_title = || {
+            let table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|view| appkit::resolve_table_view(&view))?;
+            let column = table.columnWithIdentifier(objc2_foundation::ns_string!("title"));
+            table.viewAtColumn_row_makeIfNecessary(column, 0, false)?.subviews().firstObject()
+        };
+        let original_title = drive_title().ok_or("missing first Drive title view")?;
         // S-9: focus search.field to return to previous search results.
         let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
             .ok_or("missing search.field")?;
@@ -534,9 +541,23 @@ impl SelfTestRunner {
                     .and_then(|v| appkit::resolve_table_view(&v))
                     .is_some_and(|t| appkit::table_row_count(&t) >= 3)
         })?;
+        let restored_title = drive_title().ok_or("missing restored Drive title view")?;
+        if !std::ptr::eq(&*original_title, &*restored_title) {
+            return Err("reopening Drive rebuilt its first title and artwork view".into());
+        }
         if fixtures::first_page_reads() != reads {
             return Err("reopening Drive issued another playlist request".into());
         }
+
+        let drive_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .and_then(|view| appkit::resolve_table_view(&view))
+            .ok_or("missing cached Drive table")?;
+        appkit::select_table_row(&drive_table, 0)?;
+        fixtures::swap_drive_duplicates();
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("selection follows reordered occurrence", Duration::from_secs(3), || {
+            drive_table.selectedRow() == 1
+        })?;
 
         // A-3: Create new playlist via library.new button + sheet.
         let new_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.new")

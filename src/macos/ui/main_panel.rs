@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -10,19 +11,19 @@ use objc2_app_kit::{
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
     NSEventModifierFlags, NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu,
     NSMenuItem, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
-    NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSView, NSViewBoundsDidChangeNotification, NSWorkspace,
+    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSView, NSViewBoundsDidChangeNotification, NSWorkspace,
 };
 use objc2_foundation::{
-    NSIndexSet, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSIndexSet, NSMutableIndexSet, NSRange, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
     NSURL, ns_string,
 };
 
 use crate::app::{
-    App, BannerAction, BannerKind, ContinuationState, Message, NewPlaylistSource, PlaybackStatus,
+    AccountGeneration, App, BannerAction, BannerKind, ContinuationState, Message, NewPlaylistSource, PlaybackStatus,
     PlaylistContentState, PlaylistEntry, PlaylistItemKind, PlaylistLoadError, PlaylistSummary,
-    SearchErrorKind, SearchState, SidebarSelection, UnavailableReason,
+    SearchErrorKind, SearchGeneration, SearchState, SidebarSelection, UnavailableReason,
 };
 use crate::model::{PlaylistId, PlaylistItemId, Song, VideoId};
 
@@ -38,78 +39,14 @@ use super::theme::{
     table_hovered_row,
 };
 
-#[derive(Clone, PartialEq, Eq)]
-pub enum TrackRowKind {
-    SearchSong {
-        index: usize,
-        song: Song,
-    },
-    PlaylistPlayable {
-        entry: PlaylistEntry,
-        song: Song,
-        removing: bool,
-    },
-    PlaylistUnavailable {
-        entry: PlaylistEntry,
-        title: String,
-        reason: UnavailableReason,
-        video_id: Option<VideoId>,
-        removing: bool,
-    },
-}
+mod rows;
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct TrackRowModel {
-    pub kind: TrackRowKind,
-    pub is_current_video: bool,
-    pub is_playing: bool,
-    pub playlist_writable: bool,
-}
+use rows::{RowEdits, TrackRowModel, structural_edits, update_playlist_rows};
 
 impl TrackRowModel {
-    pub fn song(&self) -> Option<&Song> {
-        match &self.kind {
-            TrackRowKind::SearchSong { song, .. } => Some(song),
-            TrackRowKind::PlaylistPlayable { song, .. } => Some(song),
-            TrackRowKind::PlaylistUnavailable { .. } => None,
-        }
-    }
-
-    pub fn video_id(&self) -> Option<&VideoId> {
-        match &self.kind {
-            TrackRowKind::SearchSong { song, .. } => Some(&song.video_id),
-            TrackRowKind::PlaylistPlayable { song, .. } => Some(&song.video_id),
-            TrackRowKind::PlaylistUnavailable { video_id, .. } => video_id.as_ref(),
-        }
-    }
-
-    pub fn playlist_item_id(&self) -> Option<&PlaylistItemId> {
-        match &self.kind {
-            TrackRowKind::SearchSong { .. } => None,
-            TrackRowKind::PlaylistPlayable { entry, .. }
-            | TrackRowKind::PlaylistUnavailable { entry, .. } => Some(&entry.item_id),
-        }
-    }
-
-    pub fn display_number(&self) -> usize {
-        match &self.kind {
-            TrackRowKind::SearchSong { index, .. } => index + 1,
-            TrackRowKind::PlaylistPlayable { entry, .. }
-            | TrackRowKind::PlaylistUnavailable { entry, .. } => entry.position,
-        }
-    }
-
-    pub fn is_removing(&self) -> bool {
-        match &self.kind {
-            TrackRowKind::SearchSong { .. } => false,
-            TrackRowKind::PlaylistPlayable { removing, .. }
-            | TrackRowKind::PlaylistUnavailable { removing, .. } => *removing,
-        }
-    }
-
     pub fn ax_description(&self) -> String {
         match &self.kind {
-            TrackRowKind::SearchSong { song, .. } | TrackRowKind::PlaylistPlayable { song, .. } => {
+            PlaylistItemKind::Playable(song) => {
                 let mut parts = Vec::new();
                 if self.is_current_video {
                     parts.push("Now playing".to_string());
@@ -128,7 +65,7 @@ impl TrackRowModel {
                 }
                 parts.join(", ")
             }
-            TrackRowKind::PlaylistUnavailable { reason, .. } => {
+            PlaylistItemKind::Unavailable { reason, .. } => {
                 let label = match reason {
                     UnavailableReason::Private => "Private video",
                     UnavailableReason::Deleted => "Deleted video",
@@ -197,6 +134,13 @@ impl TrackRowView {
         rv
     }
 
+    fn bind(&self, model: &TrackRowModel) {
+        self.setAccessibilityLabel(Some(&NSString::from_str(&model.ax_description())));
+        self.setAlphaValue(if model.removing { 0.40 } else { 1.0 });
+        self.ivars().removing.set(model.removing);
+        self.sync_row_visuals();
+    }
+
     fn set_hovered(&self, hovered: bool) {
         if self.ivars().hovered.replace(hovered) == hovered {
             return;
@@ -212,8 +156,12 @@ impl TrackRowView {
         for sv in subviews.iter() {
             match sv.downcast::<IndexCellView>() {
                 Ok(ic) => ic.set_revealed(active),
-                Err(sv) => match sv.downcast::<TitleCellView>() {
-                    Ok(tc) => tc.set_selected(selected),
+                Err(sv) => match sv.downcast::<TitleCellHost>() {
+                    Ok(host) => {
+                        if let Some(title) = host.title() {
+                            title.set_selected(selected);
+                        }
+                    }
                     Err(sv) => {
                         if let Ok(dc) = sv.downcast::<DurationCellView>() {
                             dc.set_revealed(active);
@@ -325,6 +273,7 @@ impl IndexCellView {
 }
 
 pub struct TitleCellIvars {
+    bound_kind: RefCell<Option<PlaylistItemKind>>,
     art: Retained<ArtView>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
@@ -369,6 +318,7 @@ impl TitleCellView {
         let title = make_label(mtm, "", &font_medium(14.0), &color_text());
         let subtitle = make_label(mtm, "", &font_regular(13.0), &color_subdued());
         let ivars = TitleCellIvars {
+            bound_kind: RefCell::new(None),
             art: art.clone(),
             title: title.clone(),
             subtitle: subtitle.clone(),
@@ -385,6 +335,43 @@ impl TitleCellView {
         v
     }
 
+    fn bind(&self, model: &TrackRowModel, selected: bool, art_cache: &ArtCache) {
+        let iv = self.ivars();
+        if iv.bound_kind.borrow().as_ref() != Some(&model.kind) {
+            match &model.kind {
+                PlaylistItemKind::Playable(song) => {
+                    let artists = if song.artists.is_empty() {
+                        "Unknown artist".to_string()
+                    } else {
+                        song.artists.join(", ")
+                    };
+                    iv.title.setStringValue(&NSString::from_str(&song.title));
+                    iv.subtitle.setStringValue(&NSString::from_str(&artists));
+                    art_cache.bind_art(
+                        &iv.art,
+                        song.thumbnail_url.as_deref(),
+                        ArtFallbackKind::Song,
+                    );
+                }
+                PlaylistItemKind::Unavailable { reason, .. } => {
+                    let title = match reason {
+                        UnavailableReason::Private => "Private video",
+                        UnavailableReason::Deleted => "Deleted video",
+                        UnavailableReason::Other => "Unavailable video",
+                    };
+                    iv.title.setStringValue(&NSString::from_str(title));
+                    iv.subtitle.setStringValue(ns_string!("Unavailable"));
+                    art_cache.bind_art(&iv.art, None, ArtFallbackKind::Unavailable);
+                }
+            }
+            *iv.bound_kind.borrow_mut() = Some(model.kind.clone());
+        }
+        iv.is_playable.set(model.song().is_some());
+        iv.is_current.set(model.is_current_video);
+        self.set_selected(selected);
+        iv.subtitle.setTextColor(Some(&color_subdued()));
+    }
+
     fn set_selected(&self, selected: bool) {
         let color = if !self.ivars().is_playable.get() {
             color_subdued()
@@ -394,6 +381,34 @@ impl TitleCellView {
             color_text()
         };
         self.ivars().title.setTextColor(Some(&color));
+    }
+}
+
+// AppKit owns the table cell. Its content can outlive reloadData in the playlist cache.
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct TitleCellHost;
+);
+
+impl TitleCellHost {
+    fn title(&self) -> Option<Retained<TitleCellView>> {
+        self.subviews().firstObject()?.downcast().ok()
+    }
+
+    fn show(&self, title: &TitleCellView) {
+        if let Some(previous) = self.title() {
+            if std::ptr::eq(&*previous, title) {
+                return;
+            }
+            previous.removeFromSuperview();
+        }
+        title.setFrame(self.bounds());
+        title.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        self.addSubview(title);
     }
 }
 
@@ -523,12 +538,67 @@ impl DurationCellView {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum TableSource {
+    Search(SearchGeneration),
+    Playlist(AccountGeneration, PlaylistId),
+}
+
+// Only items that have actually appeared in the title column get a native view.
+const MAX_PLAYLIST_TITLES: usize = 96;
+
+#[derive(Default)]
+struct PlaylistTitles {
+    account_gen: Option<AccountGeneration>,
+    recent: VecDeque<(PlaylistId, PlaylistItemId, Retained<TitleCellView>)>,
+}
+
+impl PlaylistTitles {
+    fn title(
+        &mut self,
+        playlist: &PlaylistId,
+        item: &PlaylistItemId,
+        mtm: MainThreadMarker,
+        host: &TitleCellHost,
+        table: &NSTableView,
+    ) -> Retained<TitleCellView> {
+        let found = self
+            .recent
+            .iter()
+            .position(|(p, i, _)| p == playlist && i == item);
+        let record = if let Some(idx) = found {
+            let (p, i, view) = self.recent.remove(idx).unwrap();
+            // AppKit may keep a second live row during an update. Give it its own content.
+            let attached_elsewhere = table.rowForView(&view) >= 0 && !view.isDescendantOf(host);
+            (
+                p,
+                i,
+                if attached_elsewhere {
+                    TitleCellView::new(mtm)
+                } else {
+                    view
+                },
+            )
+        } else {
+            if self.recent.len() == MAX_PLAYLIST_TITLES {
+                self.recent.pop_front();
+            }
+            (playlist.clone(), item.clone(), TitleCellView::new(mtm))
+        };
+        let view = record.2.clone();
+        self.recent.push_back(record);
+        view
+    }
+}
+
 pub struct TrackTableDelegateIvars {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
     rows: RefCell<Vec<TrackRowModel>>,
-    on_row_more: Rc<dyn Fn(usize, &NSView)>,
+    source: RefCell<Option<TableSource>>,
+    playlist_titles: RefCell<PlaylistTitles>,
+    on_row_more: Rc<dyn Fn(&NSView)>,
 }
 
 define_class!(
@@ -552,20 +622,10 @@ define_class!(
         #[unsafe(method_id(tableView:rowViewForRow:))]
         fn table_view_row_view_for_row(
             &self,
-            _table_view: &NSTableView,
+            table_view: &NSTableView,
             row: isize,
         ) -> Option<Retained<NSTableRowView>> {
-            let rv = TrackRowView::new(self.ivars().mtm);
-            if let Some(m) = usize::try_from(row)
-                .ok()
-                .and_then(|i| self.ivars().rows.borrow().get(i).cloned())
-            {
-                let ax = m.ax_description();
-                rv.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
-                rv.setAlphaValue(if m.is_removing() { 0.40 } else { 1.0 });
-                rv.ivars().removing.set(m.is_removing());
-            }
-            Some(rv.into_super())
+            self.build_row(table_view, row)
         }
 
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
@@ -576,11 +636,6 @@ define_class!(
             row: isize,
         ) -> Option<Retained<NSView>> {
             self.build_cell(table_view, table_column, row)
-        }
-
-        #[unsafe(method(tableView:heightOfRow:))]
-        fn table_view_height_of_row(&self, _table_view: &NSTableView, _row: isize) -> f64 {
-            56.0
         }
 
         #[unsafe(method(tableView:didAddRowView:forRow:))]
@@ -613,6 +668,19 @@ define_class!(
 );
 
 impl TrackTableDelegate {
+    fn build_row(&self, table_view: &NSTableView, row: isize) -> Option<Retained<NSTableRowView>> {
+        let id = ns_string!("TrackRowView");
+        let rv = if let Some(view) = unsafe { table_view.makeViewWithIdentifier_owner(id, None) } {
+            view.downcast::<TrackRowView>().ok()?
+        } else {
+            let rv = TrackRowView::new(self.ivars().mtm);
+            rv.setIdentifier(Some(id));
+            rv
+        };
+        rv.bind(self.ivars().rows.borrow().get(usize::try_from(row).ok()?)?);
+        Some(rv.into_super())
+    }
+
     fn build_cell(
         &self,
         table_view: &NSTableView,
@@ -637,7 +705,7 @@ impl TrackTableDelegate {
                     c.setIdentifier(Some(id));
                     c
                 };
-                let num_str = model.display_number().to_string();
+                let num_str = model.number.to_string();
                 cell.ivars()
                     .num_label
                     .setStringValue(&NSString::from_str(&num_str));
@@ -676,63 +744,46 @@ impl TrackTableDelegate {
                 Some(cell.into_super())
             }
             "title" => {
-                let id = ns_string!("TrackTitleCell");
-                let cell = if let Some(reused) =
+                let source = self.ivars().source.borrow();
+                let playlist_item = match (source.as_ref(), model.playlist_item_id()) {
+                    (Some(TableSource::Playlist(_, pid)), Some(item)) => Some((pid, item)),
+                    _ => None,
+                };
+                let id = if playlist_item.is_some() {
+                    ns_string!("PlaylistTitleHost")
+                } else {
+                    ns_string!("SearchTitleHost")
+                };
+                let host = if let Some(view) =
                     unsafe { table_view.makeViewWithIdentifier_owner(id, None) }
                 {
-                    reused.downcast::<TitleCellView>().ok()?
+                    view.downcast::<TitleCellHost>().ok()?
                 } else {
-                    let c = TitleCellView::new(self.ivars().mtm);
-                    c.setIdentifier(Some(id));
-                    c
+                    let host: Retained<TitleCellHost> = unsafe {
+                        msg_send![TitleCellHost::alloc(self.ivars().mtm), initWithFrame: NSRect::ZERO]
+                    };
+                    host.setIdentifier(Some(id));
+                    host
                 };
-                let selected = table_view.isRowSelected(row);
-                match &model.kind {
-                    TrackRowKind::SearchSong { song, .. }
-                    | TrackRowKind::PlaylistPlayable { song, .. } => {
-                        cell.ivars().is_playable.set(true);
-                        cell.ivars().is_current.set(model.is_current_video);
-                        self.ivars().art_cache.bind_art(
-                            &cell.ivars().art,
-                            song.thumbnail_url.as_deref(),
-                            ArtFallbackKind::Song,
-                        );
-                        cell.ivars()
-                            .title
-                            .setStringValue(&NSString::from_str(&song.title));
-                        cell.set_selected(selected);
-                        let artists = if song.artists.is_empty() {
-                            "Unknown artist".to_string()
-                        } else {
-                            song.artists.join(", ")
-                        };
-                        cell.ivars()
-                            .subtitle
-                            .setStringValue(&NSString::from_str(&artists));
-                        cell.ivars().subtitle.setTextColor(Some(&color_subdued()));
-                    }
-                    TrackRowKind::PlaylistUnavailable { reason, .. } => {
-                        cell.ivars().is_playable.set(false);
-                        cell.ivars().is_current.set(false);
-                        self.ivars().art_cache.bind_art(
-                            &cell.ivars().art,
-                            None,
-                            ArtFallbackKind::Unavailable,
-                        );
-                        let label = match reason {
-                            UnavailableReason::Private => "Private video",
-                            UnavailableReason::Deleted => "Deleted video",
-                            UnavailableReason::Other => "Unavailable video",
-                        };
-                        cell.ivars()
-                            .title
-                            .setStringValue(&NSString::from_str(label));
-                        cell.set_selected(selected);
-                        cell.ivars().subtitle.setStringValue(ns_string!("Unavailable"));
-                        cell.ivars().subtitle.setTextColor(Some(&color_subdued()));
-                    }
-                }
-                Some(cell.into_super())
+                let title = if let Some((pid, item)) = playlist_item {
+                    self.ivars().playlist_titles.borrow_mut().title(
+                        pid,
+                        item,
+                        self.ivars().mtm,
+                        &host,
+                        table_view,
+                    )
+                } else {
+                    host.title()
+                        .unwrap_or_else(|| TitleCellView::new(self.ivars().mtm))
+                };
+                host.show(&title);
+                title.bind(
+                    model,
+                    table_view.isRowSelected(row),
+                    &self.ivars().art_cache,
+                );
+                Some(host.into_super())
             }
             "album" => {
                 let id = ns_string!("TrackAlbumCell");
@@ -765,7 +816,7 @@ impl TrackTableDelegate {
                     c.setIdentifier(Some(id));
                     c
                 };
-                let removing = model.is_removing();
+                let removing = model.removing;
                 cell.ivars().removing.set(removing);
                 if removing {
                     cell.ivars().duration_label.setHidden(true);
@@ -797,7 +848,7 @@ impl TrackTableDelegate {
                 let btn_weak = Weak::from_retained(&cell.ivars().more_btn);
                 cell.ivars().more_btn.set_on_click(move || {
                     if let Some(btn) = btn_weak.load() {
-                        on_more(row_idx, &btn);
+                        on_more(&btn);
                     }
                 });
                 cell.set_revealed(table_view.isRowSelected(row));
@@ -969,6 +1020,7 @@ impl TrackTableView {
         let this = Self::alloc(mtm).set_ivars(TrackTableIvars::default());
         let tv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         tv.setStyle(NSTableViewStyle::Plain);
+        tv.setRowHeight(56.0);
         tv.setHeaderView(None);
         tv.setBackgroundColor(&NSColor::clearColor());
         tv.setIntercellSpacing(NSSize::new(0.0, 2.0));
@@ -1245,8 +1297,6 @@ pub struct MainPanel {
     footer_failed: Cell<bool>,
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
-    last_view_key: RefCell<Option<String>>,
-    last_rows: RefCell<Vec<TrackRowModel>>,
 }
 
 impl MainPanel {
@@ -1433,7 +1483,7 @@ impl MainPanel {
             Rc::new(RefCell::new(None));
         let td_holder_more = td_holder.clone();
 
-        let on_row_more: Rc<dyn Fn(usize, &NSView)> = Rc::new(move |row_idx, anchor| {
+        let on_row_more: Rc<dyn Fn(&NSView)> = Rc::new(move |anchor| {
             let (Some(tv), Some(mt), Some(td)) = (
                 tv_weak.load(),
                 mt_weak.load(),
@@ -1441,11 +1491,8 @@ impl MainPanel {
             ) else {
                 return;
             };
-            let live_row = tv.rowForView(anchor);
-            let target_row = if live_row >= 0 {
-                live_row as usize
-            } else {
-                row_idx
+            let Ok(target_row) = usize::try_from(tv.rowForView(anchor)) else {
+                return;
             };
             if !tv.isRowSelected(target_row as isize) {
                 let iset = NSIndexSet::indexSetWithIndex(target_row);
@@ -1469,6 +1516,8 @@ impl MainPanel {
                     send: send.clone(),
                     art_cache: art_cache.clone(),
                     rows: RefCell::new(Vec::new()),
+                    source: RefCell::new(None),
+                    playlist_titles: RefCell::default(),
                     on_row_more,
                 })),
                 init
@@ -1816,8 +1865,6 @@ impl MainPanel {
             footer_failed: Cell::new(false),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
-            last_view_key: RefCell::new(None),
-            last_rows: RefCell::new(Vec::new()),
         }
     }
 
@@ -1831,6 +1878,10 @@ impl MainPanel {
                 return;
             };
             let mut guard = st.borrow_mut();
+            if guard.updating_table {
+                guard.bounds_changed_during_update = true;
+                return;
+            }
             let Some(is_search) = guard.eligible_is_search else {
                 return;
             };
@@ -2221,6 +2272,7 @@ impl MainPanel {
     }
 
     pub fn render(&self, app: &App, cont_hook: &Rc<RefCell<ContinuationHookState>>) {
+        cont_hook.borrow_mut().updating_table = true;
         let cur_contrast = increase_contrast();
         let cur_reduce_motion = reduce_motion();
         let ax_changed = self.last_increase_contrast.get() != cur_contrast
@@ -2312,7 +2364,7 @@ impl MainPanel {
 
         let mut new_rows: Vec<TrackRowModel> = Vec::new();
         let mut is_loading = false;
-        let mut view_key: Option<String> = None;
+        let mut source = None;
 
         match &app.sidebar_selection {
             SidebarSelection::Search => {
@@ -2402,7 +2454,7 @@ impl MainPanel {
                             self.search_subtitle_label.setTextColor(Some(&color_subdued()));
 
                             self.show_table.set(true);
-                            view_key = Some(format!("search:{}", app.search_gen.0));
+                            source = Some(TableSource::Search(app.search_gen));
                             self.state_view.setHidden(true);
                             self.col_header_view.setHidden(false);
                             self.scroll_view.setHidden(false);
@@ -2410,13 +2462,12 @@ impl MainPanel {
                             for (idx, song) in results.iter().enumerate() {
                                 let cur = current_vid.as_ref() == Some(&song.video_id);
                                 new_rows.push(TrackRowModel {
-                                    kind: TrackRowKind::SearchSong {
-                                        index: idx,
-                                        song: song.clone(),
-                                    },
+                                    kind: PlaylistItemKind::Playable(song.clone()),
+                                    number: idx + 1,
+                                    item_id: None,
+                                    removing: false,
                                     is_current_video: cur,
                                     is_playing: cur && is_playing,
-                                    playlist_writable: false,
                                 });
                             }
 
@@ -2535,47 +2586,10 @@ impl MainPanel {
                             cont_hook.borrow_mut().eligible_is_search = None;
                         } else {
                             self.show_table.set(true);
-                            view_key = Some(format!("pl:{}:{}", app.playlist_view_gen.0, pid.0));
+                            source = Some(TableSource::Playlist(app.account_gen, pid.clone()));
                             self.state_view.setHidden(true);
                             self.col_header_view.setHidden(false);
                             self.scroll_view.setHidden(false);
-
-                            for entry in entries {
-                                let removing = app.is_playlist_item_removing(pid, &entry.item_id);
-                                match &entry.kind {
-                                    PlaylistItemKind::Playable(song) => {
-                                        let cur = current_vid.as_ref() == Some(&song.video_id);
-                                        new_rows.push(TrackRowModel {
-                                            kind: TrackRowKind::PlaylistPlayable {
-                                                entry: entry.clone(),
-                                                song: song.clone(),
-                                                removing,
-                                            },
-                                            is_current_video: cur,
-                                            is_playing: cur && is_playing,
-                                            playlist_writable: writable,
-                                        });
-                                    }
-                                    PlaylistItemKind::Unavailable {
-                                        title,
-                                        reason,
-                                        video_id,
-                                    } => {
-                                        new_rows.push(TrackRowModel {
-                                            kind: TrackRowKind::PlaylistUnavailable {
-                                                entry: entry.clone(),
-                                                title: title.clone(),
-                                                reason: *reason,
-                                                video_id: video_id.clone(),
-                                                removing,
-                                            },
-                                            is_current_video: false,
-                                            is_playing: false,
-                                            playlist_writable: writable,
-                                        });
-                                    }
-                                }
-                            }
 
                             self.update_continuation_footer(
                                 false,
@@ -2626,53 +2640,195 @@ impl MainPanel {
             self.state_spinner.setHidden(true);
         }
 
-        // Reload table when rows or accessibility contrast/motion changed
+        let delegate = self.table_delegate.ivars();
+        {
+            let mut cache = delegate.playlist_titles.borrow_mut();
+            if cache.account_gen != Some(app.account_gen) {
+                cache.recent.clear();
+                cache.account_gen = Some(app.account_gen);
+            }
+        }
+        let same_view = *delegate.source.borrow() == source;
+        *delegate.source.borrow_mut() = source;
         if !self.show_table.get() {
             self.col_header_view.setHidden(true);
             self.scroll_view.setHidden(true);
             self.footer_view.setHidden(true);
-            *self.last_view_key.borrow_mut() = None;
-            if !self.last_rows.borrow().is_empty() {
-                *self.last_rows.borrow_mut() = Vec::new();
-                *self.table_delegate.ivars().rows.borrow_mut() = Vec::new();
+            if !delegate.rows.borrow().is_empty() {
+                delegate.rows.borrow_mut().clear();
                 self.table_view.reloadData();
             }
-        } else {
-            let same_view = *self.last_view_key.borrow() == view_key;
-            let rows_changed = *self.last_rows.borrow() != new_rows;
-            if rows_changed || ax_changed || !same_view {
-                let saved_sel = if same_view {
-                    Some(self.table_view.selectedRowIndexes())
-                } else {
-                    None
-                };
-                *self.last_view_key.borrow_mut() = view_key;
-                let row_count = new_rows.len();
-                *self.last_rows.borrow_mut() = new_rows.clone();
-                *self.table_delegate.ivars().rows.borrow_mut() = new_rows;
-                self.table_view.reloadData();
-                if let Some(sel) = saved_sel {
-                    if sel.count() > 0 && row_count > 0 {
-                        let valid = objc2_foundation::NSMutableIndexSet::indexSet();
-                        let mut cur = sel.firstIndex();
-                        while cur != objc2_foundation::NSNotFound as usize {
-                            if cur < row_count {
-                                valid.addIndex(cur);
-                            }
-                            cur = sel.indexGreaterThanIndex(cur);
-                        }
-                        if valid.count() > 0 {
-                            self.table_view
-                                .selectRowIndexes_byExtendingSelection(&valid, false);
-                        }
-                    }
-                } else if row_count > 0 {
-                    self.table_view.scrollRowToVisible(0);
-                }
+        } else if let (
+            SidebarSelection::Playlist(pid),
+            Some(PlaylistContentState::Loaded { entries, .. }),
+        ) = (&app.sidebar_selection, app.playlist_content())
+        {
+            self.render_playlist_rows(
+                entries,
+                pid,
+                app,
+                same_view,
+                ax_changed,
+                current_vid.as_ref(),
+                is_playing,
+            );
+        } else if !same_view || ax_changed || *delegate.rows.borrow() != new_rows {
+            let selected = same_view.then(|| collect_selected_rows(&self.table_view));
+            *delegate.rows.borrow_mut() = new_rows;
+            self.table_view.reloadData();
+            if let Some(selected) = selected {
+                let count = self.table_view.numberOfRows() as usize;
+                let valid = selected
+                    .into_iter()
+                    .filter(|&idx| idx < count)
+                    .collect::<Vec<_>>();
+                self.table_view
+                    .selectRowIndexes_byExtendingSelection(&index_set(&valid), false);
+            } else {
+                unsafe { self.table_view.deselectAll(None) };
+                self.table_view.scrollRowToVisible(0);
             }
         }
 
         self.layout();
+        // Batch updates and restoring the scroll anchor can expose a temporary
+        // bottom row. Check continuation against the final viewport.
+        let check_bounds = {
+            let mut hook = cont_hook.borrow_mut();
+            hook.updating_table = false;
+            std::mem::take(&mut hook.bounds_changed_during_update)
+        };
+        if check_bounds && let Some(cb) = self.observer.ivars().on_bounds_changed.borrow().as_ref()
+        {
+            cb();
+        }
+    }
+
+    fn render_playlist_rows(
+        &self,
+        entries: &[PlaylistEntry],
+        pid: &PlaylistId,
+        app: &App,
+        same_view: bool,
+        ax_changed: bool,
+        current: Option<&VideoId>,
+        playing: bool,
+    ) {
+        let tv = &self.table_view;
+        let delegate = self.table_delegate.ivars();
+        if !same_view {
+            delegate.rows.borrow_mut().clear();
+        }
+        let edits = structural_edits(&delegate.rows.borrow(), entries);
+        let structural = edits.structural();
+        let mut selection = HashSet::new();
+        let mut anchor = None;
+        if same_view && structural {
+            let rows = delegate.rows.borrow();
+            for idx in collect_selected_rows(tv) {
+                if let Some(item) = rows.get(idx).and_then(TrackRowModel::playlist_item_id) {
+                    selection.insert(item.clone());
+                }
+            }
+            let origin = self.scroll_view.contentView().bounds().origin;
+            let top = tv.rowAtPoint(origin);
+            if let Some(item) = usize::try_from(top)
+                .ok()
+                .and_then(|idx| rows.get(idx))
+                .and_then(TrackRowModel::playlist_item_id)
+            {
+                anchor = Some((item.clone(), origin.y - tv.rectOfRow(top).origin.y));
+            }
+            tv.clear_hover();
+        }
+        let edits = update_playlist_rows(
+            &mut delegate.rows.borrow_mut(),
+            entries,
+            app,
+            pid,
+            current,
+            playing,
+            edits,
+        );
+        if !same_view {
+            tv.reloadData();
+            unsafe { tv.deselectAll(None) };
+            tv.scrollRowToVisible(0);
+            return;
+        }
+
+        if structural {
+            tv.beginUpdates();
+            if !edits.removed.is_empty() {
+                tv.removeRowsAtIndexes_withAnimation(
+                    &index_set(&edits.removed),
+                    NSTableViewAnimationOptions::empty(),
+                );
+            }
+            if !edits.inserted.is_empty() {
+                tv.insertRowsAtIndexes_withAnimation(
+                    &index_set(&edits.inserted),
+                    NSTableViewAnimationOptions::empty(),
+                );
+            }
+            tv.endUpdates();
+            let selected = NSMutableIndexSet::indexSet();
+            for (idx, entry) in entries.iter().enumerate() {
+                if selection.contains(&entry.item_id) {
+                    selected.addIndex(idx);
+                }
+                if let Some((id, offset)) = &anchor
+                    && *id == entry.item_id
+                {
+                    tv.scrollPoint(NSPoint::new(
+                        0.0,
+                        tv.rectOfRow(idx as isize).origin.y + offset,
+                    ));
+                }
+            }
+            tv.selectRowIndexes_byExtendingSelection(&selected, false);
+        }
+        if ax_changed {
+            let all_rows = NSIndexSet::indexSetWithIndexesInRange(NSRange::new(0, entries.len()));
+            tv.reloadDataForRowIndexes_columnIndexes(&all_rows, &self.all_track_columns());
+        }
+        self.reload_changed_rows(&edits, ax_changed);
+        if structural {
+            tv.refresh_hover();
+        }
+    }
+
+    fn all_track_columns(&self) -> Retained<NSIndexSet> {
+        NSIndexSet::indexSetWithIndexesInRange(NSRange::new(
+            0,
+            self.table_view.numberOfColumns() as usize,
+        ))
+    }
+
+    fn reload_changed_rows(&self, edits: &RowEdits, all_reloaded: bool) {
+        let tv = &self.table_view;
+        if !all_reloaded && !edits.renumbered.is_empty() {
+            tv.reloadDataForRowIndexes_columnIndexes(
+                &index_set(&edits.renumbered),
+                &NSIndexSet::indexSetWithIndex(0),
+            );
+        }
+        if !edits.changed.is_empty() {
+            if !all_reloaded {
+                tv.reloadDataForRowIndexes_columnIndexes(
+                    &index_set(&edits.changed),
+                    &self.all_track_columns(),
+                );
+            }
+            let rows = self.table_delegate.ivars().rows.borrow();
+            for &idx in &edits.changed {
+                if let Some(rv) = tv.rowViewAtRow_makeIfNecessary(idx as isize, false)
+                    && let Some(view) = rv.downcast_ref::<TrackRowView>()
+                {
+                    view.bind(&rows[idx]);
+                }
+            }
+        }
     }
 
     fn set_search_header_widgets(&self, show: bool) {
@@ -2786,9 +2942,19 @@ impl MainPanel {
 
 #[derive(Default)]
 pub struct ContinuationHookState {
+    updating_table: bool,
+    bounds_changed_during_update: bool,
     pub eligible_is_search: Option<bool>,
     pub current_key: Option<String>,
     pub last_requested_key: Option<String>,
+}
+
+fn index_set(indexes: &[usize]) -> Retained<NSMutableIndexSet> {
+    let result = NSMutableIndexSet::indexSet();
+    for &idx in indexes {
+        result.addIndex(idx);
+    }
+    result
 }
 
 fn collect_selected_rows(tv: &NSTableView) -> Vec<usize> {

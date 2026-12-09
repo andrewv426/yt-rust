@@ -105,6 +105,14 @@ pub fn first_page_reads() -> usize {
     store().lock().expect("selftest fixture store poisoned").first_page_reads
 }
 
+pub fn swap_drive_duplicates() {
+    let mut guard = store().lock().expect("selftest fixture store poisoned");
+    let entries = guard.playlist_entries.get_mut(&PlaylistId("PL_DRIVE_001".into())).unwrap();
+    entries.swap(0, 1);
+    entries[0].position = 1;
+    entries[1].position = 2;
+}
+
 fn playable_test_songs() -> Vec<Song> {
     vec![
         Song {
