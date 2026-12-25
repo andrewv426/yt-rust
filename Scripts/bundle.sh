@@ -134,7 +134,13 @@ for entry in "$root/resources/"*; do
   ditto "$entry" "$stage_app/Contents/Resources/$base"
 done
 
-codesign --force --sign "${YTRUST_CODESIGN_IDENTITY:--}" --timestamp=none "$stage_app"
+# an ad-hoc signature changes with every build, so Keychain asks for the password again after each one
+identity=${YTRUST_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Apple Development: / && !seen++ { print $2 }')}
+if [[ -z $identity ]]; then
+  echo "No Apple Development certificate found. Signing ad hoc, so Keychain will ask for access after each rebuild." >&2
+  identity=-
+fi
+codesign --force --sign "$identity" --timestamp=none "$stage_app"
 codesign --verify --strict --deep "$stage_app"
 
 # Both renames stay on the destination filesystem. All copying and signing is complete.

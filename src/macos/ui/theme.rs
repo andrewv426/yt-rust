@@ -618,6 +618,24 @@ define_class!(
             }
         }
 
+        // A focused button would otherwise take Space for itself and skip the Play/Pause menu item.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &objc2_app_kit::NSEvent) {
+            let is_space = event
+                .charactersIgnoringModifiers()
+                .is_some_and(|c| c.to_string() == " ");
+            if is_space {
+                let mtm = MainThreadMarker::from(self);
+                let handled = objc2_app_kit::NSApplication::sharedApplication(mtm)
+                    .mainMenu()
+                    .is_some_and(|menu| menu.performKeyEquivalent(event));
+                if handled {
+                    return;
+                }
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
