@@ -122,17 +122,18 @@ impl Queue {
         &self.history
     }
 
-    pub fn is_played(&self, id: EntryId) -> bool {
-        if self.current == Some(id) {
-            return false;
-        }
-        if self.shuffle {
-            return self.shuffle_played.contains(&id);
-        }
-        match (self.current_index(), self.index_of(id)) {
-            (Some(cur_idx), Some(idx)) => idx < cur_idx,
-            _ => false,
-        }
+    pub fn entries_with_played(&self) -> impl Iterator<Item = (&QueueEntry, bool)> {
+        let cur_idx = self.current_index();
+        self.entries.iter().enumerate().map(move |(idx, entry)| {
+            let played = if self.current == Some(entry.id) {
+                false
+            } else if self.shuffle {
+                self.shuffle_played.contains(&entry.id)
+            } else {
+                cur_idx.is_some_and(|cur| idx < cur)
+            };
+            (entry, played)
+        })
     }
 
     pub fn can_previous(&self) -> bool {
@@ -822,5 +823,46 @@ mod tests {
             visited.iter().copied().collect::<HashSet<_>>(),
             [ids[0], ids[1], ids[3]].into_iter().collect()
         );
+    }
+
+    #[test]
+    fn entries_with_played_ordered_marks_entries_before_current() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")]);
+        let flags = |q: &Queue| q.entries_with_played().map(|(_, p)| p).collect::<Vec<_>>();
+
+        assert_eq!(flags(&queue), vec![false, false, false, false]);
+        queue.select(ids[2]);
+        assert_eq!(flags(&queue), vec![true, true, false, false]);
+        queue.select(ids[3]);
+        assert_eq!(flags(&queue), vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn entries_with_played_shuffled_uses_shuffle_played_excluding_current() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")]);
+        let flags = |q: &Queue| q.entries_with_played().map(|(_, p)| p).collect::<Vec<_>>();
+
+        queue.set_shuffle(true);
+        assert_eq!(flags(&queue), vec![false, false, false, false]);
+        queue.select(ids[2]);
+        assert_eq!(flags(&queue), vec![true, false, false, false]);
+        queue.select(ids[3]);
+        assert_eq!(flags(&queue), vec![true, false, true, false]);
+        queue.previous();
+        assert_eq!(flags(&queue), vec![true, false, false, true]);
+    }
+
+    #[test]
+    fn entries_with_played_with_no_current_is_empty() {
+        let mut queue = Queue::new();
+        assert_eq!(queue.current_id(), None);
+        assert_eq!(queue.entries_with_played().count(), 0);
+
+        queue.add([song("a", "A"), song("b", "B")]);
+        queue.clear();
+        assert_eq!(queue.current_id(), None);
+        assert_eq!(queue.entries_with_played().count(), 0);
     }
 }

@@ -148,6 +148,23 @@ fn constrain_split_max(split_view: &NSSplitView, proposed: f64, divider_index: i
     }
 }
 
+fn progress_key(position_secs: f64, duration_secs: Option<f64>) -> (u64, Option<f64>) {
+    let second = if !position_secs.is_finite() || position_secs < 0.0 {
+        0
+    } else {
+        position_secs.floor() as u64
+    };
+    (second, duration_secs)
+}
+
+fn progress_changed(
+    last: Option<(u64, Option<f64>)>,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+) -> bool {
+    last != Some(progress_key(position_secs, duration_secs))
+}
+
 const PREF_LIB_WIDTH: &str = "yt-rust.libraryWidth";
 const PREF_LIB_COLLAPSED: &str = "yt-rust.libraryCollapsed";
 const PREF_PLAYER_WIDTH: &str = "yt-rust.playerWidth";
@@ -561,7 +578,6 @@ struct AppSnapshotForUi {
     writable_playlists: Vec<(PlaylistId, String)>,
     pending_playlists: HashMap<PlaylistId, (String, bool)>, // title, was_removing
     last_account_gen: u64,
-    last_app: Option<App>,
 }
 
 struct MenuHandles {
@@ -600,6 +616,7 @@ pub struct Ui {
     remove_modal: Rc<RefCell<Option<RemoveConfirmState>>>,
     local_modal: Rc<RefCell<LocalModalState>>,
     snapshot: Rc<RefCell<AppSnapshotForUi>>,
+    last_progress: Cell<Option<(u64, Option<f64>)>>,
     menus: MenuHandles,
 }
 
@@ -607,6 +624,7 @@ impl Ui {
     pub fn new(
         mtm: MainThreadMarker,
         send: Rc<dyn Fn(Message)>,
+        app: Rc<RefCell<App>>,
     ) -> Self {
         let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
         if let Some(ref d) = dark {
@@ -714,15 +732,13 @@ impl Ui {
 
         let on_request_remove: Rc<dyn Fn(RemoveConfirmState)> = {
             let rem_ref = remove_modal.clone();
-            let snap_ref = snapshot.clone();
+            let app_ref = app.clone();
             let mh_holder = modal_host_holder.clone();
             let loc_ref = local_modal.clone();
             Rc::new(move |state| {
                 *rem_ref.borrow_mut() = Some(state.clone());
-                if let (Some(mh), Some(app)) =
-                    (mh_holder.borrow().as_ref(), snap_ref.borrow().last_app.as_ref())
-                {
-                    mh.render(app, Some(&state), *loc_ref.borrow());
+                if let Some(mh) = mh_holder.borrow().as_ref() {
+                    mh.render(&app_ref.borrow(), Some(&state), *loc_ref.borrow());
                 }
             })
         };
@@ -730,14 +746,12 @@ impl Ui {
         let on_request_disconnect: Rc<dyn Fn()> = {
             let loc_ref = local_modal.clone();
             let rem_ref = remove_modal.clone();
-            let snap_ref = snapshot.clone();
+            let app_ref = app.clone();
             let mh_holder = modal_host_holder.clone();
             Rc::new(move || {
                 *loc_ref.borrow_mut() = LocalModalState::Disconnect;
-                if let (Some(mh), Some(app)) =
-                    (mh_holder.borrow().as_ref(), snap_ref.borrow().last_app.as_ref())
-                {
-                    mh.render(app, rem_ref.borrow().as_ref(), LocalModalState::Disconnect);
+                if let Some(mh) = mh_holder.borrow().as_ref() {
+                    mh.render(&app_ref.borrow(), rem_ref.borrow().as_ref(), LocalModalState::Disconnect);
                 }
             })
         };
@@ -745,15 +759,13 @@ impl Ui {
         let on_close_local: Rc<dyn Fn()> = {
             let rem_ref = remove_modal.clone();
             let loc_ref = local_modal.clone();
-            let snap_ref = snapshot.clone();
+            let app_ref = app.clone();
             let mh_holder = modal_host_holder.clone();
             Rc::new(move || {
                 *rem_ref.borrow_mut() = None;
                 *loc_ref.borrow_mut() = LocalModalState::None;
-                if let (Some(mh), Some(app)) =
-                    (mh_holder.borrow().as_ref(), snap_ref.borrow().last_app.as_ref())
-                {
-                    mh.render(app, None, LocalModalState::None);
+                if let Some(mh) = mh_holder.borrow().as_ref() {
+                    mh.render(&app_ref.borrow(), None, LocalModalState::None);
                 }
             })
         };
@@ -788,14 +800,14 @@ impl Ui {
 
         let on_add_to_playlist: Rc<dyn Fn(Vec<Song>, &NSView)> = {
             let pop = popover.clone();
-            let snap = snapshot.clone();
+            let app_ref = app.clone();
             Rc::new(move |songs, anchor| {
-                let playlists: Vec<crate::app::PlaylistSummary> = snap
+                let playlists: Vec<crate::app::PlaylistSummary> = app_ref
                     .borrow()
-                    .last_app
-                    .as_ref()
-                    .map(|a| a.writable_playlists().into_iter().cloned().collect())
-                    .unwrap_or_default();
+                    .writable_playlists()
+                    .into_iter()
+                    .cloned()
+                    .collect();
                 let edge = if anchor
                     .accessibilityIdentifier()
                     .is_some_and(|s| s.to_string() == "bar.add")
@@ -892,10 +904,17 @@ impl Ui {
             remove_modal,
             local_modal,
             snapshot,
+            last_progress: Cell::new(None),
             menus,
         };
 
-        ui.wire_layout_and_callbacks(split_relayout_holder, on_toggle_collapse, on_request_disconnect, on_toast);
+        ui.wire_layout_and_callbacks(
+            app,
+            split_relayout_holder,
+            on_toggle_collapse,
+            on_request_disconnect,
+            on_toast,
+        );
         ui.setup_tab_order();
         ui.layout_all();
         ui
@@ -903,6 +922,7 @@ impl Ui {
 
     fn wire_layout_and_callbacks(
         &self,
+        app: Rc<RefCell<App>>,
         split_relayout_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
         on_toggle_collapse: Rc<dyn Fn()>,
         on_request_disconnect: Rc<dyn Fn()>,
@@ -1074,7 +1094,7 @@ impl Ui {
 
         // Accessibility display options observer (Increase Contrast / Reduce Motion)
         {
-            let snap = self.snapshot.clone();
+            let app_ref = app.clone();
             let lib_a = self.library.clone();
             let mp_a = self.main_panel.clone();
             let np_a = self.now_playing.clone();
@@ -1082,12 +1102,11 @@ impl Ui {
             let ch_a = self.cont_hook.clone();
             *self.coordinator.ivars().on_appearance_changed.borrow_mut() =
                 Some(Box::new(move || {
-                    if let Some(app) = snap.borrow().last_app.as_ref() {
-                        lib_a.render(app);
-                        mp_a.render(app, &ch_a);
-                        np_a.render(app);
-                        pb_a.render(app);
-                    }
+                    let app = app_ref.borrow();
+                    lib_a.render(&app);
+                    mp_a.render(&app, &ch_a);
+                    np_a.render(&app);
+                    pb_a.render(&app);
                 }));
             unsafe {
                 NSWorkspace::sharedWorkspace()
@@ -1200,7 +1219,7 @@ impl Ui {
             let mp4 = mp_s.clone();
             let rem_ref = self.remove_modal.clone();
             let loc_ref = self.local_modal.clone();
-            let snap4 = self.snapshot.clone();
+            let app_ref = app;
             let mh4 = self.modal_host.clone();
             *self.coordinator.ivars().on_song_remove_playlist.borrow_mut() =
                 Some(Box::new(move || {
@@ -1214,9 +1233,7 @@ impl Ui {
                             first_song_title,
                         };
                         *rem_ref.borrow_mut() = Some(st.clone());
-                        if let Some(app) = snap4.borrow().last_app.as_ref() {
-                            mh4.render(app, Some(&st), *loc_ref.borrow());
-                        }
+                        mh4.render(&app_ref.borrow(), Some(&st), *loc_ref.borrow());
                     }
                 }));
 
@@ -1508,10 +1525,17 @@ impl Ui {
     }
 
     pub(super) fn render_progress(&self, app: &App) {
-        if let Some(last) = &mut self.snapshot.borrow_mut().last_app {
-            last.player.position_secs = app.player.position_secs;
-            last.player.duration_secs = app.player.duration_secs;
+        if !progress_changed(
+            self.last_progress.get(),
+            app.player.position_secs,
+            app.player.duration_secs,
+        ) {
+            return;
         }
+        self.last_progress.set(Some(progress_key(
+            app.player.position_secs,
+            app.player.duration_secs,
+        )));
         self.player_bar.render(app);
         self.now_playing_center.update(app);
     }
@@ -1592,7 +1616,6 @@ impl Ui {
                 .into_iter()
                 .map(|p| (p.id.clone(), p.title.clone()))
                 .collect();
-            s.last_app = Some(app.clone());
         }
 
         if player_vis_changed {
@@ -1607,6 +1630,10 @@ impl Ui {
         self.library.render(app);
         self.main_panel.render(app, &self.cont_hook);
         self.now_playing.render(app);
+        self.last_progress.set(Some(progress_key(
+            app.player.position_secs,
+            app.player.duration_secs,
+        )));
         self.player_bar.render(app);
         self.now_playing_center.update(app);
         if self.remove_modal.borrow().as_ref().is_some_and(|remove|
@@ -2226,5 +2253,19 @@ mod tests {
         assert_eq!(lw, 72.0);
         assert_eq!(pw, 0.0);
         assert_eq!(mw, split_w - 8.0 - 72.0);
+    }
+
+    #[test]
+    fn progress_changed_tracks_whole_second_and_duration() {
+        let prev = Some(progress_key(10.1, Some(180.0)));
+        assert!(progress_changed(None, 10.1, Some(180.0)));
+        assert!(!progress_changed(prev, 10.8, Some(180.0)));
+        assert!(progress_changed(prev, 11.0, Some(180.0)));
+        assert!(progress_changed(prev, 9.9, Some(180.0)));
+        assert!(progress_changed(prev, 10.5, Some(200.0)));
+        assert!(progress_changed(prev, 10.5, Some(180.5)));
+
+        let no_dur = Some(progress_key(10.1, None));
+        assert!(progress_changed(no_dur, 10.5, Some(180.0)));
     }
 }
