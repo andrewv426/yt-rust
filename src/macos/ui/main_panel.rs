@@ -657,7 +657,7 @@ impl TrackTableDelegate {
                     let send = self.ivars().send.clone();
                     cell.ivars()
                         .play_btn
-                        .set_on_click(move || send(Message::PlayNow(vec![song.clone()])));
+                        .set_on_click(move || send(Message::PlayFromRow(row_idx)));
                 } else {
                     cell.ivars().play_btn.set_symbol("play.fill", 12.0, "Unavailable");
                     cell.ivars().play_btn.set_on_click(|| {});
@@ -1501,6 +1501,13 @@ impl MainPanel {
                     selected_rows.push(clicked as usize);
                 }
                 if selected_rows.is_empty() {
+                    return;
+                }
+                // A single playable row plays the whole visible list from there.
+                if let &[idx] = selected_rows.as_slice()
+                    && rows.get(idx).is_some_and(|m| m.song().is_some())
+                {
+                    send_act(Message::PlayFromRow(idx));
                     return;
                 }
                 let songs: Vec<Song> = selected_rows

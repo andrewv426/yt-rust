@@ -203,6 +203,30 @@ impl Queue {
         Some(first_id)
     }
 
+    /// Replaces the whole queue with `songs` and makes `songs[start]` current.
+    /// History and shuffle bookkeeping reset; shuffle and repeat flags stay as they are.
+    pub fn replace_all(
+        &mut self,
+        songs: impl IntoIterator<Item = Song>,
+        start: usize,
+    ) -> Option<EntryId> {
+        let new_entries = self.allocate_entries(songs);
+        if new_entries.is_empty() {
+            return None;
+        }
+        let start_id = new_entries[start.min(new_entries.len() - 1)].id;
+
+        self.entries = new_entries;
+        self.current = Some(start_id);
+        self.history.clear();
+        self.requested_next.clear();
+        self.shuffle_played.clear();
+        if self.shuffle {
+            self.shuffle_played.insert(start_id);
+        }
+        Some(start_id)
+    }
+
     /// Inserts new entries right after the current entry without interrupting playback.
     /// If the queue was empty, the first inserted entry becomes current.
     pub fn play_next(&mut self, songs: impl IntoIterator<Item = Song>) -> Vec<EntryId> {
@@ -688,5 +712,80 @@ mod tests {
         assert_ne!(new_ids[0], ids[1]);
         assert_ne!(new_ids[0], ids[2]);
         assert_eq!(queue.current_id(), Some(new_ids[0]));
+    }
+
+    #[test]
+    fn replace_all_starts_at_index_and_drops_history_but_keeps_flags() {
+        let mut queue = Queue::new();
+        let old = queue.add([song("v1", "One"), song("v2", "Two")]);
+        queue.select(old[1]);
+        queue.set_repeat(RepeatMode::All);
+        assert!(queue.can_previous());
+
+        let start = queue
+            .replace_all([song("a", "A"), song("b", "B"), song("c", "C")], 1)
+            .unwrap();
+        assert_eq!(queue.current_id(), Some(start));
+        assert_eq!(queue.current_entry().unwrap().song.title, "B");
+        assert_eq!(queue.entries().len(), 3);
+        assert!(queue.history().is_empty());
+        assert!(!queue.can_previous());
+        assert!(queue.entries().iter().all(|e| !old.contains(&e.id)));
+        assert_eq!(queue.repeat(), RepeatMode::All);
+        assert!(!queue.shuffle());
+    }
+
+    #[test]
+    fn replace_all_rejects_empty_and_clamps_start() {
+        let mut queue = Queue::new();
+        queue.add([song("v1", "One"), song("v2", "Two")]);
+        let before = queue.clone();
+        assert_eq!(queue.replace_all(Vec::new(), 0), None);
+        assert_eq!(queue, before);
+
+        queue.replace_all([song("a", "A"), song("b", "B")], 99).unwrap();
+        assert_eq!(queue.current_entry().unwrap().song.title, "B");
+    }
+
+    #[test]
+    fn replace_all_then_next_walks_forward_from_the_start_row() {
+        let mut queue = Queue::new();
+        queue
+            .replace_all(
+                [song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")],
+                1,
+            )
+            .unwrap();
+        let ids: Vec<EntryId> = queue.entries().iter().map(|e| e.id).collect();
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(ids[2]));
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(ids[3]));
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), None);
+        assert_eq!(queue.previous(), Some(ids[2]));
+    }
+
+    #[test]
+    fn replace_all_in_shuffle_marks_start_played_and_never_picks_it_again() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut queue = Queue::new();
+        queue.set_shuffle(true);
+        let start = queue
+            .replace_all(
+                [song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")],
+                2,
+            )
+            .unwrap();
+        assert_eq!(queue.current_id(), Some(start));
+        let ids: Vec<EntryId> = queue.entries().iter().map(|e| e.id).collect();
+
+        let mut visited = Vec::new();
+        while let Some(next) = queue.advance_with_rng(AdvanceCause::ExplicitNext, &mut rng) {
+            visited.push(next);
+        }
+        assert_eq!(visited.len(), 3);
+        assert!(!visited.contains(&start));
+        assert_eq!(
+            visited.iter().copied().collect::<HashSet<_>>(),
+            [ids[0], ids[1], ids[3]].into_iter().collect()
+        );
     }
 }

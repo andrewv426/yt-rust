@@ -423,6 +423,8 @@ pub enum Message {
     // Queue & song actions
     PlayPlaylist,
     PlayNow(Vec<Song>),
+    /// Row index in the visible Search results or Playlist entries.
+    PlayFromRow(usize),
     PlayNext(Vec<Song>),
     AddToQueue(Vec<Song>),
     PlayQueueEntry(EntryId),
@@ -650,7 +652,7 @@ impl App {
     }
 
     pub fn can_previous(&self) -> bool {
-        self.queue.can_previous()
+        self.queue.current_id().is_some()
     }
 
     pub fn can_next(&self) -> bool {
@@ -1479,6 +1481,43 @@ impl App {
                 self.load_and_play_entry(entry_id, &mut effects);
             }
 
+            Message::PlayFromRow(row) => {
+                self.playlist_playback = None;
+                let (songs, start) = match &self.sidebar_selection {
+                    SidebarSelection::Search => {
+                        let SearchState::Loaded { results, .. } = &self.search else {
+                            return effects;
+                        };
+                        if row >= results.len() {
+                            return effects;
+                        }
+                        (results.clone(), row)
+                    }
+                    SidebarSelection::Playlist(_) => {
+                        let Some(PlaylistContentState::Loaded { entries, .. }) = &self.playlist_content
+                        else {
+                            return effects;
+                        };
+                        let Some(entry) = entries.get(row) else {
+                            return effects;
+                        };
+                        if !matches!(entry.kind, PlaylistItemKind::Playable(_)) {
+                            return effects;
+                        }
+                        let start = entries[..row]
+                            .iter()
+                            .filter(|e| matches!(e.kind, PlaylistItemKind::Playable(_)))
+                            .count();
+                        (playable_songs(entries), start)
+                    }
+                };
+                let Some(entry_id) = self.queue.replace_all(songs, start) else {
+                    return effects;
+                };
+                self.ensure_player_column_visible(&mut effects);
+                self.load_and_play_entry(entry_id, &mut effects);
+            }
+
             Message::PlayNext(songs) => {
                 let was_empty = self.queue.is_empty();
                 let added = self.queue.play_next(songs);
@@ -1612,6 +1651,11 @@ impl App {
             }
 
             Message::Previous => {
+                // Like Spotify: a few seconds in, Previous restarts the track instead of going back.
+                let restart = self.player.position_secs > 3.0 || self.queue.history().is_empty();
+                if restart && self.queue.current_id().is_some() {
+                    return self.update(Message::SeekTo(0.0));
+                }
                 if let Some(prev_id) = self.queue.previous() {
                     self.ensure_player_column_visible(&mut effects);
                     self.load_and_play_entry(prev_id, &mut effects);
@@ -2117,6 +2161,95 @@ mod tests {
             item_count: Some(1),
             writable,
         }
+    }
+
+    #[test]
+    fn play_from_search_row_queues_all_results_and_starts_at_the_row() {
+        let mut app = App::default();
+        app.search = SearchState::Loaded {
+            query: "q".into(),
+            results: vec![song("v1", "One"), song("v2", "Two"), song("v3", "Three")],
+            next_page_token: None,
+            continuation: ContinuationState::Idle,
+        };
+
+        let eff = app.update(Message::PlayFromRow(1));
+        assert_eq!(app.queue.entries().len(), 3);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "Two");
+        assert!(matches!(eff[0], Effect::SetPlayerColumnVisible(true)));
+        assert!(eff.iter().any(|e| matches!(e, Effect::LoadVideo { autoplay: true, .. })));
+        assert!(app.queue.can_next());
+        assert!(app.can_previous());
+
+        assert!(app.update(Message::PlayFromRow(9)).is_empty());
+        assert_eq!(app.queue.entries().len(), 3);
+    }
+
+    #[test]
+    fn play_from_playlist_row_skips_unavailable_entries_when_picking_the_start() {
+        let mut app = App::default();
+        let playlist_id = PlaylistId("pl".into());
+        app.sidebar_selection = SidebarSelection::Playlist(playlist_id);
+        app.playlist_content = Some(PlaylistContentState::Loaded {
+            entries: vec![
+                playlist_entry("i1", "a", 1),
+                PlaylistEntry {
+                    item_id: PlaylistItemId("i2".into()),
+                    position: 2,
+                    kind: PlaylistItemKind::Unavailable {
+                        title: "Gone".into(),
+                        reason: UnavailableReason::Deleted,
+                        video_id: None,
+                    },
+                },
+                playlist_entry("i3", "c", 3),
+                playlist_entry("i4", "d", 4),
+            ],
+            next_page_token: None,
+            continuation: ContinuationState::Idle,
+        });
+
+        // Unavailable row is not playable, so nothing changes.
+        assert!(app.update(Message::PlayFromRow(1)).is_empty());
+        assert!(app.queue.is_empty());
+
+        app.update(Message::PlayFromRow(2));
+        assert_eq!(
+            app.queue.entries().iter().map(|e| e.song.video_id.0.as_str()).collect::<Vec<_>>(),
+            ["a", "c", "d"],
+        );
+        assert_eq!(app.queue.current_entry().unwrap().song.video_id.0, "c");
+    }
+
+    #[test]
+    fn previous_restarts_past_three_seconds_and_seeks_without_reloading() {
+        let mut app = App::default();
+        app.update(Message::PlayNow(vec![song("v1", "One"), song("v2", "Two")]));
+        app.update(Message::Next);
+        app.player.position_secs = 10.0;
+
+        let eff = app.update(Message::Previous);
+        assert_eq!(eff, vec![Effect::SeekPlayer { secs: 0.0 }]);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "Two");
+        assert_eq!(app.player.position_secs, 0.0);
+    }
+
+    #[test]
+    fn previous_within_three_seconds_goes_back_and_restarts_with_no_history() {
+        let mut app = App::default();
+        app.update(Message::PlayNow(vec![song("v1", "One"), song("v2", "Two")]));
+        app.update(Message::Next);
+        app.player.position_secs = 1.0;
+
+        let eff = app.update(Message::Previous);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "One");
+        assert!(eff.iter().any(|e| matches!(e, Effect::LoadVideo { .. })));
+
+        // Nothing to go back to, so Previous just restarts the first track.
+        app.player.position_secs = 0.5;
+        let eff = app.update(Message::Previous);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "One");
+        assert_eq!(eff, vec![Effect::SeekPlayer { secs: 0.0 }]);
     }
 
     fn playlist_entry(item_id: &str, video_id: &str, position: usize) -> PlaylistEntry {
