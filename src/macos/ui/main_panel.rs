@@ -9,7 +9,8 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath, NSButton,
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSFocusRingType, NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu,
+    NSEventModifierFlags, NSFocusRingType, NSFontWeightRegular,
+    NSImageView, NSLineBreakMode, NSMenu,
     NSMenuItem, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
     NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
@@ -35,7 +36,6 @@ use super::home::HomeView;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
-    color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border,
     color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
@@ -1820,6 +1820,219 @@ define_class!(
     }
 );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkeletonKind {
+    Home,
+    Tracks,
+}
+
+const SKELETON_WIDTHS: [f64; 10] = [0.46, 0.62, 0.38, 0.55, 0.70, 0.42, 0.58, 0.50, 0.64, 0.40];
+const HOME_TWO_COL_MIN_W: f64 = 720.0;
+const HOME_COL_GAP: f64 = 40.0;
+const HOME_HEADER_H: f64 = 32.0;
+const HOME_HEADER_GAP: f64 = 4.0;
+const HOME_ROW_H: f64 = 52.0;
+const HOME_ART_SZ: f64 = 40.0;
+const HOME_ROW_GAP: f64 = 12.0;
+
+pub struct SkeletonViewIvars {
+    kind: Cell<SkeletonKind>,
+    left_heading: Retained<NSTextField>,
+    right_heading: Retained<NSTextField>,
+}
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SkeletonViewIvars]
+    pub struct SkeletonView;
+
+    impl SkeletonView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            match self.ivars().kind.get() {
+                SkeletonKind::Home => {
+                    let two_col = w >= HOME_TWO_COL_MIN_W;
+                    let inner_w = (w - MAIN_PAD_X * 2.0).max(160.0);
+                    let col_w = if two_col {
+                        (inner_w - HOME_COL_GAP) * 0.5
+                    } else {
+                        inner_w
+                    };
+                    let start_y = HEADER_TOP_PAD + HOME_HEADER_H + HOME_HEADER_GAP;
+                    let count = (((h - start_y) / HOME_ROW_H).floor() as usize).clamp(1, 10);
+                    color_row_selected().setFill();
+                    let cols = if two_col { 2 } else { 1 };
+                    for c in 0..cols {
+                        let cx = MAIN_PAD_X + (c as f64) * (col_w + HOME_COL_GAP);
+                        for i in 0..count {
+                            let ry = start_y + (i as f64) * HOME_ROW_H;
+                            fill_rounded(cx, ry + 6.0, HOME_ART_SZ, HOME_ART_SZ, 3.0);
+                            let tx = cx + HOME_ART_SZ + HOME_ROW_GAP;
+                            let dur_w = 26.0;
+                            let mid_w = (col_w - HOME_ART_SZ - HOME_ROW_GAP * 2.0 - dur_w).max(40.0);
+                            let idx = i + c * 3;
+                            fill_rounded(
+                                tx,
+                                ry + 16.0,
+                                mid_w * SKELETON_WIDTHS[idx % SKELETON_WIDTHS.len()],
+                                9.0,
+                                3.0,
+                            );
+                            fill_rounded(
+                                tx,
+                                ry + 33.0,
+                                mid_w * SKELETON_WIDTHS[(idx + 3) % SKELETON_WIDTHS.len()] * 0.55,
+                                7.0,
+                                3.0,
+                            );
+                            fill_rounded(cx + col_w - dur_w, ry + 22.5, dur_w, 7.0, 3.0);
+                        }
+                    }
+                }
+                SkeletonKind::Tracks => {
+                    let hide_album = w <= 600.0;
+                    let scroll_x = (MAIN_PAD_X - TRACK_ROW_PAD_X).max(0.0);
+                    let scroll_w = (w - scroll_x * 2.0).max(200.0);
+                    let (title_w, artist_w, album_w) =
+                        track_flex_column_widths(scroll_w, hide_album);
+                    color_divider().setFill();
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(scroll_x, COL_HEADER_H - 1.0),
+                        NSSize::new(scroll_w, 1.0),
+                    ));
+                    let start_y = COL_HEADER_H + COL_HEADER_BOTTOM_GAP;
+                    let count = (((h - start_y) / TRACK_ROW_H).floor() as usize).clamp(1, 14);
+                    let title_x = scroll_x + TRACK_COL_INDEX_W + TRACK_ART_SZ + TRACK_GAP;
+                    let artist_x = scroll_x + TRACK_COL_INDEX_W + title_w;
+                    let album_x = artist_x + artist_w;
+                    let title_max = (title_w - TRACK_ART_SZ - TRACK_GAP * 2.0).max(20.0);
+                    let artist_max = (artist_w - TRACK_GAP).max(20.0);
+                    let album_max = (album_w - TRACK_GAP).max(20.0);
+                    let dur_w = 26.0;
+                    color_row_selected().setFill();
+                    for i in 0..count {
+                        let ry = start_y + (i as f64) * TRACK_ROW_H;
+                        fill_rounded(
+                            scroll_x + TRACK_COL_INDEX_W,
+                            ry + 6.0,
+                            TRACK_ART_SZ,
+                            TRACK_ART_SZ,
+                            3.0,
+                        );
+                        fill_rounded(
+                            title_x,
+                            ry + 15.5,
+                            title_max * SKELETON_WIDTHS[i % SKELETON_WIDTHS.len()],
+                            9.0,
+                            3.0,
+                        );
+                        fill_rounded(
+                            artist_x,
+                            ry + 15.5,
+                            artist_max * SKELETON_WIDTHS[(i + 2) % SKELETON_WIDTHS.len()],
+                            9.0,
+                            3.0,
+                        );
+                        if !hide_album {
+                            fill_rounded(
+                                album_x,
+                                ry + 15.5,
+                                album_max * SKELETON_WIDTHS[(i + 4) % SKELETON_WIDTHS.len()],
+                                9.0,
+                                3.0,
+                            );
+                        }
+                        fill_rounded(
+                            scroll_x + scroll_w - TRACK_ROW_PAD_X - dur_w,
+                            ry + 16.5,
+                            dur_w,
+                            7.0,
+                            3.0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+);
+
+impl SkeletonView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let left_heading = make_label(mtm, "Quick picks", &font_semibold(15.0), &color_text());
+        let right_heading = make_label(mtm, "Trending", &font_semibold(15.0), &color_text());
+        let this = Self::alloc(mtm).set_ivars(SkeletonViewIvars {
+            kind: Cell::new(SkeletonKind::Home),
+            left_heading: left_heading.clone(),
+            right_heading: right_heading.clone(),
+        });
+        let view: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::ZERO]
+        };
+        view.setAccessibilityIdentifier(Some(ns_string!("content.loading")));
+        view.setAccessibilityElement(true);
+        view.setHidden(true);
+        view.addSubview(&left_heading);
+        view.addSubview(&right_heading);
+        view
+    }
+
+    fn configure(&self, kind: SkeletonKind, label: &str) {
+        self.ivars().kind.set(kind);
+        self.setAccessibilityLabel(Some(&NSString::from_str(label)));
+        self.layout_headings();
+        self.setNeedsDisplay(true);
+    }
+
+    fn layout_headings(&self) {
+        let w = self.bounds().size.width;
+        let show_home = self.ivars().kind.get() == SkeletonKind::Home;
+        let two_col = w >= HOME_TWO_COL_MIN_W;
+        let inner_w = (w - MAIN_PAD_X * 2.0).max(160.0);
+        let col_w = if two_col {
+            (inner_w - HOME_COL_GAP) * 0.5
+        } else {
+            inner_w
+        };
+        let hy = HEADER_TOP_PAD + ((HOME_HEADER_H - 19.0) * 0.5).round();
+        self.ivars().left_heading.setHidden(!show_home);
+        self.ivars().left_heading.setTextColor(Some(&color_text()));
+        self.ivars().left_heading.setFrame(NSRect::new(
+            NSPoint::new(MAIN_PAD_X, hy),
+            NSSize::new(col_w, 19.0),
+        ));
+        self.ivars().right_heading.setHidden(!show_home || !two_col);
+        self.ivars().right_heading.setTextColor(Some(&color_text()));
+        self.ivars().right_heading.setFrame(NSRect::new(
+            NSPoint::new(MAIN_PAD_X + col_w + HOME_COL_GAP, hy),
+            NSSize::new(col_w, 19.0),
+        ));
+    }
+}
+
+fn fill_rounded(x: f64, y: f64, w: f64, h: f64, r: f64) {
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)),
+        r,
+        r,
+    )
+    .fill();
+}
+
+type CbSlot<T> = Rc<RefCell<Option<Box<T>>>>;
+type StateAction<'a> = (&'a str, ButtonStyle, Box<dyn Fn()>);
+
 pub struct MainPanel {
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
@@ -1827,6 +2040,8 @@ pub struct MainPanel {
     home: HomeView,
     // Banner
     banner_view: Retained<SurfaceView>,
+    banner_top_line: Retained<SurfaceView>,
+    banner_bottom_line: Retained<SurfaceView>,
     banner_icon: Retained<NSImageView>,
     banner_label: Retained<NSTextField>,
     pub(super) banner_action_btn: Retained<ActionButton>,
@@ -1858,31 +2073,40 @@ pub struct MainPanel {
     table_delegate: Retained<TrackTableDelegate>,
     // Continuation footer
     footer_view: Retained<SurfaceView>,
-    footer_spinner: Retained<NSProgressIndicator>,
-    footer_error_label: Retained<NSTextField>,
+    footer_label: Retained<NSTextField>,
     pub(super) footer_retry_btn: Retained<ActionButton>,
-    // Centered state
+    // Loading skeleton and empty/error state
+    skeleton_view: Retained<SkeletonView>,
     state_view: Retained<SurfaceView>,
-    state_icon: Retained<NSImageView>,
-    state_spinner: Retained<NSProgressIndicator>,
     state_title: Retained<NSTextField>,
     state_subtitle: Retained<NSTextField>,
     pub(super) state_action_btn: Retained<ActionButton>,
-    // Spinner 250 ms delay
-    loading_since: Cell<Option<Instant>>,
+    // Loading 250 ms delay
+    loading_since: Rc<Cell<Option<Instant>>>,
+    loading_label: Rc<RefCell<String>>,
     spinner_timer: RefCell<Option<Retained<NSTimer>>>,
     // Menu target & observer
     menu_target: Retained<SongMenuTarget>,
     observer: Retained<MainPanelObserver>,
+    // Callbacks
+    on_focus_search: CbSlot<dyn Fn()>,
+    on_announce: CbSlot<dyn Fn(&str)>,
+    on_header_scrolled: CbSlot<dyn Fn(bool)>,
     // State tracking
     has_banner: Cell<bool>,
     has_banner_action: Cell<bool>,
-    is_playlist_mode: Cell<bool>,
+    banner_text: RefCell<String>,
+    banner_is_info: Cell<bool>,
+    is_playlist_mode: Rc<Cell<bool>>,
     show_table: Rc<Cell<bool>>,
+    is_loading: Cell<bool>,
     show_footer: Cell<bool>,
     footer_failed: Cell<bool>,
+    state_action_is_text: Cell<bool>,
+    header_scrolled: Rc<Cell<bool>>,
     header_block_h: Rc<Cell<f64>>,
     top_inset: Rc<Cell<f64>>,
+    last_announced_state: RefCell<Option<String>>,
     last_write_caps: Cell<(bool, bool)>,
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
@@ -1902,41 +2126,44 @@ impl MainPanel {
 
         // Banner
         let banner_view = SurfaceView::new(mtm);
-        banner_view.set_background(Some(color_inline_error_bg()));
-        banner_view.set_border(Some(color_inline_error_border()), 1.0);
-        banner_view.set_corner_radius(8.0);
+        banner_view.set_background(None);
+        banner_view.set_corner_radius(0.0);
         banner_view.setAccessibilityIdentifier(Some(ns_string!("banner")));
         banner_view.setHidden(true);
 
+        let banner_top_line = SurfaceView::new(mtm);
+        banner_top_line.set_background(Some(color_divider()));
+        let banner_bottom_line = SurfaceView::new(mtm);
+        banner_bottom_line.set_background(Some(color_divider()));
+
         let banner_icon = NSImageView::new(mtm);
         if let Some(img) = symbol_with_color(
-            "exclamationmark.triangle.fill",
-            16.0,
-            unsafe { NSFontWeightSemibold },
+            "exclamationmark.triangle",
+            14.0,
+            unsafe { NSFontWeightRegular },
             &color_text(),
         ) {
             banner_icon.setImage(Some(&img));
         }
         banner_icon.setAccessibilityElement(false);
 
-        let banner_label = make_wrapping_label(
-            mtm,
-            "",
-            &font_medium(13.0),
-            &color_text(),
-            NSTextAlignment::Left,
-        );
-        let banner_action_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
+        let banner_label = make_label(mtm, "", &font_regular(13.0), &color_text());
+        banner_label.setMaximumNumberOfLines(1);
+        banner_label.setUsesSingleLineMode(true);
+        let banner_action_btn = ActionButton::new(mtm, ButtonStyle::Text);
+        banner_action_btn.set_primary_text(true);
         banner_action_btn.setAccessibilityIdentifier(Some(ns_string!("banner.action")));
         banner_action_btn.setHidden(true);
 
         let banner_close_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        banner_close_btn.set_symbol("xmark", 13.0, "Dismiss");
+        banner_close_btn.set_symbol("xmark", 12.0, "Dismiss");
         {
             let send = send.clone();
             banner_close_btn.set_on_click(move || send(Message::DismissBanner));
         }
 
+        banner_view.addSubview(&banner_top_line);
+        banner_view.addSubview(&banner_bottom_line);
         banner_view.addSubview(&banner_icon);
         banner_view.addSubview(&banner_label);
         banner_view.addSubview(&banner_action_btn);
@@ -2307,51 +2534,47 @@ impl MainPanel {
         footer_view.setAccessibilityIdentifier(Some(ns_string!("content.footer")));
         footer_view.setHidden(true);
 
-        let footer_spinner = make_spinner(mtm, NSControlSize::Small);
-        let footer_error_label =
-            make_label(mtm, "Couldn’t load more.", &font_regular(13.0), &color_subdued());
-        footer_error_label.setHidden(true);
-        let footer_retry_btn = ActionButton::new(mtm, ButtonStyle::OutlinedPill);
-        footer_retry_btn.set_label_text("Try Again");
+        let footer_label =
+            make_label(mtm, "Couldn't load more.", &font_regular(13.0), &color_subdued());
+        footer_label.setMaximumNumberOfLines(1);
+        footer_label.setUsesSingleLineMode(true);
+        let footer_retry_btn = ActionButton::new(mtm, ButtonStyle::Text);
+        footer_retry_btn.set_primary_text(true);
+        footer_retry_btn.set_label_text("Try again");
         footer_retry_btn.setHidden(true);
 
-        footer_view.addSubview(&footer_spinner);
-        footer_view.addSubview(&footer_error_label);
+        footer_view.addSubview(&footer_label);
         footer_view.addSubview(&footer_retry_btn);
 
-        // Centered state view
+        // Loading skeleton and left-aligned empty/error state
+        let skeleton_view = SkeletonView::new(mtm);
+
         let state_view = SurfaceView::new(mtm);
         state_view.set_background(None);
         state_view.setAccessibilityIdentifier(Some(ns_string!("content.state")));
-
-        let state_icon = NSImageView::new(mtm);
-        state_icon.setAccessibilityElement(false);
-        let state_spinner = make_spinner(mtm, NSControlSize::Regular);
-        state_spinner.setHidden(true);
+        state_view.setHidden(true);
 
         let state_title = make_wrapping_label(
             mtm,
             "",
-            &font_semibold(22.0),
+            &font_semibold(15.0),
             &color_text(),
-            NSTextAlignment::Center,
+            NSTextAlignment::Left,
         );
         state_title.setAccessibilityIdentifier(Some(ns_string!("content.state.title")));
 
         let state_subtitle = make_wrapping_label(
             mtm,
             "",
-            &font_regular(14.0),
+            &font_regular(13.0),
             &color_subdued(),
-            NSTextAlignment::Center,
+            NSTextAlignment::Left,
         );
 
         let state_action_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         state_action_btn.setAccessibilityIdentifier(Some(ns_string!("content.state.action")));
         state_action_btn.setHidden(true);
 
-        state_view.addSubview(&state_icon);
-        state_view.addSubview(&state_spinner);
         state_view.addSubview(&state_title);
         state_view.addSubview(&state_subtitle);
         state_view.addSubview(&state_action_btn);
@@ -2382,6 +2605,7 @@ impl MainPanel {
         view.addSubview(&list_clip);
         view.addSubview(&footer_view);
         view.addSubview(&home.scroll);
+        view.addSubview(&skeleton_view);
         view.addSubview(&state_view);
 
         let observer: Retained<MainPanelObserver> = unsafe {
@@ -2409,6 +2633,8 @@ impl MainPanel {
             view,
             home,
             banner_view,
+            banner_top_line,
+            banner_bottom_line,
             banner_icon,
             banner_label,
             banner_action_btn,
@@ -2436,27 +2662,35 @@ impl MainPanel {
             table_view,
             table_delegate,
             footer_view,
-            footer_spinner,
-            footer_error_label,
+            footer_label,
             footer_retry_btn,
+            skeleton_view,
             state_view,
-            state_icon,
-            state_spinner,
             state_title,
             state_subtitle,
             state_action_btn,
-            loading_since: Cell::new(None),
+            loading_since: Rc::new(Cell::new(None)),
+            loading_label: Rc::new(RefCell::new(String::new())),
             spinner_timer: RefCell::new(None),
             menu_target,
             observer,
+            on_focus_search: Rc::new(RefCell::new(None)),
+            on_announce: Rc::new(RefCell::new(None)),
+            on_header_scrolled: Rc::new(RefCell::new(None)),
             has_banner: Cell::new(false),
             has_banner_action: Cell::new(false),
-            is_playlist_mode: Cell::new(false),
+            banner_text: RefCell::new(String::new()),
+            banner_is_info: Cell::new(false),
+            is_playlist_mode: Rc::new(Cell::new(false)),
             show_table: Rc::new(Cell::new(false)),
+            is_loading: Cell::new(false),
             show_footer: Cell::new(false),
             footer_failed: Cell::new(false),
+            state_action_is_text: Cell::new(false),
+            header_scrolled: Rc::new(Cell::new(false)),
             header_block_h: Rc::new(Cell::new(0.0)),
             top_inset: Rc::new(Cell::new(0.0)),
+            last_announced_state: RefCell::new(None),
             last_write_caps: Cell::new((true, false)),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
@@ -2467,6 +2701,32 @@ impl MainPanel {
         *self.table_delegate.ivars().on_row_add.borrow_mut() = Some(cb);
     }
 
+    pub fn set_on_focus_search(&self, cb: impl Fn() + 'static) {
+        *self.on_focus_search.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_on_announce(&self, cb: impl Fn(&str) + 'static) {
+        *self.on_announce.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_on_header_scrolled(&self, cb: impl Fn(bool) + 'static) {
+        *self.on_header_scrolled.borrow_mut() = Some(Box::new(cb));
+    }
+
+    fn set_header_scrolled(&self, scrolled: bool) {
+        if self.header_scrolled.replace(scrolled) != scrolled
+            && let Some(cb) = self.on_header_scrolled.borrow().as_ref()
+        {
+            cb(scrolled);
+        }
+    }
+
+    fn announce(&self, text: &str) {
+        if let Some(cb) = self.on_announce.borrow().as_ref() {
+            cb(text);
+        }
+    }
+
     pub fn install_scroll_continuation_hook(&self, shared: &Rc<RefCell<ContinuationHookState>>) {
         let sv_w = Weak::from_retained(&self.scroll_view);
         let tv_w = Weak::from_retained(&self.table_view);
@@ -2474,6 +2734,9 @@ impl MainPanel {
         let hdr_w = Weak::from_retained(&self.header_view);
         let col_hdr_w = Weak::from_retained(&self.col_header_view);
         let show_table_ref = self.show_table.clone();
+        let is_playlist_ref = self.is_playlist_mode.clone();
+        let header_scrolled_ref = self.header_scrolled.clone();
+        let on_header_scrolled_ref = self.on_header_scrolled.clone();
         let hdr_block_h_ref = self.header_block_h.clone();
         let top_inset_ref = self.top_inset.clone();
         let send = self.send.clone();
@@ -2486,14 +2749,20 @@ impl MainPanel {
                 && let (Some(clip), Some(hdr), Some(col_hdr)) =
                     (clip_w.load(), hdr_w.load(), col_hdr_w.load())
             {
-                position_scroll_headers(
+                let scrolled = position_scroll_headers(
                     &sv,
                     &clip,
                     &hdr,
                     &col_hdr,
+                    is_playlist_ref.get(),
                     hdr_block_h_ref.get(),
                     top_inset_ref.get(),
                 );
+                if header_scrolled_ref.replace(scrolled) != scrolled
+                    && let Some(cb) = on_header_scrolled_ref.borrow().as_ref()
+                {
+                    cb(scrolled);
+                }
             }
             let mut guard = st.borrow_mut();
             if guard.updating_table {
@@ -2522,11 +2791,23 @@ impl MainPanel {
             }
         }));
 
-        let sp_w = Weak::from_retained(&self.state_spinner);
+        let sk_w = Weak::from_retained(&self.skeleton_view);
+        let loading_since_ref = self.loading_since.clone();
+        let loading_label_ref = self.loading_label.clone();
+        let on_announce_ref = self.on_announce.clone();
         *self.observer.ivars().on_spinner_timer.borrow_mut() = Some(Box::new(move || {
-            if let Some(sp) = sp_w.load() {
-                sp.setHidden(false);
-                unsafe { sp.startAnimation(None) };
+            // guard against a stale timer firing after the page already finished loading
+            if loading_since_ref.get().is_none() {
+                return;
+            }
+            if let Some(sk) = sk_w.load() {
+                sk.setHidden(false);
+            }
+            let label = loading_label_ref.borrow();
+            if !label.is_empty()
+                && let Some(cb) = on_announce_ref.borrow().as_ref()
+            {
+                cb(&label);
             }
         }));
     }
@@ -2607,35 +2888,57 @@ impl MainPanel {
 
         // Banner
         if self.has_banner.get() {
-            y += 12.0;
-            let action_w = if self.has_banner_action.get() { 96.0 } else { 0.0 };
-            let text_w = (inner_w - 40.0 - 32.0 - action_w - 12.0).max(80.0);
-            let bsz = self.banner_label.sizeThatFits(NSSize::new(text_w, 100.0));
-            let text_h = bsz.height.ceil();
-            let bh = (text_h + 20.0).max(44.0);
+            let bh = 40.0;
+            let action_w = if self.has_banner_action.get() {
+                (self.banner_action_btn.fitting_width() + 12.0).max(48.0)
+            } else {
+                0.0
+            };
+            let close_sz = 28.0;
+            let icon_sz = 14.0;
+            let gap = 8.0;
+            let text_x = icon_sz + gap;
+            let trailing_w = close_sz + if self.has_banner_action.get() { action_w + 4.0 } else { 0.0 };
+            let text_w = (inner_w - text_x - gap - trailing_w).max(60.0);
+
             self.banner_view.setFrame(NSRect::new(
                 NSPoint::new(pad_x, y),
                 NSSize::new(inner_w, bh),
             ));
+            self.banner_top_line.setFrame(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(inner_w, 1.0),
+            ));
+            self.banner_bottom_line.setFrame(NSRect::new(
+                NSPoint::new(0.0, bh - 1.0),
+                NSSize::new(inner_w, 1.0),
+            ));
             self.banner_icon.setFrame(NSRect::new(
-                NSPoint::new(11.0, ((bh - 20.0) * 0.5).round()),
-                NSSize::new(20.0, 20.0),
+                NSPoint::new(0.0, ((bh - icon_sz) * 0.5).round()),
+                NSSize::new(icon_sz, icon_sz),
             ));
             self.banner_label.setFrame(NSRect::new(
-                NSPoint::new(38.0, ((bh - text_h) * 0.5).round()),
-                NSSize::new(text_w, text_h),
+                NSPoint::new(text_x, ((bh - 17.0) * 0.5).round()),
+                NSSize::new(text_w, 17.0),
             ));
+            let msg = self.banner_text.borrow();
+            let measured = self.banner_label.sizeThatFits(NSSize::new(10000.0, 24.0));
+            if measured.width > text_w {
+                self.banner_label.setToolTip(Some(&NSString::from_str(&msg)));
+            } else {
+                self.banner_label.setToolTip(None);
+            }
             if self.has_banner_action.get() {
                 self.banner_action_btn.setFrame(NSRect::new(
-                    NSPoint::new(inner_w - 36.0 - action_w, (bh - 28.0) * 0.5),
+                    NSPoint::new(inner_w - close_sz - 4.0 - action_w, (bh - 28.0) * 0.5),
                     NSSize::new(action_w, 28.0),
                 ));
             }
             self.banner_close_btn.setFrame(NSRect::new(
-                NSPoint::new(inner_w - 32.0, (bh - 26.0) * 0.5),
-                NSSize::new(26.0, 26.0),
+                NSPoint::new(inner_w - close_sz, (bh - close_sz) * 0.5),
+                NSSize::new(close_sz, close_sz),
             ));
-            y += bh + 10.0;
+            y += bh + 8.0;
         }
 
         // Header geometry (laid out inside list_clip so it scrolls with the table)
@@ -2715,9 +3018,9 @@ impl MainPanel {
             self.home.layout();
         }
 
-        // Table vs Centered State
+        // Table vs loading skeleton vs left-aligned state
         if self.show_table.get() {
-            let footer_h = if self.show_footer.get() { 44.0 } else { 0.0 };
+            let footer_h = if self.show_footer.get() { 48.0 } else { 0.0 };
             let clip_h = (h - y - footer_h).max(0.0);
             self.list_clip.setHidden(false);
             self.list_clip.setFrame(NSRect::new(
@@ -2783,14 +3086,16 @@ impl MainPanel {
                 NSPoint::new(0.0, COL_HEADER_H - 1.0),
                 NSSize::new(scroll_w, 1.0),
             ));
-            position_scroll_headers(
+            let scrolled = position_scroll_headers(
                 &self.scroll_view,
                 &self.list_clip,
                 &self.header_view,
                 &self.col_header_view,
+                self.is_playlist_mode.get(),
                 hdr_block_h,
                 new_inset,
             );
+            self.set_header_scrolled(scrolled);
             self.table_view.refresh_hover();
 
             if self.show_footer.get() {
@@ -2799,32 +3104,31 @@ impl MainPanel {
                     NSPoint::new(pad_x, fy),
                     NSSize::new(inner_w, footer_h),
                 ));
-                if self.footer_failed.get() {
-                    let lbl_w = self
-                        .footer_error_label
-                        .sizeThatFits(NSSize::new((inner_w - 110.0).max(80.0), 24.0))
-                        .width
-                        .ceil()
-                        .clamp(80.0, (inner_w - 110.0).max(80.0));
-                    let btn_w = 90.0;
-                    let tot = lbl_w + 10.0 + btn_w;
-                    let sx = ((inner_w - tot) * 0.5).round();
-                    self.footer_error_label.setFrame(NSRect::new(
-                        NSPoint::new(sx, ((footer_h - 16.0) * 0.5).round()),
-                        NSSize::new(lbl_w, 16.0),
-                    ));
-                    self.footer_retry_btn.setFrame(NSRect::new(
-                        NSPoint::new(sx + lbl_w + 10.0, 8.0),
-                        NSSize::new(btn_w, 28.0),
-                    ));
+                let lbl_max = if self.footer_failed.get() {
+                    (inner_w - 96.0).max(80.0)
                 } else {
-                    self.footer_spinner.setFrame(NSRect::new(
-                        NSPoint::new((inner_w - 18.0) * 0.5, 13.0),
-                        NSSize::new(18.0, 18.0),
+                    inner_w
+                };
+                let lbl_w = self
+                    .footer_label
+                    .sizeThatFits(NSSize::new(lbl_max, 24.0))
+                    .width
+                    .ceil()
+                    .clamp(40.0, lbl_max);
+                self.footer_label.setFrame(NSRect::new(
+                    NSPoint::new(0.0, ((footer_h - 17.0) * 0.5).round()),
+                    NSSize::new(lbl_w, 17.0),
+                ));
+                if self.footer_failed.get() {
+                    let btn_w = (self.footer_retry_btn.fitting_width() + 8.0).max(48.0);
+                    self.footer_retry_btn.setFrame(NSRect::new(
+                        NSPoint::new(lbl_w + 8.0, (footer_h - 28.0) * 0.5),
+                        NSSize::new(btn_w, 28.0),
                     ));
                 }
             }
         } else {
+            self.set_header_scrolled(false);
             if !self.header_view.isHidden() {
                 self.list_clip.setHidden(false);
                 self.list_clip.setFrame(NSRect::new(
@@ -2839,52 +3143,55 @@ impl MainPanel {
             } else {
                 self.list_clip.setHidden(true);
             }
-            let state_h = (h - y - 12.0).max(160.0);
-            self.state_view.setFrame(NSRect::new(
-                NSPoint::new(pad_x, y),
-                NSSize::new(inner_w, state_h),
-            ));
-            let max_tw = (inner_w - 40.0).min(420.0);
-            let th = self
-                .state_title
-                .sizeThatFits(NSSize::new(max_tw, 100.0))
-                .height
-                .ceil()
-                .max(28.0);
-            let sh = self
-                .state_subtitle
-                .sizeThatFits(NSSize::new(max_tw, 120.0))
-                .height
-                .ceil()
-                .max(18.0);
-            let has_btn = !self.state_action_btn.isHidden();
-            let block_h = 52.0 + 12.0 + th + 6.0 + sh + if has_btn { 52.0 } else { 0.0 };
-            let mut cy = ((state_h - block_h) * 0.45).round().max(16.0);
-            self.state_icon.setFrame(NSRect::new(
-                NSPoint::new(((inner_w - 52.0) * 0.5).round(), cy),
-                NSSize::new(52.0, 52.0),
-            ));
-            self.state_spinner.setFrame(NSRect::new(
-                NSPoint::new(((inner_w - 28.0) * 0.5).round(), cy + 12.0),
-                NSSize::new(28.0, 28.0),
-            ));
-            cy += 58.0;
-            self.state_title.setFrame(NSRect::new(
-                NSPoint::new((inner_w - max_tw) * 0.5, cy),
-                NSSize::new(max_tw, th),
-            ));
-            cy += th + 6.0;
-            self.state_subtitle.setFrame(NSRect::new(
-                NSPoint::new((inner_w - max_tw) * 0.5, cy),
-                NSSize::new(max_tw, sh),
-            ));
-            cy += sh + 18.0;
-            if has_btn {
-                let bw = 112.0;
-                self.state_action_btn.setFrame(NSRect::new(
-                    NSPoint::new((inner_w - bw) * 0.5, cy),
-                    NSSize::new(bw, 34.0),
+            if self.is_loading.get() {
+                self.skeleton_view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, y),
+                    NSSize::new(w, (h - y).max(0.0)),
                 ));
+                self.skeleton_view.layout_headings();
+                self.skeleton_view.setNeedsDisplay(true);
+            } else {
+                let state_h = (h - y - 12.0).max(120.0);
+                self.state_view.setFrame(NSRect::new(
+                    NSPoint::new(pad_x, y),
+                    NSSize::new(inner_w, state_h),
+                ));
+                let max_tw = inner_w.min(380.0);
+                let top_gap = if self.header_view.isHidden() { 72.0 } else { 0.0 };
+                let th = self
+                    .state_title
+                    .sizeThatFits(NSSize::new(max_tw, 100.0))
+                    .height
+                    .ceil()
+                    .max(20.0);
+                let sh = self
+                    .state_subtitle
+                    .sizeThatFits(NSSize::new(max_tw, 120.0))
+                    .height
+                    .ceil()
+                    .max(18.0);
+                let mut cy = top_gap;
+                self.state_title.setFrame(NSRect::new(
+                    NSPoint::new(0.0, cy),
+                    NSSize::new(max_tw, th),
+                ));
+                cy += th + 6.0;
+                self.state_subtitle.setFrame(NSRect::new(
+                    NSPoint::new(0.0, cy),
+                    NSSize::new(max_tw, sh),
+                ));
+                cy += sh + 16.0;
+                if !self.state_action_btn.isHidden() {
+                    let is_text = self.state_action_is_text.get();
+                    let pad = if is_text { 0.0 } else { 20.0 };
+                    let min_w = if is_text { 40.0 } else { 64.0 };
+                    let bw = (self.state_action_btn.fitting_width() + pad).clamp(min_w, max_tw);
+                    let bx = if is_text { -4.0 } else { 0.0 };
+                    self.state_action_btn.setFrame(NSRect::new(
+                        NSPoint::new(bx, cy),
+                        NSSize::new(bw, 30.0),
+                    ));
+                }
             }
         }
     }
@@ -2915,9 +3222,13 @@ impl MainPanel {
             self.col_hdr_album.setTextColor(Some(&color_subdued()));
             self.col_hdr_time.setTextColor(Some(&color_subdued()));
             self.col_hdr_divider.set_background(Some(color_divider()));
+            self.banner_top_line.set_background(Some(color_divider()));
+            self.banner_bottom_line.set_background(Some(color_divider()));
             self.playlist_kind_label.setTextColor(Some(&color_subdued()));
-            self.footer_error_label.setTextColor(Some(&color_subdued()));
+            self.footer_label.setTextColor(Some(&color_subdued()));
             self.playlist_cover.setNeedsDisplay(true);
+            self.skeleton_view.layout_headings();
+            self.skeleton_view.setNeedsDisplay(true);
             self.table_view.ivars().highlight.update_appearance(&self.table_view);
         }
         self.last_increase_contrast.set(cur_contrast);
@@ -2944,13 +3255,26 @@ impl MainPanel {
         if let Some(b) = &app.banner {
             self.has_banner.set(true);
             self.banner_view.setHidden(false);
-            let (bg, border) = match b.kind {
-                BannerKind::Info => (color_elevated(), color_divider()),
-                BannerKind::Warning => (color_highlight(), color_divider()),
-                BannerKind::Error => (color_inline_error_bg(), color_inline_error_border()),
-            };
-            self.banner_view.set_background(Some(bg));
-            self.banner_view.set_border(Some(border), 1.0);
+            let is_info = matches!(b.kind, BannerKind::Info);
+            if self.banner_is_info.replace(is_info) != is_info || ax_changed {
+                let sym = if is_info {
+                    "info.circle"
+                } else {
+                    "exclamationmark.triangle"
+                };
+                let color = if is_info { color_subdued() } else { color_text() };
+                if let Some(img) = symbol_with_color(
+                    sym,
+                    14.0,
+                    unsafe { NSFontWeightRegular },
+                    &color,
+                ) {
+                    self.banner_icon.setImage(Some(&img));
+                }
+            }
+            self.banner_top_line.set_background(Some(color_divider()));
+            self.banner_bottom_line.set_background(Some(color_divider()));
+            *self.banner_text.borrow_mut() = b.message.clone();
             self.banner_label
                 .setStringValue(&NSString::from_str(&b.message));
             self.banner_label.setTextColor(Some(&color_text()));
@@ -2966,7 +3290,7 @@ impl MainPanel {
                             .set_on_click(move || send(Message::StartSignIn));
                     }
                     BannerAction::RetryPlaylistMutation { playlist_id } => {
-                        self.banner_action_btn.set_label_text("Try Again");
+                        self.banner_action_btn.set_label_text("Try again");
                         let pid = playlist_id.clone();
                         let send = self.send.clone();
                         self.banner_action_btn.set_on_click(move || {
@@ -2983,6 +3307,7 @@ impl MainPanel {
         } else {
             self.has_banner.set(false);
             self.has_banner_action.set(false);
+            self.banner_text.borrow_mut().clear();
             self.banner_view.setHidden(true);
         }
 
@@ -2995,6 +3320,9 @@ impl MainPanel {
 
         let mut new_rows: Vec<TrackRowModel> = Vec::new();
         let mut is_loading = false;
+        let mut loading_kind = SkeletonKind::Tracks;
+        let mut loading_ax = String::new();
+        let mut state_announce: Option<(String, String)> = None;
         let mut source = None;
         let mut show_home = false;
 
@@ -3075,43 +3403,48 @@ impl MainPanel {
                 match &view.content {
                     CatalogContent::Loading => {
                         is_loading = true;
-                        self.play_playlist_btn.set_loading(true);
+                        loading_kind = SkeletonKind::Tracks;
+                        loading_ax = format!("Loading {}", view.title());
                         self.show_table.set(false);
-                        self.show_state_card(None, true, &format!("Loading “{}”…", view.title()), "", None);
+                        self.state_view.setHidden(true);
                     }
                     CatalogContent::Error(error) => {
                         self.show_table.set(false);
-                        let not_found = format!("Couldn’t find “{}”", view.title());
-                        let (title, sub) = match error {
-                            CatalogErrorKind::Network => (
-                                "Can’t reach YouTube Music",
-                                "Check your connection and try again.",
-                            ),
-                            CatalogErrorKind::UnreadableResponse => (
-                                "This page isn’t working right now",
-                                "YouTube Music sent a page this version can’t read.",
-                            ),
+                        let not_found = format!("Couldn't find \"{}\"", view.title());
+                        let (title, sub, action): (&str, &str, Option<StateAction<'_>>) = match error {
+                            CatalogErrorKind::Network => {
+                                let send = self.send.clone();
+                                (
+                                    "Can't reach YouTube Music",
+                                    "Check your connection and try again. Anything already playing will keep going.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::RetryCatalog)))),
+                                )
+                            }
+                            CatalogErrorKind::UnreadableResponse => {
+                                let send = self.send.clone();
+                                (
+                                    "This page isn't working right now",
+                                    "YouTube Music sent a page this version can't read.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::RetryCatalog)))),
+                                )
+                            }
                             CatalogErrorKind::NotFound => (
                                 not_found.as_str(),
                                 "YouTube Music has no page that matches this name.",
+                                None,
                             ),
                         };
-                        let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
-                            title,
-                            sub,
-                            Some(("Try Again", Box::new(move || send(Message::RetryCatalog)))),
-                        );
+                        state_announce = Some((
+                            format!("catalog_err:{}:{error:?}", view.generation.0),
+                            format!("{title}. {sub}"),
+                        ));
+                        self.show_state_view(title, sub, action);
                     }
                     CatalogContent::Loaded(page) if page.songs.is_empty() => {
                         self.show_table.set(false);
-                        self.show_state_card(
-                            Some("music.note.list"),
-                            false,
+                        self.show_state_view(
                             "No songs here",
-                            "YouTube Music doesn’t list any songs on this page.",
+                            "YouTube Music doesn't list any songs on this page.",
                             None,
                         );
                     }
@@ -3147,32 +3480,26 @@ impl MainPanel {
                 match &app.home {
                     HomeState::Idle | HomeState::Loading => {
                         is_loading = true;
-                        self.show_state_card(
-                            None,
-                            true,
-                            "Loading Home",
-                            "Checking what’s trending on YouTube Music.",
-                            None,
-                        );
+                        loading_kind = SkeletonKind::Home;
+                        loading_ax = "Loading Home".to_string();
+                        self.state_view.setHidden(true);
                     }
                     HomeState::Error(kind) => {
                         let (title, sub) = match kind {
                             SearchErrorKind::Network => (
-                                "Can’t reach YouTube Music",
-                                "Check your connection and try again.",
+                                "Can't reach YouTube Music",
+                                "Check your connection and try again. Anything already playing will keep going.",
                             ),
                             SearchErrorKind::UnreadableResponse => (
-                                "Home isn’t working right now",
-                                "YouTube Music sent a page this version can’t read.",
+                                "Home isn't working right now",
+                                "YouTube Music sent a page this version can't read.",
                             ),
                         };
                         let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
+                        self.show_state_view(
                             title,
                             sub,
-                            Some(("Try Again", Box::new(move || send(Message::LoadHome)))),
+                            Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::LoadHome)))),
                         );
                     }
                     HomeState::Loaded(_) => {
@@ -3214,15 +3541,11 @@ impl MainPanel {
                     }
                     SearchState::Loading { query } => {
                         is_loading = true;
+                        loading_kind = SkeletonKind::Tracks;
+                        loading_ax = format!("Searching for \"{query}\"");
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        self.show_state_card(
-                            None,
-                            true,
-                            &format!("Searching for “{query}”…"),
-                            "Checking YouTube Music’s catalog.",
-                            None,
-                        );
+                        self.state_view.setHidden(true);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     SearchState::Error { kind, .. } => {
@@ -3230,21 +3553,19 @@ impl MainPanel {
                         self.show_footer.set(false);
                         let (title, sub) = match kind {
                             SearchErrorKind::Network => (
-                                "Can’t reach YouTube Music",
-                                "Check your connection and try again.",
+                                "Can't reach YouTube Music",
+                                "Check your connection and try again. Anything already playing will keep going.",
                             ),
                             SearchErrorKind::UnreadableResponse => (
-                                "Search isn’t working right now",
-                                "YouTube Music sent results this version can’t read.",
+                                "Search isn't working right now",
+                                "YouTube Music sent results this version can't read.",
                             ),
                         };
                         let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
+                        self.show_state_view(
                             title,
                             sub,
-                            Some(("Try Again", Box::new(move || send(Message::RetrySearch)))),
+                            Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::RetrySearch)))),
                         );
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
@@ -3257,11 +3578,9 @@ impl MainPanel {
                         if results.is_empty() {
                             self.show_table.set(false);
                             self.show_footer.set(false);
-                            self.show_state_card(
-                                Some("magnifyingglass"),
-                                false,
+                            self.show_state_view(
                                 "No songs found",
-                                &format!("No tracks matched “{query}”."),
+                                &format!("Nothing matched \"{query}\". Check the spelling or try fewer words."),
                                 None,
                             );
                             cont_hook.borrow_mut().eligible_is_search = None;
@@ -3326,18 +3645,14 @@ impl MainPanel {
                 match app.playlist_content() {
                     None | Some(PlaylistContentState::Loading) => {
                         is_loading = true;
+                        loading_kind = SkeletonKind::Tracks;
+                        loading_ax = format!("Loading {title}");
                         self.play_playlist_btn.setEnabled(false);
                         self.shuffle_playlist_btn.setEnabled(false);
-                        self.play_playlist_btn.set_loading(true);
+                        self.play_playlist_btn.set_loading(false);
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        self.show_state_card(
-                            None,
-                            true,
-                            "Loading playlist…",
-                            "",
-                            None,
-                        );
+                        self.state_view.setHidden(true);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     Some(PlaylistContentState::Error(err)) => {
@@ -3346,36 +3661,50 @@ impl MainPanel {
                         self.play_playlist_btn.set_loading(false);
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        let (et, es) = match err {
-                            PlaylistLoadError::Network => (
-                                "Couldn’t load this playlist",
-                                "Check your connection and try again.",
-                            ),
-                            PlaylistLoadError::AuthExpired => (
-                                "Reconnect your Google account",
-                                "Your access expired or was removed.",
-                            ),
-                            PlaylistLoadError::QuotaExceeded => (
-                                "YouTube request limit reached",
-                                "Try again later.",
-                            ),
+                        let (et, es, action): (&str, &str, Option<StateAction<'_>>) = match err {
+                            PlaylistLoadError::Network => {
+                                let send = self.send.clone();
+                                (
+                                    "Couldn't load this playlist",
+                                    "Check your connection and try again. Anything already playing will keep going.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::Reload)))),
+                                )
+                            }
+                            PlaylistLoadError::AuthExpired => {
+                                let send = self.send.clone();
+                                (
+                                    "Reconnect your Google account",
+                                    "Your access expired or was removed.",
+                                    Some(("Reconnect", ButtonStyle::SolidPill, Box::new(move || send(Message::StartSignIn)))),
+                                )
+                            }
+                            PlaylistLoadError::QuotaExceeded => {
+                                let send = self.send.clone();
+                                (
+                                    "YouTube request limit reached",
+                                    "Try again later.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::Reload)))),
+                                )
+                            }
                             PlaylistLoadError::NotFound => (
                                 "Playlist not found",
                                 "It may have been deleted on YouTube.",
+                                None,
                             ),
-                            PlaylistLoadError::Other(msg) => (
-                                "Couldn’t load this playlist",
-                                msg.as_str(),
-                            ),
+                            PlaylistLoadError::Other(msg) => {
+                                let send = self.send.clone();
+                                (
+                                    "Couldn't load this playlist",
+                                    msg.as_str(),
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::Reload)))),
+                                )
+                            }
                         };
-                        let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
-                            et,
-                            es,
-                            Some(("Try Again", Box::new(move || send(Message::Reload)))),
-                        );
+                        state_announce = Some((
+                            format!("pl_err:{}:{}:{err:?}", app.playlist_view_gen.0, pid.0),
+                            format!("{et}. {es}"),
+                        ));
+                        self.show_state_view(et, es, action);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     Some(PlaylistContentState::Loaded {
@@ -3393,12 +3722,25 @@ impl MainPanel {
                         if entries.is_empty() {
                             self.show_table.set(false);
                             self.show_footer.set(false);
-                            self.show_state_card(
-                                Some("music.note.list"),
-                                false,
-                                "This playlist is empty",
-                                "Find songs with search, then use Add to Playlist.",
-                                None,
+                            let focus = self.on_focus_search.clone();
+                            let title_txt = "This playlist is empty";
+                            let sub_txt = "Find songs with search, then use Add to playlist.";
+                            state_announce = Some((
+                                format!("pl_empty:{}:{}", app.playlist_view_gen.0, pid.0),
+                                format!("{title_txt}. {sub_txt}"),
+                            ));
+                            self.show_state_view(
+                                title_txt,
+                                sub_txt,
+                                Some((
+                                    "Search",
+                                    ButtonStyle::Text,
+                                    Box::new(move || {
+                                        if let Some(cb) = focus.borrow().as_ref() {
+                                            cb();
+                                        }
+                                    }),
+                                )),
                             );
                             cont_hook.borrow_mut().eligible_is_search = None;
                         } else {
@@ -3422,19 +3764,31 @@ impl MainPanel {
         }
 
         self.home.set_visible(show_home);
+        self.is_loading.set(is_loading);
 
-        // 250 ms spinner delay handling
+        // announce page-replacing states that app.rs does not already announce, once per transition
+        if let Some((key, announcement)) = state_announce {
+            if self.last_announced_state.borrow().as_deref() != Some(key.as_str()) {
+                *self.last_announced_state.borrow_mut() = Some(key);
+                self.announce(&announcement);
+            }
+        } else if !is_loading {
+            self.last_announced_state.borrow_mut().take();
+        }
+
+        // 250 ms loading skeleton delay so fast pages never flash
         if is_loading {
+            self.skeleton_view.configure(loading_kind, &loading_ax);
+            *self.loading_label.borrow_mut() = loading_ax;
             if self.loading_since.get().is_none() {
                 self.loading_since.set(Some(Instant::now()));
-                unsafe { self.state_spinner.stopAnimation(None) };
-                self.state_spinner.setHidden(true);
+                self.skeleton_view.setHidden(true);
                 if let Some(old) = self.spinner_timer.borrow_mut().take() {
                     old.invalidate();
                 }
                 let timer = unsafe {
                     NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                        0.26,
+                        0.25,
                         &*self.observer,
                         sel!(spinnerTimerFired:),
                         None,
@@ -3447,16 +3801,15 @@ impl MainPanel {
                 .get()
                 .is_some_and(|t| t.elapsed().as_millis() >= 250)
             {
-                self.state_spinner.setHidden(false);
-                unsafe { self.state_spinner.startAnimation(None) };
+                self.skeleton_view.setHidden(false);
             }
         } else {
             self.loading_since.set(None);
+            self.loading_label.borrow_mut().clear();
             if let Some(old) = self.spinner_timer.borrow_mut().take() {
                 old.invalidate();
             }
-            unsafe { self.state_spinner.stopAnimation(None) };
-            self.state_spinner.setHidden(true);
+            self.skeleton_view.setHidden(true);
         }
 
         let delegate = self.table_delegate.ivars();
@@ -3520,14 +3873,16 @@ impl MainPanel {
                 .scrollToPoint(NSPoint::new(0.0, -inset));
             self.scroll_view
                 .reflectScrolledClipView(&self.scroll_view.contentView());
-            position_scroll_headers(
+            let scrolled = position_scroll_headers(
                 &self.scroll_view,
                 &self.list_clip,
                 &self.header_view,
                 &self.col_header_view,
+                self.is_playlist_mode.get(),
                 self.header_block_h.get(),
                 inset,
             );
+            self.set_header_scrolled(scrolled);
         }
         // Batch updates and restoring the scroll anchor can expose a temporary
         // bottom row. Check continuation against the final viewport.
@@ -3693,39 +4048,28 @@ impl MainPanel {
         self.playlist_more_btn.setHidden(!show);
     }
 
-    fn show_state_card(
+    fn show_state_view(
         &self,
-        symbol: Option<&str>,
-        _spinning: bool,
         title: &str,
         subtitle: &str,
-        action: Option<(&str, Box<dyn Fn()>)>,
+        action: Option<StateAction<'_>>,
     ) {
         self.state_view.setHidden(false);
-        if let Some(sym) = symbol {
-            self.state_icon.setHidden(false);
-            if let Some(img) = symbol_with_color(
-                sym,
-                38.0,
-                unsafe { NSFontWeightSemibold },
-                &color_subdued(),
-            ) {
-                self.state_icon.setImage(Some(&img));
-            }
-        } else {
-            self.state_icon.setHidden(true);
-        }
         self.state_title.setStringValue(&NSString::from_str(title));
         self.state_title.setTextColor(Some(&color_text()));
         self.state_subtitle
             .setStringValue(&NSString::from_str(subtitle));
         self.state_subtitle.setTextColor(Some(&color_subdued()));
 
-        if let Some((btn_label, cb)) = action {
+        if let Some((btn_label, style, cb)) = action {
+            self.state_action_is_text.set(style == ButtonStyle::Text);
             self.state_action_btn.setHidden(false);
+            self.state_action_btn.set_style(style);
+            self.state_action_btn.set_primary_text(style == ButtonStyle::Text);
             self.state_action_btn.set_label_text(btn_label);
             self.state_action_btn.set_on_click(cb);
         } else {
+            self.state_action_is_text.set(false);
             self.state_action_btn.setHidden(true);
         }
     }
@@ -3741,8 +4085,8 @@ impl MainPanel {
         match (next_token, cont) {
             (Some(tok), ContinuationState::Idle) => {
                 self.show_footer.set(false);
+                self.footer_failed.set(false);
                 self.footer_view.setHidden(true);
-                unsafe { self.footer_spinner.stopAnimation(None) };
                 let mut g = cont_hook.borrow_mut();
                 g.eligible_is_search = Some(is_search);
                 g.current_key = Some(format!("{key_prefix}{tok}"));
@@ -3751,19 +4095,17 @@ impl MainPanel {
                 self.show_footer.set(true);
                 self.footer_failed.set(false);
                 self.footer_view.setHidden(false);
-                self.footer_spinner.setHidden(false);
-                unsafe { self.footer_spinner.startAnimation(None) };
-                self.footer_error_label.setHidden(true);
+                self.footer_label.setStringValue(ns_string!("Loading more..."));
+                self.footer_label.setTextColor(Some(&color_subdued()));
                 self.footer_retry_btn.setHidden(true);
                 cont_hook.borrow_mut().eligible_is_search = None;
             }
             (_, ContinuationState::Failed) => {
+                let was_failed = self.footer_failed.replace(true);
                 self.show_footer.set(true);
-                self.footer_failed.set(true);
                 self.footer_view.setHidden(false);
-                unsafe { self.footer_spinner.stopAnimation(None) };
-                self.footer_spinner.setHidden(true);
-                self.footer_error_label.setHidden(false);
+                self.footer_label.setStringValue(ns_string!("Couldn't load more."));
+                self.footer_label.setTextColor(Some(&color_subdued()));
                 self.footer_retry_btn.setHidden(false);
                 let send = self.send.clone();
                 self.footer_retry_btn.set_on_click(move || {
@@ -3774,11 +4116,14 @@ impl MainPanel {
                     }
                 });
                 cont_hook.borrow_mut().eligible_is_search = None;
+                if !was_failed {
+                    self.announce("Couldn't load more.");
+                }
             }
             (None, ContinuationState::Idle) => {
                 self.show_footer.set(false);
+                self.footer_failed.set(false);
                 self.footer_view.setHidden(true);
-                unsafe { self.footer_spinner.stopAnimation(None) };
                 cont_hook.borrow_mut().eligible_is_search = None;
             }
         }
@@ -4064,9 +4409,10 @@ fn position_scroll_headers(
     list_clip: &SurfaceView,
     header_view: &ScrollHeaderView,
     col_header_view: &ScrollHeaderView,
+    is_playlist_mode: bool,
     hdr_block_h: f64,
     top_inset: f64,
-) {
+) -> bool {
     let w = list_clip.bounds().size.width;
     let scroll_x = (MAIN_PAD_X - TRACK_ROW_PAD_X).max(0.0);
     let scroll_w = (w - scroll_x * 2.0).max(200.0);
@@ -4082,6 +4428,7 @@ fn position_scroll_headers(
         NSPoint::new(scroll_x, col_y),
         NSSize::new(scroll_w, COL_HEADER_H),
     ));
+    is_playlist_mode && hdr_block_h > 0.0 && scroll_y > hdr_block_h - 24.0
 }
 
 fn format_span(total_secs: u64) -> String {
