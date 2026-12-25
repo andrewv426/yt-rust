@@ -82,7 +82,7 @@ impl NowPlayingPanel {
         close_btn.setAccessibilityIdentifier(Some(ns_string!("player.close")));
         {
             let send = send.clone();
-            close_btn.set_on_click(move || send(Message::SetPlayerColumnVisible(false)));
+            close_btn.set_on_click(move || send(Message::SetQueueOpen(false)));
         }
 
         let embed_box = SurfaceView::new(mtm);
@@ -568,7 +568,7 @@ impl NowPlayingPanel {
 
     pub fn render(&self, app: &App) {
         self.write_enabled.set(app.write_enabled);
-        let visible = app.player.column_visible;
+        let visible = app.player.queue_open;
         self.view.setHidden(!visible);
 
         let cur_contrast = increase_contrast();

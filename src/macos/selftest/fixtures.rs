@@ -552,7 +552,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
 
         Effect::OpenExternalUrl(_) => Some(Vec::new()),
 
-        Effect::SetPlayerColumnVisible(_)
+        Effect::SetQueueOpen(_)
         | Effect::LoadVideo { .. }
         | Effect::PlayPlayer
         | Effect::PausePlayer

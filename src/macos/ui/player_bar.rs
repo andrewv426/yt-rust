@@ -1628,7 +1628,7 @@ impl PlayerBar {
         player_toggle_btn.setAccessibilityIdentifier(Some(ns_string!("bar.playerToggle")));
         {
             let send = send.clone();
-            player_toggle_btn.set_on_click(move || send(Message::TogglePlayerColumn));
+            player_toggle_btn.set_on_click(move || send(Message::ToggleQueue));
         }
 
         let current_vol = Rc::new(Cell::new(1.0));
@@ -2186,9 +2186,9 @@ impl PlayerBar {
         *self.seek_slider.ivars().value_desc.borrow_mut() = val_desc;
 
         //right cluster
-        if self.last_column_visible.get() != Some(app.player.column_visible) {
-            self.last_column_visible.set(Some(app.player.column_visible));
-            let label = if app.player.column_visible {
+        if self.last_column_visible.get() != Some(app.player.queue_open) {
+            self.last_column_visible.set(Some(app.player.queue_open));
+            let label = if app.player.queue_open {
                 "Hide queue"
             } else {
                 "Queue"
@@ -2197,7 +2197,7 @@ impl PlayerBar {
                 .set_symbol("text.alignleft", 14.0, label);
         }
         self.player_toggle_btn
-            .set_active_accent(app.player.column_visible, false);
+            .set_active_accent(app.player.queue_open, false);
 
         let vol = app.player.volume.clamp(0.0, 1.0);
         self.current_vol.set(vol);

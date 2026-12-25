@@ -536,7 +536,7 @@ define_class!(
 
         #[unsafe(method(menuTogglePlayer:))]
         fn menu_toggle_player(&self, _sender: Option<&NSObject>) {
-            (self.ivars().send)(Message::TogglePlayerColumn);
+            (self.ivars().send)(Message::ToggleQueue);
         }
 
         #[unsafe(method(menuHome:))]
@@ -1772,8 +1772,8 @@ impl Ui {
                 app.player.status,
                 PlaybackStatus::Playing | PlaybackStatus::Buffering
             );
-            player_vis_changed = s.player_visible != app.player.column_visible;
-            s.player_visible = app.player.column_visible;
+            player_vis_changed = s.player_visible != app.player.queue_open;
+            s.player_visible = app.player.queue_open;
             s.writable_playlists = app
                 .writable_playlists()
                 .into_iter()
@@ -1782,7 +1782,7 @@ impl Ui {
         }
 
         if player_vis_changed {
-            self.layout_prefs.borrow_mut().player_visible = app.player.column_visible;
+            self.layout_prefs.borrow_mut().player_visible = app.player.queue_open;
         }
 
         // Update menus
@@ -1819,7 +1819,7 @@ impl Ui {
         }
 
         self.layout_all();
-        if player_vis_changed && app.player.column_visible {
+        if player_vis_changed && app.player.queue_open {
             self.now_playing.view.setNeedsDisplay(true);
             for view in self.now_playing.view.subviews().iter() {
                 view.setNeedsDisplay(true);
@@ -1853,7 +1853,7 @@ impl Ui {
         } else {
             ns_string!("Collapse Library")
         });
-        self.menus.toggle_player_item.setTitle(if app.player.column_visible {
+        self.menus.toggle_player_item.setTitle(if app.player.queue_open {
             ns_string!("Hide Now Playing")
         } else {
             ns_string!("Show Now Playing")

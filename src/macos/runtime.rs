@@ -359,7 +359,7 @@ impl RuntimeController {
                     .remove_playlist_items(account_gen, mutation_id, playlist_id, item_ids);
             }
             // the column is layout only; audio keeps playing while it is hidden
-            Effect::SetPlayerColumnVisible(_) => {}
+            Effect::SetQueueOpen(_) => {}
             Effect::LoadVideo {
                 load_gen,
                 entry_id: _,

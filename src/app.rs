@@ -306,7 +306,8 @@ pub enum PlayerNotice {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
-    pub column_visible: bool,
+    pub queue_open: bool,
+    pub room_open: bool,
     pub loaded: bool,
     pub status: PlaybackStatus,
     pub position_secs: f64,
@@ -323,7 +324,8 @@ pub struct PlayerState {
 impl Default for PlayerState {
     fn default() -> Self {
         Self {
-            column_visible: false,
+            queue_open: false,
+            room_open: false,
             loaded: false,
             status: PlaybackStatus::Stopped,
             position_secs: 0.0,
@@ -541,6 +543,10 @@ pub enum Message {
     PlayNext(Vec<Song>),
     AddToQueue(Vec<Song>),
     PlayQueueEntry(EntryId),
+    MoveQueueEntry {
+        id: EntryId,
+        to_index: usize,
+    },
     RemoveFromQueue(Vec<EntryId>),
     ClearQueue,
     OpenOnYouTube(VideoId),
@@ -559,8 +565,10 @@ pub enum Message {
     SeekBy(f64),
     SetVolume(f64),
     AdjustVolume(f64),
-    TogglePlayerColumn,
-    SetPlayerColumnVisible(bool),
+    ToggleQueue,
+    SetQueueOpen(bool),
+    ToggleRoom,
+    SetRoomOpen(bool),
 
     // Player callbacks
     PlayerStateChanged {
@@ -653,7 +661,7 @@ pub enum Effect {
     },
 
     // Player & window
-    SetPlayerColumnVisible(bool),
+    SetQueueOpen(bool),
     LoadVideo {
         load_gen: LoadGeneration,
         entry_id: EntryId,
@@ -1831,7 +1839,6 @@ impl App {
                 let Some(entry_id) = self.queue.play_now(songs) else {
                     return effects;
                 };
-                self.ensure_player_column_visible(&mut effects);
                 self.load_and_play_entry(entry_id, &mut effects);
             }
 
@@ -1879,7 +1886,6 @@ impl App {
                 let Some(entry_id) = self.queue.replace_all(songs, start) else {
                     return effects;
                 };
-                self.ensure_player_column_visible(&mut effects);
                 self.load_and_play_entry(entry_id, &mut effects);
             }
 
@@ -1890,8 +1896,8 @@ impl App {
                     return effects;
                 }
                 if was_empty {
-                    self.ensure_player_column_visible(&mut effects);
                     self.player.status = PlaybackStatus::Stopped;
+                    self.player.room_open = false;
                     self.player.position_secs = 0.0;
                     self.player.duration_secs = None;
                 }
@@ -1904,8 +1910,8 @@ impl App {
                     return effects;
                 }
                 if was_empty {
-                    self.ensure_player_column_visible(&mut effects);
                     self.player.status = PlaybackStatus::Stopped;
+                    self.player.room_open = false;
                     self.player.position_secs = 0.0;
                     self.player.duration_secs = None;
                 }
@@ -1913,9 +1919,12 @@ impl App {
 
             Message::PlayQueueEntry(entry_id) => {
                 if self.queue.select(entry_id).is_some() {
-                    self.ensure_player_column_visible(&mut effects);
                     self.load_and_play_entry(entry_id, &mut effects);
                 }
+            }
+
+            Message::MoveQueueEntry { id, to_index } => {
+                self.queue.move_entry(id, to_index);
             }
 
             Message::RemoveFromQueue(ids) => {
@@ -1928,6 +1937,7 @@ impl App {
                     self.player.load_gen.0 += 1;
                     self.player.active_load_ended = true;
                     self.player.status = PlaybackStatus::Stopped;
+                    self.player.room_open = false;
                     self.player.position_secs = 0.0;
                     self.player.duration_secs = None;
                     self.player.notice = None;
@@ -1943,6 +1953,7 @@ impl App {
                             self.cue_entry(new_id, false, &mut effects);
                         } else {
                             self.player.status = PlaybackStatus::Stopped;
+                            self.player.room_open = false;
                             self.player.position_secs = 0.0;
                             self.player.duration_secs = None;
                         }
@@ -1956,6 +1967,7 @@ impl App {
                 self.player.load_gen.0 += 1;
                 self.player.active_load_ended = true;
                 self.player.status = PlaybackStatus::Stopped;
+                self.player.room_open = false;
                 self.player.position_secs = 0.0;
                 self.player.duration_secs = None;
                 self.player.notice = None;
@@ -1993,7 +2005,6 @@ impl App {
                         effects.push(Effect::PausePlayer);
                     }
                     PlaybackStatus::Paused => {
-                        self.ensure_player_column_visible(&mut effects);
                         if !self.player.loaded || self.player.active_load_ended {
                             self.load_and_play_entry(current.id, &mut effects);
                         } else {
@@ -2002,7 +2013,6 @@ impl App {
                         }
                     }
                     PlaybackStatus::Stopped => {
-                        self.ensure_player_column_visible(&mut effects);
                         self.load_and_play_entry(current.id, &mut effects);
                     }
                 }
@@ -2010,7 +2020,6 @@ impl App {
 
             Message::Next => {
                 if let Some(next_id) = self.queue.advance(AdvanceCause::ExplicitNext) {
-                    self.ensure_player_column_visible(&mut effects);
                     self.load_and_play_entry(next_id, &mut effects);
                 }
             }
@@ -2022,7 +2031,6 @@ impl App {
                     return self.update(Message::SeekTo(0.0));
                 }
                 if let Some(prev_id) = self.queue.previous() {
-                    self.ensure_player_column_visible(&mut effects);
                     self.load_and_play_entry(prev_id, &mut effects);
                 }
             }
@@ -2088,13 +2096,22 @@ impl App {
                 }
             }
 
-            Message::TogglePlayerColumn => {
-                let target = !self.player.column_visible;
-                self.set_player_column_visible(target, &mut effects);
+            Message::ToggleQueue => {
+                let target = !self.player.queue_open;
+                self.set_queue_open(target, &mut effects);
             }
 
-            Message::SetPlayerColumnVisible(visible) => {
-                self.set_player_column_visible(visible, &mut effects);
+            Message::SetQueueOpen(visible) => {
+                self.set_queue_open(visible, &mut effects);
+            }
+
+            Message::ToggleRoom => {
+                let target = !self.player.room_open;
+                self.set_room_open(target);
+            }
+
+            Message::SetRoomOpen(open) => {
+                self.set_room_open(open);
             }
 
             Message::PlayerStateChanged { load_gen, status } => {
@@ -2104,6 +2121,8 @@ impl App {
                 self.player.status = status;
                 if status == PlaybackStatus::Playing {
                     self.player.active_load_ended = false;
+                } else if status == PlaybackStatus::Stopped {
+                    self.player.room_open = false;
                 }
             }
 
@@ -2132,6 +2151,7 @@ impl App {
                     self.load_and_play_entry(next_id, &mut effects);
                 } else {
                     self.player.status = PlaybackStatus::Stopped;
+                    self.player.room_open = false;
                     self.player.position_secs = 0.0;
                 }
             }
@@ -2148,6 +2168,7 @@ impl App {
                 }
                 if let Some(entry) = self.queue.current_entry() {
                     self.player.status = PlaybackStatus::Stopped;
+                    self.player.room_open = false;
                     self.player.active_load_ended = true;
                     self.player.stream_label = None;
                     self.player.notice = Some(PlayerNotice::Unplayable {
@@ -2175,7 +2196,6 @@ impl App {
         let count = songs.len();
         let first = self.queue.play_now(songs)?;
         let last = self.queue.entries()[self.queue.current_index()? + count - 1].id;
-        self.ensure_player_column_visible(effects);
         self.load_and_play_entry(first, effects);
         Some(last)
     }
@@ -2545,19 +2565,19 @@ impl App {
         }
     }
 
-    fn ensure_player_column_visible(&mut self, effects: &mut Vec<Effect>) {
-        if !self.player.column_visible {
-            self.player.column_visible = true;
-            effects.push(Effect::SetPlayerColumnVisible(true));
-        }
-    }
-
-    fn set_player_column_visible(&mut self, visible: bool, effects: &mut Vec<Effect>) {
-        if self.player.column_visible == visible {
+    fn set_queue_open(&mut self, visible: bool, effects: &mut Vec<Effect>) {
+        if self.player.queue_open == visible {
             return;
         }
-        self.player.column_visible = visible;
-        effects.push(Effect::SetPlayerColumnVisible(visible));
+        self.player.queue_open = visible;
+        effects.push(Effect::SetQueueOpen(visible));
+    }
+
+    fn set_room_open(&mut self, open: bool) {
+        let allowed = open
+            && self.queue.current_entry().is_some()
+            && self.player.status != PlaybackStatus::Stopped;
+        self.player.room_open = allowed;
     }
 
     fn load_and_play_entry(&mut self, entry_id: EntryId, effects: &mut Vec<Effect>) {
@@ -2622,8 +2642,8 @@ mod tests {
             .update(Message::PlayerStateChanged { load_gen, status: PlaybackStatus::Playing })
             .is_empty());
         assert_eq!(
-            app.update(Message::SetPlayerColumnVisible(false)),
-            vec![Effect::SetPlayerColumnVisible(false)]
+            app.update(Message::SetQueueOpen(false)),
+            vec![]
         );
         assert_eq!(app.player.status, PlaybackStatus::Playing);
 
@@ -2827,7 +2847,8 @@ mod tests {
         let eff = app.update(Message::PlayFromRow(1));
         assert_eq!(app.queue.entries().len(), 3);
         assert_eq!(app.queue.current_entry().unwrap().song.title, "Two");
-        assert!(matches!(eff[0], Effect::SetPlayerColumnVisible(true)));
+        assert!(!app.player.queue_open);
+        assert!(!app.player.room_open);
         assert!(eff.iter().any(|e| matches!(e, Effect::LoadVideo { autoplay: true, .. })));
         assert!(app.queue.can_next());
         assert!(app.can_previous());
@@ -3218,21 +3239,25 @@ mod tests {
     }
 
     #[test]
-    fn empty_queue_play_next_and_add_open_column_without_loading_audio() {
+    fn empty_queue_play_next_and_add_open_nothing_without_loading_audio() {
         let mut app = App::default();
-        assert!(!app.player.column_visible);
+        assert!(!app.player.queue_open);
+        assert!(!app.player.room_open);
         assert!(!app.player.loaded);
 
         let eff = app.update(Message::AddToQueue(vec![song("v1", "First")]));
-        assert!(app.player.column_visible);
+        assert!(!app.player.queue_open);
+        assert!(!app.player.room_open);
         assert!(!app.player.loaded);
         assert_eq!(app.player.status, PlaybackStatus::Stopped);
         assert_eq!(app.queue.current_entry().unwrap().song.title, "First");
-        assert_eq!(eff, vec![Effect::SetPlayerColumnVisible(true)]);
+        assert!(eff.is_empty());
 
-        // Play loads the current entry.
+        // Play loads the current entry without opening the queue or room.
         let play_eff = app.update(Message::PlayPause);
         assert!(app.player.loaded);
+        assert!(!app.player.queue_open);
+        assert!(!app.player.room_open);
         assert_eq!(app.player.status, PlaybackStatus::Buffering);
         assert!(matches!(play_eff[0], Effect::LoadVideo { autoplay: true, .. }));
     }
@@ -3409,7 +3434,7 @@ mod tests {
     }
 
     #[test]
-    fn hiding_the_column_keeps_playing_and_play_while_hidden_shows_it() {
+    fn toggling_queue_keeps_playing_and_play_leaves_queue_and_room_alone() {
         let mut app = App::default();
         app.update(Message::PlayNow(vec![song("v1", "One")]));
         let load_gen = app.player.load_gen;
@@ -3417,21 +3442,114 @@ mod tests {
             load_gen,
             status: PlaybackStatus::Playing,
         });
+        assert!(!app.player.queue_open);
+        assert!(!app.player.room_open);
 
-        let hide_eff = app.update(Message::TogglePlayerColumn);
-        assert!(!app.player.column_visible);
+        let open_eff = app.update(Message::ToggleQueue);
+        assert!(app.player.queue_open);
+        assert_eq!(open_eff, vec![Effect::SetQueueOpen(true)]);
+
+        let hide_eff = app.update(Message::ToggleQueue);
+        assert!(!app.player.queue_open);
         assert_eq!(app.player.status, PlaybackStatus::Playing);
-        assert_eq!(hide_eff, vec![Effect::SetPlayerColumnVisible(false)]);
+        assert_eq!(hide_eff, vec![Effect::SetQueueOpen(false)]);
 
         app.update(Message::PlayPause);
         assert_eq!(app.player.status, PlaybackStatus::Paused);
         let resume_eff = app.update(Message::PlayPause);
-        assert!(app.player.column_visible);
+        assert!(!app.player.queue_open);
+        assert!(!app.player.room_open);
         assert_eq!(app.player.status, PlaybackStatus::Playing);
-        assert_eq!(
-            resume_eff,
-            vec![Effect::SetPlayerColumnVisible(true), Effect::PlayPlayer]
-        );
+        assert_eq!(resume_eff, vec![Effect::PlayPlayer]);
+    }
+
+    #[test]
+    fn room_requires_active_entry_and_closes_when_queue_empties_or_stops() {
+        let mut app = App::default();
+        app.update(Message::ToggleRoom);
+        assert!(!app.player.room_open);
+
+        app.update(Message::AddToQueue(vec![song("v1", "One")]));
+        app.update(Message::SetRoomOpen(true));
+        assert!(!app.player.room_open);
+
+        app.update(Message::PlayNow(vec![song("v1", "One"), song("v2", "Two")]));
+        let load_gen = app.player.load_gen;
+        app.update(Message::ToggleRoom);
+        assert!(app.player.room_open);
+
+        app.update(Message::PlayerStateChanged {
+            load_gen,
+            status: PlaybackStatus::Paused,
+        });
+        assert!(app.player.room_open);
+
+        app.update(Message::PlayerStateChanged {
+            load_gen,
+            status: PlaybackStatus::Stopped,
+        });
+        assert!(!app.player.room_open);
+
+        app.update(Message::PlayerStateChanged {
+            load_gen,
+            status: PlaybackStatus::Playing,
+        });
+        app.update(Message::SetRoomOpen(true));
+        assert!(app.player.room_open);
+        app.update(Message::ClearQueue);
+        assert!(!app.player.room_open);
+
+        app.update(Message::PlayNow(vec![song("v3", "Three")]));
+        let lg2 = app.player.load_gen;
+        app.update(Message::SetRoomOpen(true));
+        app.update(Message::PlayerFailed {
+            load_gen: lg2,
+            message: "blocked".into(),
+        });
+        assert!(!app.player.room_open);
+
+        app.update(Message::ClearQueue);
+        app.update(Message::PlayNow(vec![song("v4", "Four")]));
+        let lg3 = app.player.load_gen;
+        app.update(Message::SetRoomOpen(true));
+        app.update(Message::PlayerEnded { load_gen: lg3 });
+        assert!(!app.player.room_open);
+
+        app.update(Message::ClearQueue);
+        app.update(Message::PlayNow(vec![song("v5", "Five")]));
+        let id = app.queue.current_id().unwrap();
+        app.update(Message::SetRoomOpen(true));
+        app.update(Message::RemoveFromQueue(vec![id]));
+        assert!(!app.player.room_open);
+    }
+
+    #[test]
+    fn move_queue_entry_reorders_without_changing_playback_or_current() {
+        let mut app = App::default();
+        app.update(Message::PlayNow(vec![
+            song("v1", "One"),
+            song("v2", "Two"),
+            song("v3", "Three"),
+        ]));
+        let lg = app.player.load_gen;
+        app.update(Message::PlayerStateChanged {
+            load_gen: lg,
+            status: PlaybackStatus::Playing,
+        });
+        app.update(Message::SetShuffle(true));
+        let current_before = app.queue.current_id();
+        let third_id = app.queue.entries()[2].id;
+
+        let eff = app.update(Message::MoveQueueEntry {
+            id: third_id,
+            to_index: 1,
+        });
+        assert!(eff.is_empty());
+        assert_eq!(app.queue.current_id(), current_before);
+        assert_eq!(app.player.status, PlaybackStatus::Playing);
+        assert!(app.queue.shuffle());
+        assert_eq!(app.queue.entries()[1].id, third_id);
+        assert_eq!(app.queue.entries()[2].song.title, "Two");
     }
 
     #[test]
