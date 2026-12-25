@@ -1,8 +1,9 @@
 use crate::auth::{AuthError, Session};
 use crate::model::{Page, PlaylistId, PlaylistItemId, VideoId};
+use reqwest::header::{ETAG, HeaderValue, IF_NONE_MATCH};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -196,6 +197,30 @@ struct CachedEntries {
     complete: bool,
 }
 
+const MAX_VALIDATED_PAGES: usize = 64;
+const MAX_PAGE_BYTES: usize = 256 * 1024;
+
+fn body_etag(body: &str) -> Option<HeaderValue> {
+    #[derive(Deserialize)]
+    struct Version<'a> {
+        etag: &'a str,
+    }
+
+    let tag = serde_json::from_str::<Version>(body).ok()?.etag;
+    if tag.is_empty() || tag.contains('"') {
+        return None;
+    }
+    HeaderValue::from_str(&format!(r#""{tag}""#)).ok()
+}
+
+#[derive(Clone)]
+struct ValidatedPage {
+    url: Url,
+    generation: u64,
+    etag: HeaderValue,
+    body: Arc<str>,
+}
+
 #[derive(Clone)]
 pub struct YoutubeClient {
     session: Arc<Session>,
@@ -203,6 +228,7 @@ pub struct YoutubeClient {
     http: Client,
     playlist_locks: Arc<StdMutex<HashMap<PlaylistId, Arc<AsyncMutex<()>>>>>,
     create_lock: Arc<AsyncMutex<()>>,
+    validated_pages: Arc<StdMutex<VecDeque<ValidatedPage>>>,
     playlists_cache: Arc<StdMutex<Option<CachedPlaylists>>>,
     entries_cache: Arc<StdMutex<HashMap<PlaylistId, CachedEntries>>>,
 }
@@ -224,6 +250,7 @@ impl YoutubeClient {
             http,
             playlist_locks: Arc::new(StdMutex::new(HashMap::new())),
             create_lock: Arc::new(AsyncMutex::new(())),
+            validated_pages: Arc::default(),
             playlists_cache: Arc::new(StdMutex::new(None)),
             entries_cache: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -238,6 +265,10 @@ impl YoutubeClient {
     }
 
     pub fn clear_cached_state(&self) {
+        self.validated_pages
+            .lock()
+            .expect("page cache poisoned")
+            .clear();
         *self
             .playlists_cache
             .lock()
@@ -364,105 +395,93 @@ impl YoutubeClient {
         playlist_id: &PlaylistId,
         page_token: Option<&str>,
     ) -> Result<Page<PlaylistEntry>, YoutubeError> {
+        match page_token {
+            Some(token) => Ok(self.read_entries_page(playlist_id, Some(token), 0).await?.0),
+            None => self.playlist_entries_prefix(playlist_id, 0).await,
+        }
+    }
+
+    async fn read_entries_page(
+        &self,
+        playlist_id: &PlaylistId,
+        page_token: Option<&str>,
+        offset: usize,
+    ) -> Result<(Page<PlaylistEntry>, u64), YoutubeError> {
         if playlist_id.0.trim().is_empty() {
             return Err(YoutubeError::InvalidInput(
-                "playlist_id must not be empty".to_owned(),
+                "playlist_id must not be empty".into(),
             ));
         }
-
         let mut url = self.endpoint_url("playlistItems")?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("part", "snippet,contentDetails,status")
                 .append_pair("playlistId", &playlist_id.0)
                 .append_pair("maxResults", "50");
-            if let Some(tok) = page_token.filter(|t| !t.is_empty()) {
-                qp.append_pair("pageToken", tok);
+            if let Some(token) = page_token.filter(|t| !t.is_empty()) {
+                qp.append_pair("pageToken", token);
             }
         }
-
-        let (body, epoch) = self.send_read(url).await?;
+        let (body, generation) = self.send_read(url).await?;
         let parsed: PlaylistItemListResponse = serde_json::from_str(&body).map_err(|err| {
             YoutubeError::UnreadableResponse(format!("playlistItems JSON: {err}"))
         })?;
-
-        let items: Vec<PlaylistEntry> = parsed
+        let items = parsed
             .items
             .into_iter()
             .enumerate()
-            .map(|(idx, raw)| raw.into_entry(idx as u32))
+            .map(|(i, raw)| raw.into_entry((offset + i) as u32))
             .collect();
         let next_page_token = parsed.next_page_token.filter(|t| !t.is_empty());
-
-        if page_token.is_none()
-            && next_page_token.is_none()
-            && self.session.is_generation_current(epoch)
-        {
-            self.entries_cache
-                .lock()
-                .expect("entries_cache lock poisoned")
-                .insert(
-                    playlist_id.clone(),
-                    CachedEntries {
-                        generation: epoch,
-                        items: items.clone(),
-                        complete: true,
-                    },
-                );
-        }
-
-        Ok(Page {
-            items,
-            next_page_token,
-        })
+        Ok((
+            Page {
+                items,
+                next_page_token,
+            },
+            generation,
+        ))
     }
 
     pub async fn all_playlist_entries(
         &self,
         playlist_id: &PlaylistId,
     ) -> Result<Vec<PlaylistEntry>, YoutubeError> {
+        Ok(self
+            .playlist_entries_prefix(playlist_id, usize::MAX)
+            .await?
+            .items)
+    }
+
+    pub async fn playlist_entries_prefix(
+        &self,
+        playlist_id: &PlaylistId,
+        min_items: usize,
+    ) -> Result<Page<PlaylistEntry>, YoutubeError> {
         let mut all = Vec::new();
         let mut seen_tokens = HashSet::new();
         let mut next_token: Option<String> = None;
-        let mut expected_gen: Option<u64> = None;
+        let epoch = self.session.generation();
 
         for _ in 0..self.config.max_pages {
-            let mut url = self.endpoint_url("playlistItems")?;
-            {
-                let mut qp = url.query_pairs_mut();
-                qp.append_pair("part", "snippet,contentDetails,status")
-                    .append_pair("playlistId", &playlist_id.0)
-                    .append_pair("maxResults", "50");
-                if let Some(tok) = next_token.as_deref() {
-                    qp.append_pair("pageToken", tok);
-                }
+            let (page, generation) = self
+                .read_entries_page(playlist_id, next_token.as_deref(), all.len())
+                .await?;
+            if generation != epoch {
+                return Err(YoutubeError::Disconnected);
             }
-
-            let (body, epoch) = self.send_read(url).await?;
-            if let Some(prev_epoch) = expected_gen {
-                if prev_epoch != epoch {
-                    return Err(YoutubeError::Disconnected);
-                }
-            } else {
-                expected_gen = Some(epoch);
-            }
-
-            let parsed: PlaylistItemListResponse =
-                serde_json::from_str(&body).map_err(|err| {
-                    YoutubeError::UnreadableResponse(format!("playlistItems JSON: {err}"))
-                })?;
-
-            let base_idx = all.len() as u32;
-            for (offset, raw) in parsed.items.into_iter().enumerate() {
-                all.push(raw.into_entry(base_idx + offset as u32));
-            }
-
-            match parsed.next_page_token.filter(|t| !t.is_empty()) {
+            all.extend(page.items);
+            match page.next_page_token {
                 Some(tok) => {
                     if !seen_tokens.insert(tok.clone()) {
                         return Err(YoutubeError::UnreadableResponse(
                             "duplicate nextPageToken in playlistItems response".to_owned(),
                         ));
+                    }
+                    if all.len() >= min_items {
+                        return Ok(Page {
+                            items: all,
+                            next_page_token: Some(tok),
+                        });
                     }
                     next_token = Some(tok);
                 }
@@ -482,7 +501,10 @@ impl YoutubeClient {
                                 complete: true,
                             },
                         );
-                    return Ok(all);
+                    return Ok(Page {
+                        items: all,
+                        next_page_token: None,
+                    });
                 }
             }
         }
@@ -788,20 +810,33 @@ impl YoutubeClient {
         Url::parse(&full).map_err(|err| YoutubeError::InvalidInput(format!("invalid URL: {err}")))
     }
 
-    async fn send_read(&self, url: Url) -> Result<(String, u64), YoutubeError> {
+    async fn send_read(&self, url: Url) -> Result<(Arc<str>, u64), YoutubeError> {
         let mut token = self.session.access_token().await?;
+        let cacheable = url.path().ends_with("/playlistItems");
 
         for attempt in 0..2 {
             let epoch = token.generation();
+            let mut request = self.http.get(url.clone()).bearer_auth(token.as_str());
+            let previous = if cacheable {
+                self.validated_pages
+                    .lock()
+                    .expect("page cache poisoned")
+                    .iter()
+                    .find(|p| p.generation == epoch && p.url == url)
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some(page) = &previous {
+                request = request.header(IF_NONE_MATCH, &page.etag);
+            }
             let resp = self
-                .race_disconnect(
-                    epoch,
-                    self.http.get(url.clone()).bearer_auth(token.as_str()).send(),
-                )
+                .race_disconnect(epoch, request.send())
                 .await?
                 .map_err(|err| YoutubeError::Network(err.to_string()))?;
 
             let status = resp.status();
+            let etag = resp.headers().get(ETAG).cloned();
             let body = self
                 .race_disconnect(epoch, resp.text())
                 .await?
@@ -821,10 +856,35 @@ impl YoutubeClient {
                 continue;
             }
 
+            if status == StatusCode::NOT_MODIFIED
+                && let Some(page) = previous
+            {
+                return Ok((page.body, epoch));
+            }
             if !status.is_success() {
                 return Err(map_api_error(status, &body));
             }
 
+            let body: Arc<str> = body.into();
+            if cacheable {
+                let etag = if body.len() <= MAX_PAGE_BYTES {
+                    etag.or_else(|| body_etag(&body))
+                } else {
+                    None
+                };
+                let mut pages = self.validated_pages.lock().expect("page cache poisoned");
+                pages.retain(|p| p.generation == epoch && p.url != url);
+                if let Some(etag) = etag && self.session.is_generation_current(epoch)
+                {
+                    pages.push_front(ValidatedPage {
+                        url,
+                        generation: epoch,
+                        etag,
+                        body: Arc::clone(&body),
+                    });
+                    pages.truncate(MAX_VALIDATED_PAGES);
+                }
+            }
             return Ok((body, epoch));
         }
 
@@ -1276,6 +1336,7 @@ mod tests {
         method: String,
         path_and_query: String,
         auth: Option<String>,
+        if_none_match: Option<String>,
         body: String,
     }
 
@@ -1312,6 +1373,7 @@ mod tests {
                     let path_and_query = parts.next().unwrap_or("/").to_owned();
                     let mut content_length = 0usize;
                     let mut auth = None;
+                    let mut if_none_match = None;
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -1324,6 +1386,8 @@ mod tests {
                         if let Some((k, v)) = trimmed.split_once(':') {
                             if k.eq_ignore_ascii_case("content-length") {
                                 content_length = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("if-none-match") {
+                                if_none_match = Some(v.trim().to_owned());
                             } else if k.eq_ignore_ascii_case("authorization") {
                                 auth = Some(v.trim().to_owned());
                             }
@@ -1337,6 +1401,7 @@ mod tests {
                         method,
                         path_and_query,
                         auth,
+                        if_none_match,
                         body: String::from_utf8_lossy(&body_bytes).into_owned(),
                     };
                     match handler(req).await {
@@ -1373,6 +1438,7 @@ mod tests {
 
     fn status_text(status: u16) -> &'static str {
         match status {
+            304 => "304 Not Modified",
             200 => "200 OK",
             204 => "204 No Content",
             400 => "400 Bad Request",
@@ -1422,6 +1488,50 @@ mod tests {
         let revoke_ep = format!("{oauth_base}/revoke");
         let session = connected_session(Some(&token_ep), Some(&revoke_ep), scope).await;
         (session, oauth_srv)
+    }
+
+    #[tokio::test]
+    async fn refresh_revalidates_each_loaded_page_and_accepts_changes_after_page_one() {
+        let first = include_str!("../fixtures/library/playlist_items_page1.json");
+        let last = include_str!("../fixtures/library/playlist_items_page2.json");
+        let (session, oauth) = session_with_mock_oauth(OAuthScope::ForceSsl).await;
+        let validated = Arc::new(AtomicUsize::new(0));
+        let count = validated.clone();
+        let (url, api) = spawn_mock_api(move |req| {
+            let count = count.clone();
+            async move {
+                let second_page = req.path_and_query.contains("pageToken=");
+                if let Some(etag) = req.if_none_match {
+                    assert_eq!(etag, if second_page { r#""last""# } else { r#""first""# });
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if second_page {
+                        return MockAction::Json(200, r#"{"items":[]}"#.into());
+                    }
+                    return MockAction::Empty(304);
+                }
+                let (text, version) = if second_page { (last, "last") } else { (first, "first") };
+                let mut body: serde_json::Value = serde_json::from_str(text).unwrap();
+                body["etag"] = version.into();
+                MockAction::Json(200, body.to_string())
+            }
+        })
+        .await;
+        let client = YoutubeClient::with_config(
+            session,
+            YoutubeConfig::default().with_base_url(url),
+            Client::new(),
+        );
+        let id = PlaylistId("drive".into());
+        let original = client.all_playlist_entries(&id).await.unwrap();
+        let updated = client
+            .playlist_entries_prefix(&id, original.len())
+            .await
+            .unwrap();
+        assert!(updated.next_page_token.is_none());
+        assert_eq!(updated.items, original[..original.len() - 1]);
+        assert_eq!(validated.load(Ordering::SeqCst), 2);
+        oauth.abort();
+        api.abort();
     }
 
     #[tokio::test]

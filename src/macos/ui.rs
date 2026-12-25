@@ -1,4 +1,5 @@
 pub mod art;
+pub mod home;
 pub mod library;
 pub mod main_panel;
 pub mod now_playing;
@@ -37,6 +38,7 @@ use crate::model::{PlaylistId, Song};
 use crate::queue::RepeatMode;
 
 use art::ArtCache;
+use crate::macos::now_playing_center::NowPlayingCenter;
 use library::LibraryPanel;
 use main_panel::{ContinuationHookState, MainPanel};
 use now_playing::NowPlayingPanel;
@@ -413,6 +415,11 @@ define_class!(
             (self.ivars().send)(Message::TogglePlayerColumn);
         }
 
+        #[unsafe(method(menuHome:))]
+        fn menu_home(&self, _sender: Option<&NSObject>) {
+            (self.ivars().send)(Message::SelectSidebar(SidebarSelection::Home));
+        }
+
         #[unsafe(method(menuReload:))]
         fn menu_reload(&self, _sender: Option<&NSObject>) {
             (self.ivars().send)(Message::Reload);
@@ -577,6 +584,7 @@ pub struct Ui {
     main_panel: Rc<MainPanel>,
     now_playing: Rc<NowPlayingPanel>,
     player_bar: Rc<PlayerBar>,
+    now_playing_center: NowPlayingCenter,
     modal_host: Rc<MainPanelModalHost>,
     #[allow(dead_code)]
     popover: Rc<AddToPlaylistPopover>,
@@ -809,6 +817,8 @@ impl Ui {
             on_add_to_playlist,
         ));
 
+        let now_playing_center = NowPlayingCenter::new(mtm, send.clone(), art_cache.clone());
+
         let split_view = AppSplitView::new(mtm);
 
         // Library toggle callback
@@ -867,6 +877,7 @@ impl Ui {
             main_panel,
             now_playing,
             player_bar,
+            now_playing_center,
             modal_host,
             popover,
             coordinator,
@@ -1491,6 +1502,7 @@ impl Ui {
             last.player.duration_secs = app.player.duration_secs;
         }
         self.player_bar.render(app);
+        self.now_playing_center.update(app);
     }
 
     pub fn render(&self, app: &App) {
@@ -1506,7 +1518,7 @@ impl Ui {
                 let mut current_pending: HashMap<PlaylistId, (String, bool)> = HashMap::new();
                 for pl in app.playlists() {
                     if app.playlist_has_pending_edits(&pl.id) {
-                        let removing = match &app.playlist_content {
+                        let removing = match app.playlist_content() {
                             Some(PlaylistContentState::Loaded { entries, .. })
                                 if app.sidebar_selection == SidebarSelection::Playlist(pl.id.clone()) =>
                             {
@@ -1544,7 +1556,8 @@ impl Ui {
                 _ => None,
             };
             s.sidebar_is_playlist = matches!(app.sidebar_selection, SidebarSelection::Playlist(_));
-            s.search_reloadable = !matches!(app.search, crate::app::SearchState::Idle);
+            s.search_reloadable = app.sidebar_selection == SidebarSelection::Home
+                || !matches!(app.search, crate::app::SearchState::Idle);
             s.playlist_writable = match &app.sidebar_selection {
                 SidebarSelection::Playlist(pid) => {
                     app.playlists().iter().any(|p| &p.id == pid && p.writable)
@@ -1583,6 +1596,7 @@ impl Ui {
         self.main_panel.render(app, &self.cont_hook);
         self.now_playing.render(app);
         self.player_bar.render(app);
+        self.now_playing_center.update(app);
         if self.remove_modal.borrow().as_ref().is_some_and(|remove|
             !app.can_write_playlists() || app.sidebar_selection != SidebarSelection::Playlist(remove.playlist_id.clone())
         ) {
@@ -1841,6 +1855,19 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
     // 4. View menu
     let view_menu_item = NSMenuItem::new(mtm);
     let view_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("View"));
+    let home_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Home"),
+            Some(sel!(menuHome:)),
+            ns_string!("h"),
+        )
+    };
+    home_item
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Shift | NSEventModifierFlags::Command);
+    unsafe { home_item.setTarget(Some(coord)) };
+    view_menu.addItem(&home_item);
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     let toggle_lib_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),

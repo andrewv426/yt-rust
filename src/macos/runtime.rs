@@ -29,7 +29,6 @@ use url::Url;
 
 use crate::app::{
     AccountGeneration, AccountState, App, Effect, LoadGeneration, Message, PlaybackStatus,
-    SidebarSelection,
 };
 use crate::audio::engine::AudioPlayer;
 use crate::audio::jsc::JsChallengeSolver;
@@ -188,13 +187,6 @@ impl RuntimeController {
                     self.dispatch(Message::RestoreSession { channel_name });
                 }
             }
-            RuntimeEvent::PlaylistEditedElsewhere { playlist_id } => {
-                let showing = self.app.borrow().sidebar_selection
-                    == SidebarSelection::Playlist(playlist_id);
-                if showing {
-                    self.dispatch(Message::Reload);
-                }
-            }
             RuntimeEvent::StartupRestoreAuthExpired => {
                 let can_expire = {
                     let app = self.app.borrow();
@@ -308,6 +300,12 @@ impl RuntimeController {
             Effect::FetchSearchContinuation { generation, token } => {
                 self.workers.fetch_search_continuation(generation, token);
             }
+            Effect::FetchHome { generation } => {
+                self.workers.fetch_home(generation);
+            }
+            Effect::FetchForYou { generation } => {
+                self.workers.fetch_for_you(generation);
+            }
             Effect::StartBrowserSignIn { generation } => {
                 self.handle_start_browser_sign_in(generation);
             }
@@ -328,9 +326,10 @@ impl RuntimeController {
                 view_gen,
                 playlist_id,
                 page_token,
+                min_items,
             } => {
                 self.workers
-                    .fetch_playlist_entries(account_gen, view_gen, playlist_id, page_token);
+                    .fetch_playlist_entries(account_gen, view_gen, playlist_id, page_token, min_items);
             }
             Effect::CreatePlaylist { account_gen, title } => {
                 self.workers.create_playlist(account_gen, title);
@@ -687,6 +686,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     controller.ui.render(&controller.app.borrow());
     controller.ui.show();
+    controller.dispatch(Message::LoadHome);
 
     #[cfg(debug_assertions)]
     if selftest_active {

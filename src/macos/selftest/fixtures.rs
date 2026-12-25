@@ -11,12 +11,15 @@ use crate::song_search;
 const SEARCH_FIRST_PAGE_JSON: &str = include_str!("../../../fixtures/search/first_page.json");
 const SEARCH_CONTINUATION_JSON: &str = include_str!("../../../fixtures/search/continuation.json");
 const SEARCH_EMPTY_JSON: &str = include_str!("../../../fixtures/search/empty.json");
+const EXPLORE_JSON: &str = include_str!("../../../fixtures/explore/explore.json");
+const MY_MIX_JSON: &str = include_str!("../../../fixtures/mix/my_mix.json");
 
 struct FixtureStore {
     error_once_failed: bool,
     sign_in_attempts: usize,
     next_playlist_seq: u64,
     next_item_seq: u64,
+    first_page_reads: usize,
     playlists: Vec<PlaylistSummary>,
     playlist_entries: HashMap<PlaylistId, Vec<PlaylistEntry>>,
     song_catalog: HashMap<VideoId, Song>,
@@ -87,6 +90,7 @@ impl FixtureStore {
             sign_in_attempts: 0,
             next_playlist_seq: 999,
             next_item_seq: 500,
+            first_page_reads: 0,
             playlists,
             playlist_entries,
             song_catalog,
@@ -97,6 +101,18 @@ impl FixtureStore {
 fn store() -> &'static Mutex<FixtureStore> {
     static STORE: OnceLock<Mutex<FixtureStore>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(FixtureStore::new()))
+}
+
+pub fn first_page_reads() -> usize {
+    store().lock().expect("selftest fixture store poisoned").first_page_reads
+}
+
+pub fn swap_drive_duplicates() {
+    let mut guard = store().lock().expect("selftest fixture store poisoned");
+    let entries = guard.playlist_entries.get_mut(&PlaylistId("PL_DRIVE_001".into())).unwrap();
+    entries.swap(0, 1);
+    entries[0].position = 1;
+    entries[1].position = 2;
 }
 
 fn playable_test_songs() -> Vec<Song> {
@@ -252,6 +268,16 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             }])
         }
 
+        Effect::FetchHome { generation } => Some(vec![Message::HomeLoaded {
+            generation: *generation,
+            feed: crate::explore::parse_explore(EXPLORE_JSON).expect("explore fixture parses"),
+        }]),
+
+        Effect::FetchForYou { generation } => Some(vec![Message::ForYouLoaded {
+            generation: *generation,
+            songs: crate::my_mix::parse_mix(MY_MIX_JSON).expect("mix fixture parses"),
+        }]),
+
         Effect::StartBrowserSignIn { .. } if super::oauth_browser_test() => None,
         Effect::StartBrowserSignIn { generation } => {
             guard.sign_in_attempts += 1;
@@ -297,13 +323,17 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             view_gen,
             playlist_id,
             page_token,
+            min_items,
         } => {
+            if page_token.is_none() {
+                guard.first_page_reads += 1;
+            }
             let entries = guard
                 .playlist_entries
                 .get(playlist_id)
                 .cloned()
                 .unwrap_or_default();
-            let (page, is_continuation) = if playlist_id.0 == "PL_DRIVE_001" && entries.len() > 3 {
+            let (page, is_continuation) = if playlist_id.0 == "PL_DRIVE_001" && entries.len() > 3 && *min_items <= 3 {
                 match page_token.as_deref() {
                     None => (
                         Page {
@@ -379,7 +409,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             playlist_id,
             video_ids,
         } => {
-            let new_entries: Vec<PlaylistEntry> = video_ids
+            let mut new_entries: Vec<PlaylistEntry> = video_ids
                 .iter()
                 .map(|vid| {
                     let item_num = guard.next_item_seq;
@@ -404,7 +434,10 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
                 .playlist_entries
                 .entry(playlist_id.clone())
                 .or_default();
-            list.extend(new_entries);
+            for (i, entry) in new_entries.iter_mut().enumerate() {
+                entry.position = list.len() + i + 1;
+            }
+            list.extend_from_slice(&new_entries);
             for (idx, entry) in list.iter_mut().enumerate() {
                 entry.position = idx + 1;
             }
@@ -414,6 +447,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             }
 
             Some(vec![Message::PlaylistMutationSucceeded {
+                added_entries: new_entries,
                 account_gen: *account_gen,
                 mutation_id: *mutation_id,
                 playlist_id: playlist_id.clone(),
@@ -438,6 +472,7 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
                 }
             }
             Some(vec![Message::PlaylistMutationSucceeded {
+                added_entries: vec![],
                 account_gen: *account_gen,
                 mutation_id: *mutation_id,
                 playlist_id: playlist_id.clone(),

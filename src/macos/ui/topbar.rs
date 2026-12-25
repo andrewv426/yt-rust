@@ -329,6 +329,8 @@ pub struct TopBar {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     pub view: Retained<SurfaceView>,
+    home_well: Retained<SurfaceView>,
+    home_btn: Retained<ActionButton>,
     search_pill: Retained<SearchPillView>,
     search_icon: Retained<NSImageView>,
     pub search_field: Retained<GlobalSearchField>,
@@ -431,6 +433,19 @@ impl TopBar {
         search_pill.addSubview(&search_field);
         view.addSubview(&search_pill);
 
+        let home_well = SurfaceView::new(mtm);
+        home_well.set_background(Some(color_elevated()));
+        home_well.set_corner_radius(24.0);
+        let home_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        home_btn.set_symbol("house.fill", 19.0, "Home");
+        home_btn.setAccessibilityIdentifier(Some(ns_string!("topbar.home")));
+        {
+            let send_home = send.clone();
+            home_btn.set_on_click(move || send_home(Message::SelectSidebar(SidebarSelection::Home)));
+        }
+        home_well.addSubview(&home_btn);
+        view.addSubview(&home_well);
+
         let account_button = ActionButton::new(mtm, ButtonStyle::SolidPill);
         account_button.set_label_text("Connect Google Account");
         account_button.setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
@@ -469,6 +484,8 @@ impl TopBar {
             mtm,
             send,
             view,
+            home_well,
+            home_btn,
             search_pill,
             search_icon,
             search_field,
@@ -555,15 +572,22 @@ impl TopBar {
                 .setFrame(NSRect::new(NSPoint::new(btn_x, 16.0), NSSize::new(account_w, btn_h)));
         }
 
-        // Centered search pill, staying clear of traffic lights (~88 pt) and account control
+        // Home button and search pill centered as one group, clear of traffic lights (~88 pt) and account control
         let left_reserve = 92.0;
         let right_reserve = right_margin + account_w + 16.0;
-        let max_avail = (width - left_reserve - right_reserve).max(200.0);
+        let home_w = 48.0 + 8.0;
+        let max_avail = (width - left_reserve - right_reserve - home_w).max(200.0);
         let pill_w = max_avail.min(480.0);
-        let ideal_x = (width - pill_w) * 0.5;
-        let pill_x = ideal_x
+        let group_w = home_w + pill_w;
+        let ideal_x = (width - group_w) * 0.5;
+        let group_x = ideal_x
             .max(left_reserve)
-            .min((width - right_reserve - pill_w).max(left_reserve));
+            .min((width - right_reserve - group_w).max(left_reserve));
+        let pill_x = group_x + home_w;
+        self.home_well
+            .setFrame(NSRect::new(NSPoint::new(group_x, 8.0), NSSize::new(48.0, 48.0)));
+        self.home_btn
+            .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(48.0, 48.0)));
 
         self.search_pill
             .setFrame(NSRect::new(NSPoint::new(pill_x, 8.0), NSSize::new(pill_w, 48.0)));
@@ -578,6 +602,9 @@ impl TopBar {
     pub fn render(&self, app: &App) {
         let is_search = matches!(app.sidebar_selection, SidebarSelection::Search);
         self.last_sidebar_is_search.set(is_search);
+        let is_home = matches!(app.sidebar_selection, SidebarSelection::Home);
+        self.home_btn
+            .set_symbol(if is_home { "house.fill" } else { "house" }, 19.0, "Home");
 
         // Sync search field text without disrupting active typing
         let current_ui = self.search_field.stringValue().to_string();

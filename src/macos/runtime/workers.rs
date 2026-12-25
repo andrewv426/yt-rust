@@ -6,12 +6,14 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::app::{
-    self, AccountGeneration, CreatePlaylistError, Message, MutationId, PlaylistLoadError,
-    PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind, SearchGeneration,
+    self, AccountGeneration, CreatePlaylistError, HomeGeneration, Message, MutationId,
+    PlaylistLoadError, PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind,
+    SearchGeneration,
 };
 use crate::auth::{AuthError, OAuthClientConfig, Session};
 use crate::control::{self, AddError, AddFn};
 use crate::model::{Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::my_mix::MixClient;
 use crate::song_search::{SearchError, SongSearchClient};
 use crate::youtube::{
     self, AddVideoResult, CreatePlaylistResult, PlaylistEntryAvailability, RemoveEntryResult,
@@ -23,8 +25,6 @@ pub enum RuntimeEvent {
     AppMessage(Message),
     StartupRestoreReady { channel_name: Option<String> },
     StartupRestoreAuthExpired,
-    /// A control-socket client added a song, so a view of that playlist is stale.
-    PlaylistEditedElsewhere { playlist_id: PlaylistId },
 }
 
 #[derive(Clone)]
@@ -36,6 +36,7 @@ pub struct AccountClients {
 pub struct WorkerPool {
     rt: Runtime,
     search_client: SongSearchClient,
+    mix_client: MixClient,
     account_clients: Arc<StdMutex<Option<AccountClients>>>,
     latest_search_gen: Arc<AtomicU64>,
     latest_account_gen: Arc<AtomicU64>,
@@ -48,6 +49,8 @@ impl WorkerPool {
     pub fn new(dispatch: Arc<dyn Fn(RuntimeEvent) + Send + Sync>) -> Result<Self, String> {
         let search_client =
             SongSearchClient::new().map_err(|err| format!("failed to create search client: {err}"))?;
+        let mix_client =
+            MixClient::new().map_err(|err| format!("failed to create mix client: {err}"))?;
         let rt = RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
             .thread_name("yt-rust-worker")
@@ -58,6 +61,7 @@ impl WorkerPool {
         Ok(Self {
             rt,
             search_client,
+            mix_client,
             account_clients: Arc::new(StdMutex::new(None)),
             latest_search_gen: Arc::new(AtomicU64::new(0)),
             latest_account_gen: Arc::new(AtomicU64::new(0)),
@@ -221,6 +225,44 @@ impl WorkerPool {
         });
 
         self.replace_search_task(handle.abort_handle());
+    }
+
+    pub fn fetch_home(&self, generation: HomeGeneration) {
+        let client = self.search_client.clone();
+        let dispatch = Arc::clone(&self.dispatch);
+        self.rt.spawn(async move {
+            let msg = match client.explore().await {
+                Ok(feed) => Message::HomeLoaded { generation, feed },
+                Err(err) => Message::HomeFailed {
+                    generation,
+                    kind: map_search_error(&err),
+                },
+            };
+            dispatch(RuntimeEvent::AppMessage(msg));
+        });
+    }
+
+    pub fn fetch_for_you(&self, generation: AccountGeneration) {
+        let dispatch = Arc::clone(&self.dispatch);
+        let Some(clients) = self.clone_account_clients() else {
+            dispatch(RuntimeEvent::AppMessage(Message::ForYouUnavailable { generation }));
+            return;
+        };
+        let client = self.mix_client.clone();
+        self.rt.spawn(async move {
+            let songs = match clients.session.access_token().await {
+                Ok(token) => client.my_mix(token.as_str()).await.map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let msg = match songs {
+                Ok(songs) => Message::ForYouLoaded { generation, songs },
+                Err(err) => {
+                    eprintln!("yt-rust: Quick picks unavailable: {err}");
+                    Message::ForYouUnavailable { generation }
+                }
+            };
+            dispatch(RuntimeEvent::AppMessage(msg));
+        });
     }
 
     pub fn start_browser_sign_in(&self, generation: AccountGeneration) {
@@ -414,6 +456,7 @@ impl WorkerPool {
         view_gen: PlaylistViewGeneration,
         playlist_id: PlaylistId,
         page_token: Option<String>,
+        min_items: usize,
     ) {
         if self.latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
             return;
@@ -441,10 +484,20 @@ impl WorkerPool {
         let dispatch = Arc::clone(&self.dispatch);
 
         self.rt.spawn(async move {
-            let res = clients
-                .youtube
-                .playlist_entries(&playlist_id, page_token.as_deref())
-                .await;
+            let res = match page_token.as_deref() {
+                None => {
+                    clients
+                        .youtube
+                        .playlist_entries_prefix(&playlist_id, min_items)
+                        .await
+                }
+                Some(token) => {
+                    clients
+                        .youtube
+                        .playlist_entries(&playlist_id, Some(token))
+                        .await
+                }
+            };
             if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                 return;
             }
@@ -592,12 +645,18 @@ impl WorkerPool {
         let dispatch = Arc::clone(&self.dispatch);
 
         self.rt.spawn(async move {
+            let mut added_entries = Vec::with_capacity(video_ids.len());
             for video_id in &video_ids {
                 if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                     return;
                 }
                 match clients.youtube.add_video(&playlist_id, video_id).await {
-                    Ok(AddVideoResult::Added(_) | AddVideoResult::ReconciledAdded { .. }) => {}
+                    Ok(
+                        AddVideoResult::Added(entry)
+                        | AddVideoResult::ReconciledAdded { entry, .. },
+                    ) => {
+                        added_entries.push(to_app_playlist_entry(entry));
+                    }
                     Ok(AddVideoResult::Unconfirmed { .. }) => {
                         if latest_account_gen.load(Ordering::SeqCst) == account_gen.0 {
                             dispatch(RuntimeEvent::AppMessage(Message::PlaylistMutationFailed {
@@ -612,6 +671,12 @@ impl WorkerPool {
                     Err(err) => {
                         if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                             return;
+                        }
+                        if !added_entries.is_empty() {
+                            dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                                account_gen,
+                                playlist_id: playlist_id.clone(),
+                            }));
                         }
                         if let Some(error) = map_mutation_error(err) {
                             dispatch(RuntimeEvent::AppMessage(Message::PlaylistMutationFailed {
@@ -628,6 +693,7 @@ impl WorkerPool {
             if latest_account_gen.load(Ordering::SeqCst) == account_gen.0 {
                 dispatch(RuntimeEvent::AppMessage(
                     Message::PlaylistMutationSucceeded {
+                        added_entries,
                         account_gen,
                         mutation_id,
                         playlist_id,
@@ -661,7 +727,7 @@ impl WorkerPool {
         let dispatch = Arc::clone(&self.dispatch);
 
         self.rt.spawn(async move {
-            for item_id in &item_ids {
+            for (i, item_id) in item_ids.iter().enumerate() {
                 if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                     return;
                 }
@@ -684,6 +750,12 @@ impl WorkerPool {
                         if latest_account_gen.load(Ordering::SeqCst) != account_gen.0 {
                             return;
                         }
+                        if i != 0 {
+                            dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                                account_gen,
+                                playlist_id: playlist_id.clone(),
+                            }));
+                        }
                         if let Some(error) = map_mutation_error(err) {
                             dispatch(RuntimeEvent::AppMessage(Message::PlaylistMutationFailed {
                                 account_gen,
@@ -699,6 +771,7 @@ impl WorkerPool {
             if latest_account_gen.load(Ordering::SeqCst) == account_gen.0 {
                 dispatch(RuntimeEvent::AppMessage(
                     Message::PlaylistMutationSucceeded {
+                        added_entries: vec![],
                         account_gen,
                         mutation_id,
                         playlist_id,
@@ -717,7 +790,9 @@ impl WorkerPool {
     ) {
         let account_clients = Arc::clone(&self.account_clients);
         let dispatch = Arc::clone(&self.dispatch);
+        let latest_account_gen = Arc::clone(&self.latest_account_gen);
         let add: AddFn = Arc::new(move |playlist_id, video_id| {
+            let account_gen = AccountGeneration(latest_account_gen.load(Ordering::SeqCst));
             let clients = account_clients
                 .lock()
                 .expect("account_clients lock poisoned")
@@ -729,10 +804,19 @@ impl WorkerPool {
                 };
                 match clients.youtube.add_video(&playlist_id, &video_id).await {
                     Ok(AddVideoResult::Added(_) | AddVideoResult::ReconciledAdded { .. }) => {
-                        dispatch(RuntimeEvent::PlaylistEditedElsewhere { playlist_id });
+                        dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                            account_gen,
+                            playlist_id,
+                        }));
                         Ok(())
                     }
-                    Ok(AddVideoResult::Unconfirmed { .. }) => Err(AddError::Unconfirmed),
+                    Ok(AddVideoResult::Unconfirmed { .. }) => {
+                        dispatch(RuntimeEvent::AppMessage(Message::PlaylistChanged {
+                            account_gen,
+                            playlist_id,
+                        }));
+                        Err(AddError::Unconfirmed)
+                    }
                     Err(err) => Err(match map_mutation_error(err) {
                         None => AddError::SignedOut,
                         Some(PlaylistMutationError::AuthExpired) => AddError::AuthExpired,

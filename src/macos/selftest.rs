@@ -97,6 +97,7 @@ impl SelfTestRunner {
         self.run_step("playback, queue, transport, and visibility", Self::check_playback_and_queue);
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
+        self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
 
         self.write_report();
         app.terminate(None);
@@ -129,11 +130,14 @@ impl SelfTestRunner {
         if !appkit::is_view_focused(&self.window, &search_field) {
             return Err("search.field is not first responder at launch".to_string());
         }
-        let state_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
-            .ok_or("missing content.state.title")?;
-        let title_text = appkit::extract_text(&state_title);
-        if !title_text.contains("Search for songs") {
-            return Err(format!("unexpected content.state.title: '{title_text}'"));
+        appkit::wait_until("Home shelves at launch", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.yBLebDvxH_U").is_some()
+        })?;
+        let first_row = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.yBLebDvxH_U")
+            .ok_or("missing the first Trending row")?;
+        let row_text = appkit::extract_text(&first_row);
+        if !row_text.contains("LA NOCHE PERFECTA") {
+            return Err(format!("unexpected first Trending row: '{row_text}'"));
         }
 
         let lib_connect = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
@@ -299,6 +303,8 @@ impl SelfTestRunner {
         let table = appkit::resolve_table_view(&table_view)
             .ok_or("content.table is not NSTableView")?;
 
+        let result_count = appkit::table_row_count(&table);
+
         // P-1: double-click row 0 ("YouTube Developers Live" / M7lc1UVf-VE).
         appkit::double_click_table_row(&table, 0)?;
 
@@ -359,17 +365,20 @@ impl SelfTestRunner {
         appkit::select_table_row(&table, 3)?;
         appkit::invoke_menu_item_by_title(self.mtm, &["Play Next"])?;
 
-        appkit::wait_until("queue header shows 4 items", Duration::from_secs(5), || {
+        let expected_queue_count = result_count + 3;
+        let expected_header = format!("Queue · {expected_queue_count}");
+        appkit::wait_until(&expected_header, Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.header")
-                .is_some_and(|v| appkit::extract_text(&v).contains("4"))
+                .is_some_and(|v| appkit::extract_text(&v) == expected_header)
         })?;
 
         let queue_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
             .ok_or("missing queue.table")?;
         let queue_table = appkit::resolve_table_view(&queue_view)
             .ok_or("queue.table is not NSTableView")?;
-        if appkit::table_row_count(&queue_table) != 4 {
-            return Err(format!("expected 4 queue rows, got {}", appkit::table_row_count(&queue_table)));
+        let queue_count = appkit::table_row_count(&queue_table);
+        if queue_count != expected_queue_count {
+            return Err(format!("expected {expected_queue_count} queue rows, got {queue_count}"));
         }
         let q1 = appkit::table_row_text(&queue_table, 1);
         if !q1.contains("Back In Black") {
@@ -406,6 +415,50 @@ impl SelfTestRunner {
                 .is_some_and(|v| appkit::extract_text(&v).contains("YouTube Developers Live"))
         })?;
 
+        let is_playing = |mtm, window: &NSWindow| {
+            appkit::find_view_by_id(mtm, window, "transport.playPause")
+                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
+        };
+        // Space toggles play/pause wherever focus is, except while typing in the search field.
+        {
+            let playing = || is_playing(self.mtm, &self.window);
+            let focus_targets = [
+                ("table", table_view.clone()),
+                ("seek slider", appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+                    .ok_or("missing transport.seek")?),
+                ("next button", appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.next")
+                    .ok_or("missing transport.next")?),
+            ];
+            for (name, view) in focus_targets {
+                appkit::focus_view(&self.window, &view);
+                let before = playing();
+                appkit::send_app_key_event(self.mtm, &self.window, " ", 49, NSEventModifierFlags::empty())?;
+                if playing() == before {
+                    return Err(format!("Space did not toggle playback with {name} focused"));
+                }
+                appkit::send_app_key_event(self.mtm, &self.window, " ", 49, NSEventModifierFlags::empty())?;
+                if playing() != before {
+                    return Err(format!("second Space did not restore playback with {name} focused"));
+                }
+            }
+        }
+
+        // Cmd+Right and Cmd+Left skip tracks from the keyboard.
+        let bar_title = |mtm, window: &NSWindow| {
+            appkit::find_visible_view_by_id(mtm, window, "bar.title")
+                .map(|v| appkit::extract_text(&v))
+                .unwrap_or_default()
+        };
+        appkit::focus_view(&self.window, &table_view);
+        appkit::send_app_key_event(self.mtm, &self.window, "\u{F703}", 124, NSEventModifierFlags::Command)?;
+        if !bar_title(self.mtm, &self.window).contains("Back In Black") {
+            return Err("Cmd+Right did not skip to the next track".to_string());
+        }
+        appkit::send_app_key_event(self.mtm, &self.window, "\u{F702}", 123, NSEventModifierFlags::Command)?;
+        if !bar_title(self.mtm, &self.window).contains("YouTube Developers Live") {
+            return Err("Cmd+Left did not return to the previous track".to_string());
+        }
+
         // Toggle shuffle and repeat buttons.
         let shuffle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.shuffle")
             .ok_or("missing transport.shuffle")?;
@@ -414,10 +467,6 @@ impl SelfTestRunner {
             .ok_or("missing transport.repeat")?;
         appkit::click_control(&repeat_btn)?;
 
-        let is_playing = |mtm, window: &NSWindow| {
-            appkit::find_view_by_id(mtm, window, "transport.playPause")
-                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
-        };
         if has_output {
             // P-6: Seek slider to 50% once playing.
             appkit::wait_until("playing before seek", Duration::from_secs(15), || {
@@ -514,6 +563,13 @@ impl SelfTestRunner {
                     .is_some_and(|t| appkit::table_row_count(&t) >= 3)
         })?;
 
+        let drive_title = || {
+            let table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|view| appkit::resolve_table_view(&view))?;
+            let column = table.columnWithIdentifier(objc2_foundation::ns_string!("title"));
+            table.viewAtColumn_row_makeIfNecessary(column, 0, false)?.subviews().firstObject()
+        };
+        let original_title = drive_title().ok_or("missing first Drive title view")?;
         // S-9: focus search.field to return to previous search results.
         let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
             .ok_or("missing search.field")?;
@@ -521,6 +577,35 @@ impl SelfTestRunner {
         appkit::wait_until("returned to search view", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
                 .is_some_and(|v| appkit::extract_text(&v).contains("Songs"))
+        })?;
+
+        let reads = fixtures::first_page_reads();
+        appkit::select_table_row_by_cell_id(
+            self.mtm, &self.window, "library.panel", "library.playlist.PL_DRIVE_001",
+        )?;
+        appkit::wait_until("cached Drive rows visible", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Drive"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                    .and_then(|v| appkit::resolve_table_view(&v))
+                    .is_some_and(|t| appkit::table_row_count(&t) >= 3)
+        })?;
+        let restored_title = drive_title().ok_or("missing restored Drive title view")?;
+        if !std::ptr::eq(&*original_title, &*restored_title) {
+            return Err("reopening Drive rebuilt its first title and artwork view".into());
+        }
+        if fixtures::first_page_reads() != reads {
+            return Err("reopening Drive issued another playlist request".into());
+        }
+
+        let drive_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+            .and_then(|view| appkit::resolve_table_view(&view))
+            .ok_or("missing cached Drive table")?;
+        appkit::select_table_row(&drive_table, 0)?;
+        fixtures::swap_drive_duplicates();
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("selection follows reordered occurrence", Duration::from_secs(3), || {
+            drive_table.selectedRow() == 1
         })?;
 
         // A-3: Create new playlist via library.new button + sheet.
@@ -612,6 +697,31 @@ impl SelfTestRunner {
             appkit::table_row_count(&playlist_table) == 1
         })?;
 
+        Ok(shot)
+    }
+
+    fn check_home_shelves(&mut self) -> Result<String, String> {
+        appkit::invoke_menu_item_by_title(self.mtm, &["Home"])?;
+        appkit::wait_until("home.view after View > Home", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.view").is_some()
+        })?;
+        let first_shelf = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.shelf.0")
+            .ok_or("missing the first Home shelf")?;
+        let first_shelf_title = appkit::extract_text(&first_shelf);
+        if !first_shelf_title.contains("Quick picks") {
+            return Err(format!("signed-in Home should lead with Quick picks, got '{first_shelf_title}'"));
+        }
+        appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.spbagny8OjM")
+            .ok_or("missing the first Quick pick")?;
+        let shot = appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "06-home.png")?;
+
+        let row = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.FPl3OLmWLCY")
+            .ok_or("missing the second Trending row")?;
+        appkit::press_view(&row)?;
+        appkit::wait_until("bar.title shows the pressed row", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Sazón"))
+        })?;
         Ok(shot)
     }
 
