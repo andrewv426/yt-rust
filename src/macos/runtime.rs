@@ -280,6 +280,12 @@ impl RuntimeController {
             Effect::FetchSearchContinuation { generation, token } => {
                 self.workers.fetch_search_continuation(generation, token);
             }
+            Effect::FetchHome { generation } => {
+                self.workers.fetch_home(generation);
+            }
+            Effect::FetchForYou { generation } => {
+                self.workers.fetch_for_you(generation);
+            }
             Effect::StartBrowserSignIn { generation } => {
                 self.handle_start_browser_sign_in(generation);
             }
@@ -660,6 +666,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     controller.ui.render(&controller.app.borrow());
     controller.ui.show();
+    controller.dispatch(Message::LoadHome);
 
     #[cfg(debug_assertions)]
     if selftest_active {
