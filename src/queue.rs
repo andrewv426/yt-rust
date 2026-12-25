@@ -301,6 +301,36 @@ impl Queue {
         Some(id)
     }
 
+    /// Moves the entry with `id` to `to_index` (clamped to the end).
+    /// Returns `false` if `id` is unknown or the entry does not move.
+    pub fn move_entry(&mut self, id: EntryId, to_index: usize) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        let to = to_index.min(self.entries.len() - 1);
+        if from == to {
+            return false;
+        }
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
+        // keep play-next requests in visual order; in ordered mode drop ones left above current
+        if !self.requested_next.is_empty() {
+            let requested: HashSet<EntryId> = self.requested_next.drain(..).collect();
+            let start = if self.shuffle {
+                0
+            } else {
+                self.current_index().map_or(0, |idx| idx + 1)
+            };
+            self.requested_next.extend(
+                self.entries[start..]
+                    .iter()
+                    .map(|entry| entry.id)
+                    .filter(|id| requested.contains(id)),
+            );
+        }
+        true
+    }
+
     /// Reserve the natural successor without advancing history or marking it played.
     pub fn upcoming(&mut self) -> Option<&QueueEntry> {
         let (id, _) = self.next_choice(AdvanceCause::NaturalEnd, &mut rand::thread_rng())?;
@@ -864,5 +894,242 @@ mod tests {
         queue.clear();
         assert_eq!(queue.current_id(), None);
         assert_eq!(queue.entries_with_played().count(), 0);
+    }
+
+    fn entry_ids(queue: &Queue) -> Vec<EntryId> {
+        queue.entries().iter().map(|e| e.id).collect()
+    }
+
+    fn drain_ordered(queue: &mut Queue) -> Vec<EntryId> {
+        let mut played = Vec::new();
+        while let Some(next) = queue.upcoming().map(|e| e.id) {
+            assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(next));
+            played.push(next);
+        }
+        assert_eq!(queue.advance(AdvanceCause::NaturalEnd), None);
+        played
+    }
+
+    #[test]
+    fn move_entry_up_down_and_past_end_updates_upcoming_and_advance() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")]);
+        queue.select(ids[1]);
+        let history_before = queue.history().to_vec();
+
+        // move up (above current)
+        assert!(queue.move_entry(ids[3], 0));
+        assert_eq!(entry_ids(&queue), vec![ids[3], ids[0], ids[1], ids[2]]);
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert_eq!(queue.history(), history_before.as_slice());
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(ids[2]));
+
+        // move down (past the end clamps to last slot)
+        assert!(queue.move_entry(ids[0], 99));
+        assert_eq!(entry_ids(&queue), vec![ids[3], ids[1], ids[2], ids[0]]);
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert_eq!(queue.history(), history_before.as_slice());
+        assert_eq!(drain_ordered(&mut queue), vec![ids[2], ids[0]]);
+    }
+
+    #[test]
+    fn move_entry_noop_and_unknown_id_return_false() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C")]);
+        let before = queue.clone();
+
+        assert!(!queue.move_entry(ids[1], 1));
+        assert!(!queue.move_entry(ids[2], 99));
+        assert!(!queue.move_entry(EntryId(999), 0));
+        assert_eq!(queue, before);
+
+        let mut empty = Queue::new();
+        assert!(!empty.move_entry(ids[0], 0));
+    }
+
+    #[test]
+    fn move_entry_across_current_in_both_directions_and_moving_current() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")]);
+        queue.select(ids[1]);
+
+        // move entry from before current to directly after current
+        assert!(queue.move_entry(ids[0], 1));
+        assert_eq!(entry_ids(&queue), vec![ids[1], ids[0], ids[2], ids[3]]);
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(ids[0]));
+
+        // move entry from after current to before current
+        assert!(queue.move_entry(ids[2], 0));
+        assert_eq!(entry_ids(&queue), vec![ids[2], ids[1], ids[0], ids[3]]);
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(ids[0]));
+
+        // move current down past ids[0]
+        assert!(queue.move_entry(ids[1], 2));
+        assert_eq!(entry_ids(&queue), vec![ids[2], ids[0], ids[1], ids[3]]);
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert_eq!(queue.history(), &[ids[0]]);
+        assert_eq!(drain_ordered(&mut queue), vec![ids[3]]);
+    }
+
+    #[test]
+    fn move_entry_handles_duplicate_songs_by_entry_id() {
+        let mut queue = Queue::new();
+        let ids = queue.add([
+            song("same", "Same"),
+            song("mid", "Mid"),
+            song("same", "Same"),
+            song("end", "End"),
+        ]);
+
+        assert!(queue.move_entry(ids[2], 1));
+        assert_eq!(entry_ids(&queue), vec![ids[0], ids[2], ids[1], ids[3]]);
+        assert_eq!(queue.current_id(), Some(ids[0]));
+        assert_eq!(drain_ordered(&mut queue), vec![ids[2], ids[1], ids[3]]);
+    }
+
+    #[test]
+    fn move_entry_with_repeat_all_follows_new_wrap_order() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C")]);
+        queue.set_repeat(RepeatMode::All);
+        queue.select(ids[2]);
+
+        assert!(queue.move_entry(ids[1], 0));
+        assert_eq!(entry_ids(&queue), vec![ids[1], ids[0], ids[2]]);
+        assert_eq!(queue.current_id(), Some(ids[2]));
+
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(ids[1]));
+        assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(ids[1]));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(ids[0]));
+        assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(ids[0]));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(ids[2]));
+    }
+
+    #[test]
+    fn move_entry_reconciles_play_next_requests_with_shuffle_off() {
+        let mut queue = Queue::new();
+        let base = queue.add([song("a", "A"), song("b", "B")]);
+        let older = queue.play_next([song("n1", "N1")])[0];
+        let newer = queue.play_next([song("n2", "N2")])[0];
+        // order: [a(cur), n2, n1, b]
+
+        // swap the two play-next entries so n1 sits directly below current
+        assert!(queue.move_entry(older, 1));
+        assert_eq!(entry_ids(&queue), vec![base[0], older, newer, base[1]]);
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(older));
+
+        // move n1 above current; ordered mode drops it from upcoming even if shuffle turns on
+        assert!(queue.move_entry(older, 0));
+        assert_eq!(entry_ids(&queue), vec![older, base[0], newer, base[1]]);
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(newer));
+
+        let mut toggled = queue.clone();
+        toggled.set_shuffle(true);
+        assert_eq!(toggled.upcoming().map(|e| e.id), Some(newer));
+        assert_eq!(toggled.advance(AdvanceCause::NaturalEnd), Some(newer));
+
+        assert_eq!(drain_ordered(&mut queue), vec![newer, base[1]]);
+    }
+
+    #[test]
+    fn move_entry_drops_play_next_left_above_current_in_ordered_mode() {
+        let mut queue = Queue::new();
+        let base = queue.add([song("a", "A"), song("b", "B")]);
+        let n1 = queue.play_next([song("n1", "N1")])[0];
+        let n2 = queue.play_next([song("n2", "N2")])[0];
+        // order: [a(cur), n2, n1, b]
+
+        // dragging current below n2 leaves n2 above current, so n1 is next
+        assert!(queue.move_entry(base[0], 1));
+        assert_eq!(entry_ids(&queue), vec![n2, base[0], n1, base[1]]);
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(n1));
+
+        let mut toggled = queue.clone();
+        toggled.set_shuffle(true);
+        assert_eq!(toggled.upcoming().map(|e| e.id), Some(n1));
+        assert_eq!(toggled.advance(AdvanceCause::NaturalEnd), Some(n1));
+
+        assert_eq!(drain_ordered(&mut queue), vec![n1, base[1]]);
+    }
+
+    #[test]
+    fn move_entry_in_shuffle_keeps_reserved_pick_and_played_flags() {
+        let mut rng = StdRng::seed_from_u64(19);
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")]);
+        queue.set_shuffle(true);
+        queue.select(ids[1]);
+        let reserved = queue.upcoming().unwrap().id;
+        let history_before = queue.history().to_vec();
+        let played_before: HashSet<EntryId> = queue
+            .entries_with_played()
+            .filter_map(|(e, played)| played.then_some(e.id))
+            .collect();
+
+        assert!(queue.move_entry(reserved, 0));
+        assert!(queue.move_entry(ids[1], 3));
+        assert_eq!(queue.current_id(), Some(ids[1]));
+        assert_eq!(queue.history(), history_before.as_slice());
+        assert_eq!(
+            queue
+                .entries_with_played()
+                .filter_map(|(e, played)| played.then_some(e.id))
+                .collect::<HashSet<_>>(),
+            played_before
+        );
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(reserved));
+        assert_eq!(
+            queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng),
+            Some(reserved)
+        );
+    }
+
+    #[test]
+    fn move_entry_in_shuffle_plays_requested_entries_in_new_visual_order() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut queue = Queue::new();
+        queue.add([song("a", "A"), song("b", "B"), song("c", "C")]);
+        queue.set_shuffle(true);
+        let n1 = queue.play_next([song("n1", "N1")])[0];
+        let n2 = queue.play_next([song("n2", "N2")])[0];
+        let n3 = queue.play_next([song("n3", "N3")])[0];
+        // order: [a(cur), n3, n2, n1, b, c]
+
+        // move n1 to the very top (above current) and n2 to the very bottom
+        assert!(queue.move_entry(n1, 0));
+        assert!(queue.move_entry(n2, 99));
+        // order: [n1, a(cur), n3, b, c, n2]
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(n1));
+        assert_eq!(queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng), Some(n1));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(n3));
+        assert_eq!(queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng), Some(n3));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(n2));
+        assert_eq!(queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng), Some(n2));
+    }
+
+    #[test]
+    fn move_entry_in_shuffle_with_repeat_all_keeps_play_next_and_upcoming_consistent() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut queue = Queue::new();
+        let base = queue.add([song("a", "A"), song("b", "B")]);
+        queue.set_shuffle(true);
+        queue.set_repeat(RepeatMode::All);
+        let n1 = queue.play_next([song("n1", "N1")])[0];
+        let n2 = queue.play_next([song("n2", "N2")])[0];
+
+        assert!(queue.move_entry(n1, 1));
+        assert_eq!(queue.current_id(), Some(base[0]));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(n1));
+        assert_eq!(queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng), Some(n1));
+        assert_eq!(queue.upcoming().map(|e| e.id), Some(n2));
+        assert_eq!(queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng), Some(n2));
+
+        // subsequent shuffled picks stay consistent between upcoming and advance
+        for _ in 0..4 {
+            let next = queue.upcoming().unwrap().id;
+            assert_eq!(queue.advance_with_rng(AdvanceCause::NaturalEnd, &mut rng), Some(next));
+        }
     }
 }
