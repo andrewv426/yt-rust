@@ -19,8 +19,8 @@ use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_row_hover,
     color_subdued, color_text, font_medium, font_mono_digits, font_regular, font_semibold,
-    format_accessible_duration, format_duration, hex_color, install_tracking_area,
-    is_pointer_in_view, make_label, symbol_with_color,
+    format_accessible_duration, format_duration, install_tracking_area,
+    is_pointer_in_view, make_label, rgba, symbol_with_color,
 };
 
 const PAD_X: f64 = 20.0;
@@ -180,7 +180,7 @@ impl HomeItemView {
         let duration = make_label(mtm, "", &font_mono_digits(13.0), &color_subdued());
         duration.setAlignment(NSTextAlignment::Right);
         let art_overlay = SurfaceView::new(mtm);
-        art_overlay.set_background(Some(hex_color(0x0C0B0A, 0.55)));
+        art_overlay.set_background(Some(rgba(0.0, 0.0, 0.0, 0.5)));
         art_overlay.set_corner_radius(4.0);
         let play_glyph = NSImageView::new(mtm);
         if let Some(img) =
