@@ -1,5 +1,6 @@
 pub mod accent;
 pub mod art;
+pub mod highlight;
 pub mod home;
 pub mod library;
 pub mod main_panel;
@@ -820,6 +821,7 @@ impl Ui {
                 pop.show(songs, playlists, anchor, edge, Some(anchor));
             })
         };
+        main_panel.set_on_add_to_playlist(on_add_to_playlist.clone());
 
         let now_playing = Rc::new(NowPlayingPanel::new(
             mtm,
