@@ -26,4 +26,5 @@ objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 objc2-javascript-core = "0.3"
 objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CAAnimation", "CALayer", "CAMediaTiming", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
 security-framework = "3"

@@ -18,7 +18,10 @@ use objc2_app_kit::{
     NSFontDescriptorAttributeName, NSFontDescriptorFeatureKey, NSFontFeatureSelectorIdentifierKey,
     NSFontFeatureSettingsAttribute, NSFontFeatureTypeIdentifierKey,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_quartz_core::{
+    CAKeyframeAnimation, CALayer, CAMediaTiming, CATransaction, kCAAnimationDiscrete,
+};
 
 pub fn inset_rect(r: NSRect, dx: f64, dy: f64) -> NSRect {
     NSRect::new(
@@ -1014,20 +1017,51 @@ impl ActionButton {
     }
 }
 
-pub struct EqualizerViewIvars {
-    phase: Cell<f64>,
-    playing: Cell<bool>,
-    timer: RefCell<Option<Retained<NSTimer>>>,
+const EQ_SIZE: f64 = 16.0;
+const EQ_BAR_WIDTH: f64 = 2.5;
+const EQ_BAR_GAP: f64 = 2.0;
+const EQ_BAR_INSET: f64 = 2.0;
+const EQ_BAR_OFFSETS: [f64; 3] = [0.0, 2.1, 4.2];
+const EQ_PAUSED: [f64; 3] = [0.45, 0.85, 0.60];
+const EQ_STEPS: usize = 18;
+const EQ_STEP_SECS: f64 = 0.12;
+
+/// Bar height as a fraction of the tallest bar, sampled over one full cycle.
+fn eq_heights(offset: f64) -> [f64; EQ_STEPS] {
+    std::array::from_fn(|i| {
+        let phase = std::f64::consts::TAU * i as f64 / EQ_STEPS as f64;
+        0.35 + 0.65 * ((phase + offset).sin() * 0.5 + 0.5)
+    })
 }
 
-impl Default for EqualizerViewIvars {
-    fn default() -> Self {
-        Self {
-            phase: Cell::new(0.0),
-            playing: Cell::new(false),
-            timer: RefCell::new(None),
-        }
-    }
+fn eq_bar_height(frac: f64) -> f64 {
+    (EQ_SIZE - 2.0 * EQ_BAR_INSET) * frac
+}
+
+fn eq_animation(offset: f64) -> Retained<CAKeyframeAnimation> {
+    let values: Vec<Retained<AnyObject>> = eq_heights(offset)
+        .iter()
+        .map(|frac| NSNumber::new_f64(eq_bar_height(*frac)).into())
+        .collect();
+    let anim = CAKeyframeAnimation::animationWithKeyPath(Some(ns_string!("bounds.size.height")));
+    unsafe { anim.setValues(Some(&NSArray::from_retained_slice(&values))) };
+    // Discrete steps let WindowServer composite about 8 times a second instead of every frame.
+    anim.setCalculationMode(unsafe { kCAAnimationDiscrete });
+    anim.setDuration(EQ_STEP_SECS * EQ_STEPS as f64);
+    anim.setRepeatCount(f32::INFINITY);
+    anim
+}
+
+fn without_implicit_actions(f: impl FnOnce()) {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    f();
+    CATransaction::commit();
+}
+
+pub struct EqualizerViewIvars {
+    playing: Cell<bool>,
+    bars: [Retained<CALayer>; 3],
 }
 
 define_class!(
@@ -1037,56 +1071,41 @@ define_class!(
     pub struct EqualizerView;
 
     impl EqualizerView {
-        #[unsafe(method(tick:))]
-        fn tick(&self, _timer: Option<&NSTimer>) {
-            if self.isHidden() || !self.ivars().playing.get() || reduce_motion() {
-                self.stop_timer();
-                return;
-            }
-            self.ivars().phase.set((self.ivars().phase.get() + 0.35) % (std::f64::consts::TAU));
-            self.setNeedsDisplay(true);
+        // Core Animation drops animations from layers that leave the window.
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            self.sync();
+        }
+
+        #[unsafe(method(viewDidHide))]
+        fn view_did_hide(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidHide] };
+            self.sync();
+        }
+
+        #[unsafe(method(viewDidUnhide))]
+        fn view_did_unhide(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidUnhide] };
+            self.sync();
         }
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            let bounds = self.bounds();
-            let accent = color_accent();
-            if reduce_motion() {
-                if let Some(img) = symbol_with_color(
-                    "speaker.wave.2.fill",
-                    11.0,
-                    unsafe { NSFontWeightSemibold },
-                    &accent,
-                ) {
-                    let sz = img.size();
-                    let dx = (bounds.size.width - sz.width) * 0.5;
-                    let dy = (bounds.size.height - sz.height) * 0.5;
-                    img.drawInRect(NSRect::new(NSPoint::new(dx, dy), sz));
-                }
+            if !reduce_motion() {
                 return;
             }
-            accent.setFill();
-            let bar_w = 2.5;
-            let gap = 2.0;
-            let total_w = bar_w * 3.0 + gap * 2.0;
-            let start_x = (bounds.size.width - total_w) * 0.5;
-            let max_h = (bounds.size.height - 4.0).max(8.0);
-            let p = self.ivars().phase.get();
-            let heights = if self.ivars().playing.get() {
-                [
-                    0.35 + 0.65 * ((p).sin() * 0.5 + 0.5),
-                    0.35 + 0.65 * ((p + 2.1).sin() * 0.5 + 0.5),
-                    0.35 + 0.65 * ((p + 4.2).sin() * 0.5 + 0.5),
-                ]
-            } else {
-                [0.45, 0.85, 0.60]
-            };
-            for (i, frac) in heights.iter().enumerate() {
-                let h = (max_h * frac).max(3.0);
-                let x = start_x + (i as f64) * (bar_w + gap);
-                let y = 2.0;
-                let r = NSRect::new(NSPoint::new(x, y), NSSize::new(bar_w, h));
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.0, 1.0).fill();
+            let bounds = self.bounds();
+            if let Some(img) = symbol_with_color(
+                "speaker.wave.2.fill",
+                11.0,
+                unsafe { NSFontWeightSemibold },
+                &color_accent(),
+            ) {
+                let sz = img.size();
+                let dx = (bounds.size.width - sz.width) * 0.5;
+                let dy = (bounds.size.height - sz.height) * 0.5;
+                img.drawInRect(NSRect::new(NSPoint::new(dx, dy), sz));
             }
         }
     }
@@ -1094,43 +1113,75 @@ define_class!(
 
 impl EqualizerView {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(EqualizerViewIvars::default());
+        let accent = color_accent().CGColor();
+        let left = (EQ_SIZE - EQ_BAR_WIDTH * 3.0 - EQ_BAR_GAP * 2.0) * 0.5;
+        let bars = std::array::from_fn(|i| {
+            let bar = CALayer::new();
+            bar.setAnchorPoint(NSPoint::ZERO);
+            bar.setPosition(NSPoint::new(left + i as f64 * (EQ_BAR_WIDTH + EQ_BAR_GAP), EQ_BAR_INSET));
+            bar.setBounds(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(EQ_BAR_WIDTH, eq_bar_height(EQ_PAUSED[i])),
+            ));
+            bar.setCornerRadius(1.0);
+            bar.setBackgroundColor(Some(&accent));
+            bar
+        });
+        let this = Self::alloc(mtm).set_ivars(EqualizerViewIvars { playing: Cell::new(false), bars });
         let view: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(16.0, 16.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(EQ_SIZE, EQ_SIZE))]
         };
         view.setAccessibilityElement(false);
+        view.setWantsLayer(true);
+        if let Some(root) = view.layer() {
+            for bar in &view.ivars().bars {
+                root.addSublayer(bar);
+            }
+        }
         view
     }
 
     pub fn set_playing(&self, playing: bool) {
         self.ivars().playing.set(playing);
-        if playing && !self.isHidden() && !reduce_motion() {
-            self.start_timer();
-        } else {
-            self.stop_timer();
-        }
+        self.sync();
+    }
+
+    fn sync(&self) {
+        let still = reduce_motion();
+        let animate = self.ivars().playing.get()
+            && !still
+            && !self.isHiddenOrHasHiddenAncestor()
+            && self.window().is_some();
+        let key = ns_string!("height");
+        without_implicit_actions(|| {
+            for (bar, offset) in self.ivars().bars.iter().zip(EQ_BAR_OFFSETS) {
+                bar.setHidden(still);
+                if !animate {
+                    bar.removeAnimationForKey(key);
+                } else if unsafe { bar.animationForKey(key) }.is_none() {
+                    bar.addAnimation_forKey(&eq_animation(offset), Some(key));
+                }
+            }
+        });
         self.setNeedsDisplay(true);
     }
+}
 
-    pub fn stop_timer(&self) {
-        if let Some(t) = self.ivars().timer.borrow_mut().take() {
-            t.invalidate();
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn start_timer(&self) {
-        if self.ivars().timer.borrow().is_some() {
-            return;
+    #[test]
+    fn equalizer_heights_stay_in_range_and_wrap_without_a_jump() {
+        // The steepest the sine can move in one step.
+        let max_step = 0.325 * std::f64::consts::TAU / EQ_STEPS as f64;
+        for offset in EQ_BAR_OFFSETS {
+            let heights = eq_heights(offset);
+            for (i, height) in heights.iter().enumerate() {
+                let next = heights[(i + 1) % EQ_STEPS];
+                assert!((0.35..=1.0).contains(height));
+                assert!((next - height).abs() <= max_step);
+            }
         }
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.12,
-                self,
-                sel!(tick:),
-                None,
-                true,
-            )
-        };
-        *self.ivars().timer.borrow_mut() = Some(timer);
     }
 }
