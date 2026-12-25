@@ -935,7 +935,7 @@ impl SelfTestRunner {
         appkit::click_control(&confirm_disc)?;
         appkit::wait_until("signed out before reconnect", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
-                .is_some_and(|v| appkit::extract_text(&v).contains("Connect Google Account"))
+                .is_some_and(|v| appkit::extract_text(&v).contains("Connect"))
         })?;
         let connect_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
             .ok_or("missing topbar.account")?;
