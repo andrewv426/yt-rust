@@ -11,4 +11,5 @@ pub mod model;
 pub mod my_mix;
 pub mod queue;
 pub mod song_search;
+pub mod suggest;
 pub mod youtube;
