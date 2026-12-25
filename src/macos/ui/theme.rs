@@ -1,12 +1,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::ptr::NonNull;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSBezierPath, NSButton, NSColor,
+    NSAccessibility, NSAppearance, NSAppearanceNameAccessibilityHighContrastAqua,
+    NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSBezierPath, NSButton, NSColor,
     NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSImageSymbolConfiguration, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
@@ -108,129 +112,223 @@ pub fn hex_color(hex: u32, alpha: f64) -> Retained<NSColor> {
     rgba(r, g, b, alpha)
 }
 
-// warm off-white. every translucent overlay is this color at some alpha
+const INK_DARK: u32 = 0xEDECE9;
+const INK_LIGHT: u32 = 0x171715;
+
+#[derive(Clone, Copy)]
+struct Token {
+    dark: (u32, f64),
+    light: (u32, f64),
+    dark_hc: (u32, f64),
+    light_hc: (u32, f64),
+}
+
+impl Token {
+    const fn pair(dark: (u32, f64), light: (u32, f64)) -> Self {
+        Self { dark, light, dark_hc: dark, light_hc: light }
+    }
+
+    const fn pick(self, is_dark: bool, is_hc: bool) -> (u32, f64) {
+        match (is_dark, is_hc) {
+            (true, true) => self.dark_hc,
+            (true, false) => self.dark,
+            (false, true) => self.light_hc,
+            (false, false) => self.light,
+        }
+    }
+}
+
+const CANVAS: Token = Token::pair((0x0F0F0E, 1.0), (0xFBFBF9, 1.0));
+const RAISED: Token = Token::pair((0x1B1B19, 1.0), (0xFFFFFF, 1.0));
+const INK: Token = Token::pair((INK_DARK, 1.0), (INK_LIGHT, 1.0));
+const INK2: Token = Token {
+    dark: (0x9B9992, 1.0),
+    light: (0x5F5D57, 1.0),
+    dark_hc: (INK_DARK, 1.0),
+    light_hc: (INK_LIGHT, 1.0),
+};
+const INK3: Token = Token::pair((0x66645E, 1.0), (0x98968F, 1.0));
+const HAIRLINE: Token = Token {
+    dark: (INK_DARK, 0.10),
+    light: (INK_LIGHT, 0.11),
+    dark_hc: (INK_DARK, 0.30),
+    light_hc: (INK_LIGHT, 0.30),
+};
+const HOVER: Token = Token::pair((INK_DARK, 0.055), (INK_LIGHT, 0.045));
+const SELECTION: Token = Token::pair((INK_DARK, 0.12), (INK_LIGHT, 0.09));
+
+fn dynamic_token(token: Token) -> Retained<NSColor> {
+    let provider = RcBlock::new(move |look: NonNull<NSAppearance>| -> NonNull<NSColor> {
+        let (aqua, dark_aqua, hc_aqua, hc_dark_aqua) = unsafe {
+            (
+                NSAppearanceNameAqua,
+                NSAppearanceNameDarkAqua,
+                NSAppearanceNameAccessibilityHighContrastAqua,
+                NSAppearanceNameAccessibilityHighContrastDarkAqua,
+            )
+        };
+        let names = NSArray::from_slice(&[aqua, dark_aqua, hc_aqua, hc_dark_aqua]);
+        let best = unsafe { look.as_ref() }.bestMatchFromAppearancesWithNames(&names);
+        let is_dark = best
+            .as_deref()
+            .is_some_and(|n| n == dark_aqua || n == hc_dark_aqua);
+        let is_hc = best
+            .as_deref()
+            .is_some_and(|n| n == hc_aqua || n == hc_dark_aqua)
+            || increase_contrast();
+        let (hex, alpha) = token.pick(is_dark, is_hc);
+        NonNull::new(Retained::autorelease_ptr(hex_color(hex, alpha))).unwrap()
+    });
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
+}
+
+pub fn canvas() -> Retained<NSColor> {
+    dynamic_token(CANVAS)
+}
+
+pub fn raised() -> Retained<NSColor> {
+    dynamic_token(RAISED)
+}
+
+pub fn ink() -> Retained<NSColor> {
+    dynamic_token(INK)
+}
+
+pub fn ink2() -> Retained<NSColor> {
+    dynamic_token(INK2)
+}
+
+pub fn ink3() -> Retained<NSColor> {
+    dynamic_token(INK3)
+}
+
+pub fn hairline() -> Retained<NSColor> {
+    dynamic_token(HAIRLINE)
+}
+
+pub fn hover() -> Retained<NSColor> {
+    dynamic_token(HOVER)
+}
+
+pub fn selection() -> Retained<NSColor> {
+    dynamic_token(SELECTION)
+}
+
+// dynamic ink at the given alpha for translucent overlays
 pub fn tint(alpha: f64) -> Retained<NSColor> {
-    hex_color(0xF4EFE8, alpha)
+    dynamic_token(Token::pair((INK_DARK, alpha), (INK_LIGHT, alpha)))
 }
 
 pub fn color_base() -> Retained<NSColor> {
-    hex_color(0x0C0B0A, 1.0)
+    canvas()
 }
 
 pub fn color_surface() -> Retained<NSColor> {
-    hex_color(0x161412, 1.0)
+    canvas()
 }
 
 pub fn color_elevated() -> Retained<NSColor> {
-    hex_color(0x201D1A, 1.0)
+    raised()
 }
 
 pub fn color_highlight() -> Retained<NSColor> {
-    hex_color(0x2B2723, 1.0)
+    hover()
 }
 
 pub fn color_dialog_bg() -> Retained<NSColor> {
-    hex_color(0x221F1C, 1.0)
+    raised()
 }
 
 pub fn color_popover_bg() -> Retained<NSColor> {
-    hex_color(0x26231F, 1.0)
+    raised()
 }
 
 pub fn color_tile_bg() -> Retained<NSColor> {
-    hex_color(0x27231F, 1.0)
+    hover()
 }
 
 pub fn color_control_bg() -> Retained<NSColor> {
-    hex_color(0x35302A, 1.0)
+    hover()
 }
 
 pub fn color_row_hover() -> Retained<NSColor> {
-    if increase_contrast() { tint(0.11) } else { tint(0.07) }
+    hover()
 }
 
 pub fn color_row_selected() -> Retained<NSColor> {
-    if increase_contrast() { tint(0.24) } else { tint(0.18) }
+    selection()
 }
 
 pub fn color_text() -> Retained<NSColor> {
-    hex_color(0xF4EFE8, 1.0)
+    ink()
 }
 
 pub fn color_subdued() -> Retained<NSColor> {
-    if increase_contrast() {
-        hex_color(0xD6CEC4, 1.0)
-    } else {
-        hex_color(0xB3AA9F, 1.0)
-    }
+    ink2()
 }
 
 pub fn color_subdued_selected() -> Retained<NSColor> {
-    hex_color(0xDCD4CA, 1.0)
+    ink2()
 }
 
 pub fn color_muted() -> Retained<NSColor> {
-    if increase_contrast() {
-        hex_color(0xA69C91, 1.0)
-    } else {
-        hex_color(0x776E65, 1.0)
-    }
+    ink3()
 }
 
 pub fn color_divider() -> Retained<NSColor> {
-    if increase_contrast() { tint(0.25) } else { tint(0.10) }
+    hairline()
 }
 
 pub fn color_accent() -> Retained<NSColor> {
-    hex_color(0xD9C29E, 1.0)
+    ink()
 }
 
 pub fn color_accent_fill() -> Retained<NSColor> {
-    hex_color(0x8B6646, 1.0)
+    ink()
 }
 
 pub fn color_accent_fill_hover() -> Retained<NSColor> {
-    hex_color(0x9A7352, 1.0)
+    ink()
 }
 
 pub fn color_accent_fill_disabled() -> Retained<NSColor> {
-    hex_color(0x3E3128, 1.0)
+    ink()
 }
 
 pub fn color_on_accent() -> Retained<NSColor> {
-    hex_color(0xF4EAD9, 1.0)
+    canvas()
 }
 
 pub fn color_pill() -> Retained<NSColor> {
-    hex_color(0xEEE6DA, 1.0)
+    ink()
 }
 
 pub fn color_pill_hover() -> Retained<NSColor> {
-    hex_color(0xF8F2EA, 1.0)
+    tint(0.88)
 }
 
 pub fn color_on_pill() -> Retained<NSColor> {
-    hex_color(0x1F1913, 1.0)
+    canvas()
 }
 
 pub fn color_track() -> Retained<NSColor> {
-    hex_color(0x4A443E, 1.0)
+    hairline()
 }
 
 pub fn color_track_disabled() -> Retained<NSColor> {
-    hex_color(0x2E2A26, 1.0)
+    hover()
 }
 
 pub fn color_inline_error_bg() -> Retained<NSColor> {
-    hex_color(0x301C1A, 1.0)
+    hover()
 }
 
 pub fn color_inline_error_border() -> Retained<NSColor> {
-    hex_color(0x733D38, 1.0)
+    hairline()
 }
 
 pub fn color_inline_error_text() -> Retained<NSColor> {
-    hex_color(0xFFB4AA, 1.0)
+    ink()
 }
 
 pub fn channel_avatar_color(seed: &str) -> Retained<NSColor> {
@@ -685,6 +783,7 @@ define_class!(
             let bounds = self.bounds();
             let enabled = self.isEnabled();
             let hovered = self.ivars().hovered.get() && enabled;
+            let pressed = enabled && self.cell().is_some_and(|c| c.isHighlighted());
             let style = self.ivars().style.get();
             let radius = match style {
                 ButtonStyle::Text => 6.0,
@@ -693,27 +792,25 @@ define_class!(
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
 
             match style {
-                ButtonStyle::SolidPill => {
+                ButtonStyle::SolidPill | ButtonStyle::SolidCircle | ButtonStyle::AccentCircle => {
                     let bg = if !enabled {
-                        hex_color(0xEEE6DA, 0.35)
+                        selection()
+                    } else if pressed {
+                        tint(0.78)
                     } else if hovered {
                         color_pill_hover()
                     } else {
-                        color_pill()
+                        ink()
                     };
                     bg.setFill();
                     path.fill();
                 }
                 ButtonStyle::OutlinedPill => {
                     if hovered {
-                        tint(0.08).setFill();
+                        hover().setFill();
                         path.fill();
                     }
-                    let stroke = if hovered {
-                        color_text()
-                    } else {
-                        color_muted()
-                    };
+                    let stroke = if hovered { ink() } else { ink3() };
                     stroke.setStroke();
                     let inset = inset_rect(bounds, 0.75, 0.75);
                     let r = (inset.size.height * 0.5).max(0.0);
@@ -723,21 +820,21 @@ define_class!(
                 }
                 ButtonStyle::RoundIcon => {
                     if hovered {
-                        color_highlight().setFill();
+                        hover().setFill();
                         path.fill();
                     }
                 }
                 ButtonStyle::RoundOutlined => {
                     if hovered {
-                        tint(0.12).setFill();
+                        selection().setFill();
                         path.fill();
                     }
                     let stroke = if !enabled {
-                        color_muted()
+                        ink3()
                     } else if hovered {
-                        color_text()
+                        ink()
                     } else {
-                        color_subdued()
+                        ink2()
                     };
                     stroke.setStroke();
                     let inset = inset_rect(bounds, 0.75, 0.75);
@@ -746,31 +843,9 @@ define_class!(
                     bpath.setLineWidth(1.25);
                     bpath.stroke();
                 }
-                ButtonStyle::AccentCircle => {
-                    let bg = if !enabled {
-                        color_accent_fill_disabled()
-                    } else if hovered {
-                        color_accent_fill_hover()
-                    } else {
-                        color_accent_fill()
-                    };
-                    bg.setFill();
-                    path.fill();
-                }
-                ButtonStyle::SolidCircle => {
-                    let bg = if !enabled {
-                        color_muted()
-                    } else if hovered {
-                        color_pill_hover()
-                    } else {
-                        color_pill()
-                    };
-                    bg.setFill();
-                    path.fill();
-                }
                 ButtonStyle::Text => {
                     if hovered {
-                        tint(0.08).setFill();
+                        hover().setFill();
                         path.fill();
                     }
                 }
@@ -784,7 +859,7 @@ define_class!(
                     bg.setFill();
                     path.fill();
                     if hovered {
-                        tint(0.15).setFill();
+                        hex_color(INK_DARK, 0.15).setFill();
                         path.fill();
                     }
                 }
@@ -792,31 +867,31 @@ define_class!(
 
             // Content: either symbol or title text
             let fg = match style {
-                ButtonStyle::SolidPill | ButtonStyle::SolidCircle => color_on_pill(),
-                ButtonStyle::AccentCircle => {
-                    if enabled { color_on_accent() } else { color_muted() }
+                ButtonStyle::SolidPill | ButtonStyle::SolidCircle | ButtonStyle::AccentCircle => {
+                    if enabled { canvas() } else { ink2() }
                 }
                 ButtonStyle::OutlinedPill | ButtonStyle::Text => {
                     if !enabled {
-                        color_muted()
+                        ink3()
                     } else if hovered {
-                        color_text()
+                        ink()
                     } else {
-                        color_subdued()
+                        ink2()
                     }
                 }
                 ButtonStyle::RoundIcon | ButtonStyle::RoundOutlined => {
                     if !enabled {
-                        color_muted()
+                        ink3()
                     } else if self.ivars().is_accent_active.get() {
                         color_accent()
                     } else if hovered {
-                        color_text()
+                        ink()
                     } else {
-                        color_subdued()
+                        ink2()
                     }
                 }
-                ButtonStyle::Avatar => color_text(),
+                //avatars stay dark in both appearances
+                ButtonStyle::Avatar => hex_color(INK_DARK, 1.0),
             };
 
             if self.ivars().is_loading.get() {
@@ -1170,6 +1245,113 @@ impl EqualizerView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_app_kit::{NSAppearanceName, NSColorSpace};
+
+    fn resolve_srgb(color: &NSColor, name: &NSAppearanceName) -> (f64, f64, f64, f64) {
+        let appearance = NSAppearance::appearanceNamed(name).expect("named appearance");
+        let resolved: RefCell<Option<Retained<NSColor>>> = RefCell::new(None);
+        let block = block2::StackBlock::new(|| {
+            *resolved.borrow_mut() = color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace());
+        });
+        appearance.performAsCurrentDrawingAppearance(&block);
+        let srgb = resolved.into_inner().expect("srgb conversion");
+        (
+            srgb.redComponent(),
+            srgb.greenComponent(),
+            srgb.blueComponent(),
+            srgb.alphaComponent(),
+        )
+    }
+
+    fn assert_hex_alpha(got: (f64, f64, f64, f64), hex: u32, alpha: f64, label: &str) {
+        let r = ((hex >> 16) & 0xFF) as f64 / 255.0;
+        let g = ((hex >> 8) & 0xFF) as f64 / 255.0;
+        let b = (hex & 0xFF) as f64 / 255.0;
+        let eps = 1e-4;
+        assert!(
+            (got.0 - r).abs() < eps
+                && (got.1 - g).abs() < eps
+                && (got.2 - b).abs() < eps
+                && (got.3 - alpha).abs() < eps,
+            "{label}: expected ({r:.4}, {g:.4}, {b:.4}, {alpha:.4}), got {got:?}"
+        );
+    }
+
+    #[test]
+    fn tokens_resolve_for_dark_and_light() {
+        let dark = unsafe { NSAppearanceNameDarkAqua };
+        let light = unsafe { NSAppearanceNameAqua };
+        let cases = [
+            ("canvas", canvas(), (0x0F0F0E, 1.0), (0xFBFBF9, 1.0)),
+            ("raised", raised(), (0x1B1B19, 1.0), (0xFFFFFF, 1.0)),
+            ("ink", ink(), (0xEDECE9, 1.0), (0x171715, 1.0)),
+            ("ink2", ink2(), (0x9B9992, 1.0), (0x5F5D57, 1.0)),
+            ("ink3", ink3(), (0x66645E, 1.0), (0x98968F, 1.0)),
+            ("hairline", hairline(), (0xEDECE9, 0.10), (0x171715, 0.11)),
+            ("hover", hover(), (0xEDECE9, 0.055), (0x171715, 0.045)),
+            ("selection", selection(), (0xEDECE9, 0.12), (0x171715, 0.09)),
+        ];
+        for (name, color, d, l) in cases {
+            assert_hex_alpha(resolve_srgb(&color, dark), d.0, d.1, &format!("{name} dark"));
+            assert_hex_alpha(resolve_srgb(&color, light), l.0, l.1, &format!("{name} light"));
+        }
+    }
+
+    #[test]
+    fn tokens_respect_increase_contrast() {
+        // appearanceNamed maps the high-contrast names back to aqua/darkaqua when the os setting is off
+        assert_eq!(INK2.pick(true, true), (0xEDECE9, 1.0));
+        assert_eq!(INK2.pick(false, true), (0x171715, 1.0));
+        assert_eq!(HAIRLINE.pick(true, true), (0xEDECE9, 0.30));
+        assert_eq!(HAIRLINE.pick(false, true), (0x171715, 0.30));
+        for token in [CANVAS, RAISED, INK, INK3, HOVER, SELECTION] {
+            assert_eq!(token.pick(true, true), token.pick(true, false));
+            assert_eq!(token.pick(false, true), token.pick(false, false));
+        }
+    }
+
+    #[test]
+    fn legacy_aliases_map_to_expected_tokens() {
+        for look in unsafe { [NSAppearanceNameDarkAqua, NSAppearanceNameAqua] } {
+            let c = resolve_srgb(&canvas(), look);
+            let r = resolve_srgb(&raised(), look);
+            let i = resolve_srgb(&ink(), look);
+            let i2 = resolve_srgb(&ink2(), look);
+            let i3 = resolve_srgb(&ink3(), look);
+            let h = resolve_srgb(&hairline(), look);
+            let hv = resolve_srgb(&hover(), look);
+            let s = resolve_srgb(&selection(), look);
+
+            assert_eq!(resolve_srgb(&color_base(), look), c);
+            assert_eq!(resolve_srgb(&color_surface(), look), c);
+            assert_eq!(resolve_srgb(&color_elevated(), look), r);
+            assert_eq!(resolve_srgb(&color_dialog_bg(), look), r);
+            assert_eq!(resolve_srgb(&color_popover_bg(), look), r);
+            assert_eq!(resolve_srgb(&color_highlight(), look), hv);
+            assert_eq!(resolve_srgb(&color_tile_bg(), look), hv);
+            assert_eq!(resolve_srgb(&color_control_bg(), look), hv);
+            assert_eq!(resolve_srgb(&color_row_hover(), look), hv);
+            assert_eq!(resolve_srgb(&color_row_selected(), look), s);
+            assert_eq!(resolve_srgb(&color_text(), look), i);
+            assert_eq!(resolve_srgb(&color_subdued(), look), i2);
+            assert_eq!(resolve_srgb(&color_subdued_selected(), look), i2);
+            assert_eq!(resolve_srgb(&color_muted(), look), i3);
+            assert_eq!(resolve_srgb(&color_divider(), look), h);
+            assert_eq!(resolve_srgb(&color_accent(), look), i);
+            assert_eq!(resolve_srgb(&color_accent_fill(), look), i);
+            assert_eq!(resolve_srgb(&color_accent_fill_hover(), look), i);
+            assert_eq!(resolve_srgb(&color_accent_fill_disabled(), look), i);
+            assert_eq!(resolve_srgb(&color_on_accent(), look), c);
+            assert_eq!(resolve_srgb(&color_pill(), look), i);
+            assert_eq!(resolve_srgb(&color_on_pill(), look), c);
+            assert_eq!(resolve_srgb(&color_track(), look), h);
+            assert_eq!(resolve_srgb(&color_track_disabled(), look), hv);
+            assert_eq!(resolve_srgb(&color_inline_error_bg(), look), hv);
+            assert_eq!(resolve_srgb(&color_inline_error_border(), look), h);
+            assert_eq!(resolve_srgb(&color_inline_error_text(), look), i);
+            assert_ne!(resolve_srgb(&color_on_accent(), look), resolve_srgb(&color_accent_fill(), look));
+        }
+    }
 
     #[test]
     fn equalizer_heights_stay_in_range_and_wrap_without_a_jump() {
