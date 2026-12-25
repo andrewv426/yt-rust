@@ -29,6 +29,8 @@ use crate::app::{
 use crate::catalog::MAX_SEARCH_MATCHES;
 use crate::model::{CatalogKind, CatalogRequest, PlaylistId, PlaylistItemId, Song, VideoId};
 
+use objc2_quartz_core::CAShapeLayer;
+
 use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
@@ -41,6 +43,7 @@ use super::theme::{
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
     make_label, make_spinner, make_wrapping_label, reduce_motion, symbol_with_color,
+    update_focus_ring_layer,
 };
 
 mod rows;
@@ -97,6 +100,8 @@ const COL_HEADER_BOTTOM_GAP: f64 = 4.0;
 
 pub struct LinkButtonIvars {
     hovered: Cell<bool>,
+    focused: Cell<bool>,
+    focus_layer: RefCell<Option<Retained<CAShapeLayer>>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -161,9 +166,36 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 3.0, 3.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().focused.set(true);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, true, 1.0, 3.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().focused.set(false);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, false, 1.0, 3.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), 1.0, 3.0);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), 1.0, 3.0);
         }
 
         #[unsafe(method(drawRect:))]
@@ -201,6 +233,8 @@ impl LinkButton {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(LinkButtonIvars {
             hovered: Cell::new(false),
+            focused: Cell::new(false),
+            focus_layer: RefCell::new(None),
             tracking_area: RefCell::new(None),
             on_click: RefCell::new(None),
         });
@@ -209,7 +243,7 @@ impl LinkButton {
         };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
@@ -264,6 +298,8 @@ fn link_text_attrs(
 
 pub struct SearchMatchViewIvars {
     hovered: Cell<bool>,
+    focused: Cell<bool>,
+    focus_layer: RefCell<Option<Retained<CAShapeLayer>>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     art: Retained<ArtView>,
     title_label: Retained<NSTextField>,
@@ -319,9 +355,36 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().focused.set(true);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, true, 2.0, 6.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().focused.set(false);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, false, 2.0, 6.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), 2.0, 6.0);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), 2.0, 6.0);
         }
 
         #[unsafe(method(drawRect:))]
@@ -360,6 +423,8 @@ impl SearchMatchView {
         subtitle_label.setAccessibilityElement(false);
         let this = Self::alloc(mtm).set_ivars(SearchMatchViewIvars {
             hovered: Cell::new(false),
+            focused: Cell::new(false),
+            focus_layer: RefCell::new(None),
             tracking_area: RefCell::new(None),
             art: art.clone(),
             title_label: title_label.clone(),
@@ -371,7 +436,7 @@ impl SearchMatchView {
         };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         btn.addSubview(&art);
         btn.addSubview(&title_label);
         btn.addSubview(&subtitle_label);

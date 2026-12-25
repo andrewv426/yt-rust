@@ -18,8 +18,9 @@ use objc2_foundation::{
 use crate::app::{App, Message, SidebarSelection};
 
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, color_row_hover, color_subdued, color_text,
-    font_regular, inset_rect, install_tracking_area, is_pointer_in_view, symbol_with_color,
+    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_row_hover,
+    color_subdued, color_text, font_regular, inset_rect, install_tracking_area, is_pointer_in_view,
+    symbol_with_color,
 };
 
 pub const TOOLBAR_H: f64 = 48.0;
@@ -157,6 +158,11 @@ define_class!(
         fn become_first_responder(&self) -> bool {
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
+                if let Some(editor) = self.currentEditor()
+                    && let Ok(tv) = editor.downcast::<NSTextView>()
+                {
+                    apply_field_editor_style(&tv);
+                }
                 if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                     cb(true);
                 }
@@ -167,6 +173,11 @@ define_class!(
         #[unsafe(method(textDidBeginEditing:))]
         fn text_did_begin_editing(&self, notification: &NSNotification) {
             let _: () = unsafe { msg_send![super(self), textDidBeginEditing: notification] };
+            if let Some(editor) = self.currentEditor()
+                && let Ok(tv) = editor.downcast::<NSTextView>()
+            {
+                apply_field_editor_style(&tv);
+            }
             if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                 cb(true);
             }

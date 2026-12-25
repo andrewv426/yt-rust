@@ -7,10 +7,11 @@ use objc2::runtime::NSObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSBezierPath, NSBorderType, NSEvent,
-    NSFontWeightSemibold, NSImageView, NSMenu, NSResponder, NSScrollView, NSTextAlignment,
-    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSFocusRingType, NSFontWeightSemibold, NSImageView, NSMenu, NSResponder, NSScrollView,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_quartz_core::CAShapeLayer;
 
 use crate::app::Message;
 use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
@@ -21,7 +22,7 @@ use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_row_hover,
     color_subdued, color_text, font_medium, font_mono_digits, font_regular, font_semibold,
     format_accessible_duration, format_duration, hex_color, install_tracking_area,
-    is_pointer_in_view, make_label, rgba, symbol_with_color,
+    is_pointer_in_view, make_label, rgba, symbol_with_color, update_focus_ring_layer,
 };
 
 const PAD_X: f64 = 24.0;
@@ -48,6 +49,8 @@ enum ItemShape {
 pub struct HomeItemIvars {
     shape: ItemShape,
     hovered: Cell<bool>,
+    focused: Cell<bool>,
+    focus_layer: RefCell<Option<Retained<CAShapeLayer>>>,
     pressed: Cell<bool>,
     current: Cell<bool>,
     playing: Cell<bool>,
@@ -91,15 +94,36 @@ define_class!(
             }
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0)
-                .fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().focused.set(true);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, true, -3.0, 6.0);
+            }
+            ok
         }
 
-        #[unsafe(method(focusRingMaskBounds))]
-        fn focus_ring_mask_bounds(&self) -> NSRect {
-            self.bounds()
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().focused.set(false);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, false, -3.0, 6.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), -3.0, 6.0);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), -3.0, 6.0);
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -199,6 +223,8 @@ impl HomeItemView {
         let this = Self::alloc(mtm).set_ivars(HomeItemIvars {
             shape,
             hovered: Cell::new(false),
+            focused: Cell::new(false),
+            focus_layer: RefCell::new(None),
             pressed: Cell::new(false),
             current: Cell::new(false),
             playing: Cell::new(false),
@@ -216,6 +242,7 @@ impl HomeItemView {
             on_menu: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        view.setFocusRingType(NSFocusRingType::None);
         let iv = view.ivars();
         view.addSubview(&iv.art);
         view.addSubview(&iv.art_overlay);

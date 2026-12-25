@@ -15,13 +15,14 @@ use objc2_app_kit::{
     NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSImageSymbolConfiguration, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSResponder, NSTableView, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWorkspace,
+    NSResponder, NSTableView, NSTextAlignment, NSTextField, NSTextView, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWorkspace,
 };
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSFontDescriptorAttributeName, NSFontDescriptorFeatureKey, NSFontFeatureSelectorIdentifierKey,
-    NSFontFeatureSettingsAttribute, NSFontFeatureTypeIdentifierKey,
+    NSBackgroundColorAttributeName, NSFontDescriptorAttributeName, NSFontDescriptorFeatureKey,
+    NSFontFeatureSelectorIdentifierKey, NSFontFeatureSettingsAttribute,
+    NSFontFeatureTypeIdentifierKey, NSForegroundColorAttributeName,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, ns_string};
 use objc2_quartz_core::{
@@ -477,6 +478,88 @@ pub fn format_accessible_duration(secs: u64) -> String {
     parts.join(" ")
 }
 
+pub fn apply_field_editor_style(tv: &NSTextView) {
+    let caret = ink();
+    let sel_bg = selection();
+    tv.setInsertionPointColor(Some(&caret));
+    let attrs: Retained<NSDictionary<objc2_foundation::NSAttributedStringKey, AnyObject>> = unsafe {
+        NSDictionary::from_slices(
+            &[NSBackgroundColorAttributeName, NSForegroundColorAttributeName],
+            &[
+                &*(&*sel_bg as *const NSColor as *const AnyObject),
+                &*(&*caret as *const NSColor as *const AnyObject),
+            ],
+        )
+    };
+    unsafe {
+        tv.setSelectedTextAttributes(&attrs);
+    }
+}
+
+// 2 pt ink focus ring; positive offset leaves a gap outside bounds, negative sits inside
+pub fn update_focus_ring_layer(
+    view: &NSView,
+    slot: &RefCell<Option<Retained<CAShapeLayer>>>,
+    focused: bool,
+    offset: f64,
+    corner_radius: f64,
+) {
+    if !focused || view.isHiddenOrHasHiddenAncestor() {
+        if let Some(layer) = slot.borrow().as_ref() {
+            without_implicit_actions(|| layer.setHidden(true));
+        }
+        return;
+    }
+    view.setWantsLayer(true);
+    if offset >= 0.0 {
+        view.setClipsToBounds(false);
+    }
+    let Some(root) = view.layer() else {
+        return;
+    };
+    if offset >= 0.0 {
+        root.setMasksToBounds(false);
+    }
+    let layer = {
+        let mut guard = slot.borrow_mut();
+        if let Some(existing) = guard.as_ref() {
+            existing.clone()
+        } else {
+            let l = CAShapeLayer::new();
+            l.setFillColor(None);
+            l.setLineWidth(2.0);
+            l.setZPosition(10.0);
+            root.addSublayer(&l);
+            *guard = Some(l.clone());
+            l
+        }
+    };
+    let bounds = view.bounds();
+    let inset_d = -(offset + 1.0);
+    let rect = inset_rect(bounds, inset_d, inset_d);
+    let r = if corner_radius >= bounds.size.height * 0.5 - 0.5 {
+        rect.size.height * 0.5
+    } else {
+        (corner_radius - inset_d).max(0.0)
+    };
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, r, r).CGPath();
+    let color = ink();
+    let cg = RefCell::new(None);
+    let block = block2::StackBlock::new(|| {
+        *cg.borrow_mut() = Some(color.CGColor());
+    });
+    view.effectiveAppearance()
+        .performAsCurrentDrawingAppearance(&block);
+    without_implicit_actions(|| {
+        layer.setFrame(bounds);
+        layer.setPath(Some(&path));
+        if let Some(cg) = cg.into_inner() {
+            layer.setStrokeColor(Some(&cg));
+        }
+        layer.setHidden(false);
+    });
+}
+
 pub fn make_label(
     mtm: MainThreadMarker,
     text: &str,
@@ -693,6 +776,8 @@ pub struct ActionButtonIvars {
     last_dot_key: Cell<Option<(Option<Accent>, bool)>>,
     morph_layer: RefCell<Option<Retained<CAShapeLayer>>>,
     morph_playing: Cell<Option<bool>>,
+    focused: Cell<bool>,
+    focus_layer: RefCell<Option<Retained<CAShapeLayer>>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -712,6 +797,8 @@ impl Default for ActionButtonIvars {
             last_dot_key: Cell::new(None),
             morph_layer: RefCell::new(None),
             morph_playing: Cell::new(None),
+            focused: Cell::new(false),
+            focus_layer: RefCell::new(None),
             tracking_area: RefCell::new(None),
             on_click: RefCell::new(None),
         }
@@ -780,10 +867,37 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().focused.set(true);
+                self.sync_focus_ring();
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().focused.set(false);
+                self.sync_focus_ring();
+            }
+            ok
+        }
+
+        #[unsafe(method(viewDidHide))]
+        fn view_did_hide(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidHide] };
+            self.sync_focus_ring();
+        }
+
         #[unsafe(method(setFrameSize:))]
         fn set_frame_size(&self, new_size: NSSize) {
             let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
             self.layout_overlay_layers();
+            self.sync_focus_ring();
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -791,22 +905,7 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
             self.sync_accent();
             self.sync_morph_color();
-        }
-
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            let bounds = self.bounds();
-            let radius = match self.ivars().style.get() {
-                ButtonStyle::RoundIcon
-                | ButtonStyle::RoundOutlined
-                | ButtonStyle::AccentCircle
-                | ButtonStyle::SolidCircle
-                | ButtonStyle::Avatar => bounds.size.height * 0.5,
-                ButtonStyle::SolidPill | ButtonStyle::OutlinedPill => bounds.size.height * 0.5,
-                ButtonStyle::Text => 6.0,
-            };
-            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            path.fill();
+            self.sync_focus_ring();
         }
 
         #[unsafe(method(drawRect:))]
@@ -1048,7 +1147,7 @@ impl ActionButton {
         btn.ivars().style.set(style);
         btn.setBordered(false);
         btn.setTitle(objc2_foundation::ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
@@ -1189,6 +1288,20 @@ impl ActionButton {
                 layer.setHidden(self.ivars().is_loading.get() || self.ivars().morph_playing.get().is_none());
             });
         }
+    }
+
+    fn sync_focus_ring(&self) {
+        let radius = match self.ivars().style.get() {
+            ButtonStyle::Text => 6.0,
+            _ => self.bounds().size.height * 0.5,
+        };
+        update_focus_ring_layer(
+            self,
+            &self.ivars().focus_layer,
+            self.ivars().focused.get() && self.isEnabled(),
+            2.0,
+            radius,
+        );
     }
 
     fn layout_overlay_layers(&self) {

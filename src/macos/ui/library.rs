@@ -22,12 +22,14 @@ use objc2_foundation::{
 
 use crate::app::{AccountState, App, Message, NewPlaylistSource, PlaylistSummary, PlaylistsLoadState, SidebarSelection};
 
+use objc2_quartz_core::CAShapeLayer;
+
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, color_row_hover, color_subdued, color_text,
     color_tile_bg, font_medium, font_regular, increase_contrast, inset_rect, install_tracking_area,
     is_pointer_in_view, make_label, make_spinner, make_wrapping_label, symbol_with_color,
-    table_hovered_row,
+    table_hovered_row, update_focus_ring_layer,
 };
 
 pub struct AccountMenuTargetIvars {
@@ -55,6 +57,8 @@ pub struct SidebarItemButtonIvars {
     symbol_size: Cell<f64>,
     label_text: RefCell<String>,
     hovered: Cell<bool>,
+    focused: Cell<bool>,
+    focus_layer: RefCell<Option<Retained<CAShapeLayer>>>,
     active: Cell<bool>,
     rail: Cell<bool>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
@@ -123,14 +127,36 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                self.bounds(),
-                6.0,
-                6.0,
-            );
-            path.fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().focused.set(true);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, true, -3.0, 6.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().focused.set(false);
+                update_focus_ring_layer(self, &self.ivars().focus_layer, false, -3.0, 6.0);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), -3.0, 6.0);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            update_focus_ring_layer(self, &self.ivars().focus_layer, self.ivars().focused.get(), -3.0, 6.0);
         }
 
         #[unsafe(method(drawRect:))]
@@ -220,6 +246,8 @@ impl SidebarItemButton {
             symbol_size: Cell::new(symbol_size),
             label_text: RefCell::new(label.to_string()),
             hovered: Cell::new(false),
+            focused: Cell::new(false),
+            focus_layer: RefCell::new(None),
             active: Cell::new(false),
             rail: Cell::new(false),
             tracking_area: RefCell::new(None),
@@ -229,7 +257,7 @@ impl SidebarItemButton {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(32.0, 34.0))]
         };
         btn.setBordered(false);
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         let ns_label = NSString::from_str(label);
         btn.setTitle(&ns_label);
         btn.setAccessibilityLabel(Some(&ns_label));

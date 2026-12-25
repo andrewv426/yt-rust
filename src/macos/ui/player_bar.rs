@@ -564,7 +564,7 @@ define_class!(
                 ink().setStroke();
                 let rect = inset_rect(self.bounds(), 1.0, 1.0);
                 let path = NSBezierPath::bezierPathWithRect(rect);
-                path.setLineWidth(1.0);
+                path.setLineWidth(2.0);
                 path.stroke();
             }
         }
@@ -1160,9 +1160,9 @@ define_class!(
 
             if self.ivars().focused.get() {
                 ink().setStroke();
-                let inset = inset_rect(bounds, 1.0, 2.0);
+                let inset = inset_rect(bounds, 1.0, 1.0);
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 3.0, 3.0);
-                path.setLineWidth(1.0);
+                path.setLineWidth(2.0);
                 path.stroke();
             }
         }
