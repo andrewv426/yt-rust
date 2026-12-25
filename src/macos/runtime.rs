@@ -152,7 +152,7 @@ impl AppLifecycleDelegate {
 
 struct RuntimeController {
     mtm: MainThreadMarker,
-    app: RefCell<App>,
+    app: Rc<RefCell<App>>,
     player: AudioPlayer,
     audio_auth: AudioAuth,
     ui: Ui,
@@ -664,11 +664,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
 
-    let ui = Ui::new(mtm, Rc::clone(&send));
+    let app = Rc::new(RefCell::new(App::new(write_enabled)));
+    let ui = Ui::new(mtm, Rc::clone(&send), Rc::clone(&app));
 
     let controller = Rc::new(RuntimeController {
         mtm,
-        app: RefCell::new(App::new(write_enabled)),
+        app,
         player,
         audio_auth,
         ui,
