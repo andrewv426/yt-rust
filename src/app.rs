@@ -2286,6 +2286,10 @@ impl App {
             .map(|p| &p.content)
     }
 
+    pub fn loaded_playlists(&self) -> impl Iterator<Item = &PlaylistContentState> {
+        self.playlist_cache.iter().map(|p| &p.content)
+    }
+
     fn complete_entries_mut(&mut self, id: &PlaylistId) -> Option<&mut Vec<PlaylistEntry>> {
         // a partial list still has a page token issued before the edit
         let cached = self

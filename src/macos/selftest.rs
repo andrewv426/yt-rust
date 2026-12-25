@@ -101,6 +101,7 @@ impl SelfTestRunner {
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
+        self.run_step("search suggestions, keyboard navigation, and slash shortcut", Self::check_search_suggestions);
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
         self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
 
@@ -134,6 +135,9 @@ impl SelfTestRunner {
             .ok_or("missing visible search.field")?;
         if !appkit::is_view_focused(&self.window, &search_field) {
             return Err("search.field is not first responder at launch".to_string());
+        }
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
+            return Err("search.suggestions should not open on its own at launch".to_string());
         }
         appkit::wait_until("Home shelves at launch", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.yBLebDvxH_U").is_some()
@@ -238,7 +242,8 @@ impl SelfTestRunner {
             .ok_or("missing search.field")?;
         appkit::focus_view(&self.window, &search_field);
 
-        // Down arrow in search.field moves focus to content.table and selects row 0.
+        // First Esc clears the submitted text (suggestions closed), then Down on an empty signed-out field enters the table.
+        appkit::send_key_event(&self.window, "\u{1b}", 53, NSEventModifierFlags::empty())?;
         appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
 
         let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
@@ -1199,6 +1204,227 @@ impl SelfTestRunner {
         Ok(format!(
             "{loading_shot}, {offline_shot}, {empty_shot}, {not_found_shot}, {scrolled_shot}, {banner_shot}, {reconnect_side_shot}, {reconnect_rail_shot}"
         ))
+    }
+
+    fn check_search_suggestions(&mut self) -> Result<String, String> {
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        let close_suggestions = || {
+            appkit::send_key_event(&self.window, "\u{1b}", 53, NSEventModifierFlags::empty())
+        };
+        let click_in_view = |view: &objc2_app_kit::NSView| -> Result<(), String> {
+            use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+            use objc2_foundation::{NSDefaultRunLoopMode, NSPoint, NSProcessInfo};
+            let rect = appkit::view_frame_in_window(view);
+            let pt = NSPoint::new(rect.origin.x + rect.size.width * 0.5, rect.origin.y + rect.size.height * 0.5);
+            let uptime = NSProcessInfo::processInfo().systemUptime();
+            let down = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseDown, pt, NSEventModifierFlags::empty(), uptime, self.window.windowNumber(), None, 0, 1, 1.0,
+            ).ok_or("failed to build mouseDown event")?;
+            let up = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseUp, pt, NSEventModifierFlags::empty(), uptime + 0.01, self.window.windowNumber(), None, 0, 1, 0.0,
+            ).ok_or("failed to build mouseUp event")?;
+            let app = NSApplication::sharedApplication(self.mtm);
+            // post mouseUp first so NSTextView's mouseDown tracking loop returns instead of hanging
+            app.postEvent_atStart(&up, true);
+            app.sendEvent(&down);
+            // drain mouseUp when the click landed outside a tracking loop (e.g. content.header)
+            if let Some(leftover) = unsafe {
+                app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::LeftMouseUp,
+                    None,
+                    NSDefaultRunLoopMode,
+                    true,
+                )
+            } {
+                app.sendEvent(&leftover);
+            }
+            appkit::pump_run_loop(0.15);
+            Ok(())
+        };
+
+        let field_value = || {
+            search_field
+                .retain()
+                .downcast::<objc2_app_kit::NSTextField>()
+                .map(|tf| tf.stringValue().to_string())
+                .unwrap_or_default()
+        };
+
+        // Ensure field is empty and suggestions start closed before clicking.
+        appkit::focus_view(&self.window, &search_field);
+        appkit::set_text_field_value(&self.window, &search_field, "")?;
+        close_suggestions()?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
+            close_suggestions()?;
+        }
+
+        // Click in empty field -> first 4 playlists, no search row.
+        click_in_view(&search_field)?;
+        appkit::wait_until("empty-field playlist suggestions", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some()
+        })?;
+        let empty_rows = appkit::find_views_with_prefix(self.mtm, &self.window, "search.suggestion.");
+        if empty_rows.is_empty() || empty_rows.len() > 4 {
+            return Err(format!("expected 1..=4 playlist rows on empty field, got {}", empty_rows.len()));
+        }
+        for row in &empty_rows {
+            if appkit::extract_text(row).contains("Search YouTube Music") {
+                return Err("empty field should not show the search row".to_string());
+            }
+        }
+        let empty_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "21-suggestions-empty.png",
+        )?;
+
+        // Type "d" -> search row, matching songs from cached playlists, and Drive playlist.
+        appkit::set_text_field_value(&self.window, &search_field, "d")?;
+        appkit::wait_until("typed suggestions for 'd'", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestion.0")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Search YouTube Music for \"d\""))
+        })?;
+        let mut texts = Vec::new();
+        for i in 0..10 {
+            let id = format!("search.suggestion.{i}");
+            let Some(v) = appkit::find_visible_view_by_id(self.mtm, &self.window, &id) else {
+                break;
+            };
+            texts.push(appkit::extract_text(&v));
+        }
+        if texts.len() < 3 {
+            return Err(format!("expected search + song + playlist rows for 'd', got {texts:?}"));
+        }
+        if !texts.iter().any(|t| t.contains("One More Time")) {
+            return Err(format!("missing cached song 'One More Time' for 'd': {texts:?}"));
+        }
+        let drive_idx = texts
+            .iter()
+            .position(|t| t.contains("Drive"))
+            .ok_or_else(|| format!("missing playlist 'Drive' for 'd': {texts:?}"))?;
+        let query_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "22-suggestions-query.png",
+        )?;
+
+        // Check popup stays inside window at minimum size 860x640.
+        let min_size = appkit::resize_window(&self.window, 860.0, 640.0);
+        let pop = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions")
+            .ok_or("suggestions disappeared at 860x640")?;
+        let pop_rect = appkit::view_frame_in_window(&pop);
+        if pop_rect.origin.x < 0.0
+            || pop_rect.origin.y < 0.0
+            || pop_rect.origin.x + pop_rect.size.width > min_size.width + 1.0
+            || pop_rect.origin.y + pop_rect.size.height > min_size.height + 1.0
+        {
+            return Err(format!("suggestions clipped at 860x640: {pop_rect:?}"));
+        }
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+
+        // First Esc closes the list and keeps the text; second Esc clears.
+        close_suggestions()?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
+            return Err("first Esc did not close suggestions".to_string());
+        }
+        if field_value() != "d" {
+            return Err(format!("first Esc did not keep query text: '{}'", field_value()));
+        }
+
+        // Down reopens with row 0 selected; Up wraps to last row, Down wraps back to 0, then move to Drive.
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &search_field) {
+            return Err("Down arrow stole focus from search.field".to_string());
+        }
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_none() {
+            return Err("Down arrow did not reopen suggestions".to_string());
+        }
+        let last_row = appkit::find_visible_view_by_id(
+            self.mtm,
+            &self.window,
+            &format!("search.suggestion.{}", texts.len() - 1),
+        )
+        .ok_or("missing last suggestion row")?;
+        appkit::send_key_event(&self.window, "\u{F700}", 126, NSEventModifierFlags::empty())?;
+        if !objc2_app_kit::NSAccessibility::isAccessibilitySelected(&*last_row) {
+            return Err("Up from row 0 did not wrap to last row".to_string());
+        }
+        let first_row = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestion.0")
+            .ok_or("missing search.suggestion.0")?;
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+        if !objc2_app_kit::NSAccessibility::isAccessibilitySelected(&*first_row) {
+            return Err("Down from last row did not wrap to row 0".to_string());
+        }
+        for _ in 0..drive_idx {
+            appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+        }
+        appkit::send_key_event(&self.window, "\r", 36, NSEventModifierFlags::empty())?;
+        appkit::wait_until("Drive opened from suggestion Return", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|h| appkit::extract_text(&h).contains("Drive"))
+        })?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
+            return Err("choosing a suggestion did not close the list".to_string());
+        }
+
+        // Return on a song suggestion plays it.
+        appkit::focus_view(&self.window, &search_field);
+        appkit::set_text_field_value(&self.window, &search_field, "da")?;
+        appkit::wait_until("song suggestion for 'da'", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestion.1")
+                .is_some_and(|v| appkit::extract_text(&v).contains("One More Time"))
+        })?;
+        // Down twice: row 0 (Search), then row 1 (One More Time).
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+        appkit::send_key_event(&self.window, "\r", 36, NSEventModifierFlags::empty())?;
+        appkit::wait_until("One More Time playing from suggestion Return", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("One More Time"))
+        })?;
+
+        // '/' focuses search.field from table without opening suggestions or inserting '/'.
+        let table = self.content_table()?;
+        appkit::focus_view(&self.window, &table);
+        appkit::send_app_key_event(self.mtm, &self.window, "/", 44, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &search_field) {
+            return Err("'/' did not focus search.field".to_string());
+        }
+        if field_value().contains('/') {
+            return Err("'/' was inserted into search.field".to_string());
+        }
+
+        // Tab closes suggestions and moves focus away.
+        appkit::set_text_field_value(&self.window, &search_field, "da")?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_none() {
+            return Err("typing 'da' did not open suggestions".to_string());
+        }
+        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
+            return Err("Tab did not close suggestions".to_string());
+        }
+
+        // Second Esc clears search text when suggestions are closed.
+        appkit::focus_view(&self.window, &search_field);
+        close_suggestions()?;
+        if !field_value().is_empty() {
+            return Err(format!("Esc with suggestions closed did not clear text: '{}'", field_value()));
+        }
+
+        // Click outside closes suggestions.
+        appkit::set_text_field_value(&self.window, &search_field, "dr")?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_none() {
+            return Err("typing 'dr' did not open suggestions".to_string());
+        }
+        let outside = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+            .ok_or("missing bar.title")?;
+        click_in_view(&outside)?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
+            return Err("clicking outside did not close suggestions".to_string());
+        }
+
+        Ok(format!("{empty_shot}, {query_shot}"))
     }
 
     fn check_resize_and_accessibility(&mut self) -> Result<String, String> {

@@ -139,10 +139,24 @@ impl SearchBoxView {
     }
 }
 
+type BoolCallback = RefCell<Option<Box<dyn Fn() -> bool>>>;
+type TextCallback = RefCell<Option<Box<dyn Fn(String)>>>;
+
+pub struct SearchHandlers {
+    pub on_text_change: Box<dyn Fn(String)>,
+    pub on_open: Box<dyn Fn()>,
+    pub on_close: Box<dyn Fn()>,
+    pub on_escape: Box<dyn Fn() -> bool>,
+    pub on_submit: Box<dyn Fn(String)>,
+    pub on_arrow_down: Box<dyn Fn()>,
+    pub on_arrow_up: Box<dyn Fn() -> bool>,
+}
+
 pub struct SearchFieldIvars {
     on_focus: RefCell<Option<Box<dyn Fn(bool)>>>,
     on_mouse_down: RefCell<Option<Box<dyn Fn()>>>,
-    on_text_change: RefCell<Option<Box<dyn Fn(String)>>>,
+    on_text_change: TextCallback,
+    on_open_suggestions: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Default for SearchFieldIvars {
@@ -151,6 +165,7 @@ impl Default for SearchFieldIvars {
             on_focus: RefCell::new(None),
             on_mouse_down: RefCell::new(None),
             on_text_change: RefCell::new(None),
+            on_open_suggestions: RefCell::new(None),
         }
     }
 }
@@ -259,6 +274,10 @@ pub struct SearchDelegateIvars {
     search_box: Weak<SearchBoxView>,
     search_icon: Weak<NSImageView>,
     on_arrow_down: RefCell<Option<Box<dyn Fn()>>>,
+    on_arrow_up: BoolCallback,
+    on_escape: BoolCallback,
+    on_submit: TextCallback,
+    on_close_suggestions: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 define_class!(
@@ -272,13 +291,14 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for SearchFieldDelegate {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _notification: &NSNotification) {
-            if let Some(field) = self.ivars().search_field.load() {
-                (self.ivars().send)(Message::UpdateSearchInput(field.stringValue().to_string()));
-            }
+            // textDidChange on GlobalSearchField handles typing and selftest updates once
         }
 
         #[unsafe(method(controlTextDidEndEditing:))]
         fn control_text_did_end_editing(&self, _notification: &NSNotification) {
+            if let Some(cb) = self.ivars().on_close_suggestions.borrow().as_ref() {
+                cb();
+            }
             if let Some(box_view) = self.ivars().search_box.load()
                 && box_view.set_focused(false)
                 && let Some(icon) = self.ivars().search_icon.load()
@@ -306,7 +326,11 @@ define_class!(
         fn search_submitted(&self, _sender: Option<&NSObject>) {
             if let Some(field) = self.ivars().search_field.load() {
                 let query = field.stringValue().to_string();
-                (self.ivars().send)(Message::SubmitSearch(query));
+                if let Some(cb) = self.ivars().on_submit.borrow().as_ref() {
+                    cb(query);
+                } else {
+                    (self.ivars().send)(Message::SubmitSearch(query));
+                }
             }
         }
     }
@@ -317,11 +341,20 @@ impl SearchFieldDelegate {
         if command_selector == sel!(insertNewline:) {
             if let Some(field) = self.ivars().search_field.load() {
                 let query = field.stringValue().to_string();
-                (self.ivars().send)(Message::SubmitSearch(query));
+                if let Some(cb) = self.ivars().on_submit.borrow().as_ref() {
+                    cb(query);
+                } else {
+                    (self.ivars().send)(Message::SubmitSearch(query));
+                }
             }
             return true;
         }
         if command_selector == sel!(cancelOperation:) {
+            if let Some(cb) = self.ivars().on_escape.borrow().as_ref()
+                && cb()
+            {
+                return true;
+            }
             if let Some(field) = self.ivars().search_field.load() {
                 field.setStringValue(ns_string!(""));
             }
@@ -333,6 +366,18 @@ impl SearchFieldDelegate {
                 cb();
             }
             return true;
+        }
+        if command_selector == sel!(moveUp:) {
+            if let Some(cb) = self.ivars().on_arrow_up.borrow().as_ref() {
+                return cb();
+            }
+            return false;
+        }
+        if command_selector == sel!(insertTab:) || command_selector == sel!(insertBacktab:) {
+            if let Some(cb) = self.ivars().on_close_suggestions.borrow().as_ref() {
+                cb();
+            }
+            return false;
         }
         false
     }
@@ -404,6 +449,10 @@ impl TopBar {
             search_box: Weak::from_retained(&search_box),
             search_icon: Weak::from_retained(&search_icon),
             on_arrow_down: RefCell::new(Some(Box::new(on_arrow_down))),
+            on_arrow_up: RefCell::new(None),
+            on_escape: RefCell::new(None),
+            on_submit: RefCell::new(None),
+            on_close_suggestions: RefCell::new(None),
         };
         let search_delegate: Retained<SearchFieldDelegate> = unsafe {
             msg_send![super(SearchFieldDelegate::alloc(mtm).set_ivars(search_delegate_ivars)), init]
@@ -444,7 +493,13 @@ impl TopBar {
         {
             let send_click = send.clone();
             let is_search_flag = last_sidebar_is_search.clone();
+            let field_weak = Weak::from_retained(&search_field);
             *search_field.ivars().on_mouse_down.borrow_mut() = Some(Box::new(move || {
+                if let Some(field) = field_weak.load()
+                    && let Some(cb) = field.ivars().on_open_suggestions.borrow().as_ref()
+                {
+                    cb();
+                }
                 if !is_search_flag.get() {
                     send_click(Message::SelectSidebar(SidebarSelection::Search));
                 }
@@ -456,10 +511,13 @@ impl TopBar {
             let field_weak = Weak::from_retained(&search_field);
             let is_search_flag = last_sidebar_is_search.clone();
             *search_box.ivars().on_click.borrow_mut() = Some(Box::new(move || {
-                if let Some(field) = field_weak.load()
-                    && let Some(win) = field.window()
-                {
-                    let _ = win.makeFirstResponder(Some(&field));
+                if let Some(field) = field_weak.load() {
+                    if let Some(win) = field.window() {
+                        let _ = win.makeFirstResponder(Some(&field));
+                    }
+                    if let Some(cb) = field.ivars().on_open_suggestions.borrow().as_ref() {
+                        cb();
+                    }
                 }
                 if !is_search_flag.get() {
                     send_box_click(Message::SelectSidebar(SidebarSelection::Search));
@@ -523,6 +581,20 @@ impl TopBar {
             cond_title: RefCell::new(String::new()),
             last_sidebar_is_search,
         }
+    }
+
+    pub fn search_box_view(&self) -> &NSView {
+        &self.search_box
+    }
+
+    pub fn set_suggestion_handlers(&self, handlers: SearchHandlers) {
+        *self.search_field.ivars().on_text_change.borrow_mut() = Some(handlers.on_text_change);
+        *self.search_field.ivars().on_open_suggestions.borrow_mut() = Some(handlers.on_open);
+        *self.search_delegate.ivars().on_close_suggestions.borrow_mut() = Some(handlers.on_close);
+        *self.search_delegate.ivars().on_escape.borrow_mut() = Some(handlers.on_escape);
+        *self.search_delegate.ivars().on_submit.borrow_mut() = Some(handlers.on_submit);
+        *self.search_delegate.ivars().on_arrow_down.borrow_mut() = Some(handlers.on_arrow_down);
+        *self.search_delegate.ivars().on_arrow_up.borrow_mut() = Some(handlers.on_arrow_up);
     }
 
     pub fn focus_search(&self) {

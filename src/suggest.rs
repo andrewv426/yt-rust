@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::app::{PlaylistContentState, PlaylistItemKind, PlaylistSummary};
 use crate::model::Song;
@@ -144,6 +145,128 @@ fn mark_matches(text: &str, terms: &[&str], matched: &mut [bool]) -> bool {
     false
 }
 
+/// Returns UTF-8 byte ranges in `text` for word prefixes matching any term in `query`.
+/// Ignores case, accents, and straight or curly apostrophes so UI spans match `suggest`.
+pub fn matched_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    let folded_query = fold_owned(query);
+    let terms: Vec<&str> = folded_query
+        .split(is_separator)
+        .filter(|word| !word.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranges = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if !ch.is_alphanumeric() && !is_apostrophe(ch) {
+            chars.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some(&(idx, c)) = chars.peek() {
+            if c.is_alphanumeric() || is_apostrophe(c) || is_combining_mark(c) {
+                end = idx + c.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut word_start = start;
+        while let Some(c) = text[word_start..end].chars().next() {
+            if is_apostrophe(c) {
+                word_start += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if word_start >= end {
+            continue;
+        }
+        let word = &text[word_start..end];
+        let mut best_len = 0usize;
+        for term in &terms {
+            if let Some(len) = matched_prefix_len(word, term) {
+                best_len = best_len.max(len);
+            }
+        }
+        if best_len > 0 {
+            ranges.push(word_start..(word_start + best_len));
+        }
+    }
+    ranges
+}
+
+fn matched_prefix_len(word: &str, term: &str) -> Option<usize> {
+    if word.is_ascii() && term.is_ascii() {
+        let term_bytes = term.as_bytes();
+        let mut ti = 0;
+        for (i, &b) in word.as_bytes().iter().enumerate() {
+            if b == b'\'' {
+                continue;
+            }
+            if b.to_ascii_lowercase() != term_bytes[ti] {
+                return None;
+            }
+            ti += 1;
+            if ti == term_bytes.len() {
+                return Some(i + 1);
+            }
+        }
+        return None;
+    }
+
+    let folded_word = fold(word);
+    if !folded_word.starts_with(term) {
+        return None;
+    }
+    let mut folded_prefix = String::new();
+    let mut matched_end = None;
+    for (idx, c) in word.char_indices() {
+        let end = idx + c.len_utf8();
+        if is_apostrophe(c) {
+            continue;
+        }
+        let piece = fold_non_ascii(&word[idx..end]);
+        if matched_end.is_some() {
+            // keep trailing combining marks attached to the matched base character
+            if fold(&word[..end]) == folded_prefix {
+                matched_end = Some(end);
+                continue;
+            }
+            break;
+        }
+        if piece.is_empty() {
+            continue;
+        }
+        folded_prefix.push_str(&piece);
+        if folded_prefix.len() >= term.len() {
+            if folded_prefix.starts_with(term) {
+                matched_end = Some(end);
+            } else {
+                return None;
+            }
+        }
+    }
+    matched_end
+}
+
+fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}')
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 fn is_separator(c: char) -> bool {
     !c.is_alphanumeric()
 }
@@ -160,17 +283,37 @@ fn word_starts_with(word: &str, term: &str, ascii_haystack: bool) -> bool {
 
 fn fold(s: &str) -> Cow<'_, str> {
     if s.is_ascii() {
-        Cow::Borrowed(s)
+        if !s.as_bytes().contains(&b'\'') {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(
+                s.chars()
+                    .filter(|&c| c != '\'')
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect(),
+            )
+        }
     } else {
-        Cow::Owned(fold_non_ascii(s))
+        let folded = fold_non_ascii(s);
+        if folded.contains(is_apostrophe) {
+            Cow::Owned(folded.chars().filter(|&c| !is_apostrophe(c)).collect())
+        } else {
+            Cow::Owned(folded)
+        }
     }
 }
 
 fn fold_owned(s: &str) -> String {
     if s.is_ascii() {
-        s.to_ascii_lowercase()
+        s.chars()
+            .filter(|&c| c != '\'')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
     } else {
         fold_non_ascii(s)
+            .chars()
+            .filter(|&c| !is_apostrophe(c))
+            .collect()
     }
 }
 
@@ -439,5 +582,91 @@ mod tests {
     fn non_ascii_query_against_ascii_haystack_does_not_match_or_panic() {
         let content = [loaded(vec![song("v1", "Daft Punk", &["Artist"])])];
         assert!(suggest("김", &[], &content).songs.is_empty());
+    }
+
+    #[test]
+    fn apostrophes_straight_and_curly_match_with_or_without_query_apostrophe() {
+        let playlists = vec![
+            playlist("p1", "Don't Stop Believin'"),
+            playlist("p2", "Don\u{2019}t Worry"),
+        ];
+        let content = [loaded(vec![
+            song("straight", "Don't Stop", &["Fleetwood Mac"]),
+            song("curly", "Don\u{2019}t Stop", &["Fleetwood Mac"]),
+            song("left_curly", "Don\u{2018}t Stop", &["Fleetwood Mac"]),
+            song("plain", "Dont Stop", &["Fleetwood Mac"]),
+        ])];
+
+        for q in ["dont", "don't", "don\u{2019}t", "DON'T", "stop don", "don't stop"] {
+            assert_eq!(
+                song_ids(&suggest(q, &playlists, &content)),
+                vec!["straight", "curly", "left_curly", "plain"],
+                "query={q:?}"
+            );
+        }
+        for q in ["dont", "don't", "don\u{2019}t"] {
+            assert_eq!(
+                playlist_ids(&suggest(q, &playlists, &content)),
+                vec!["p1", "p2"],
+                "playlist query={q:?}"
+            );
+        }
+        assert!(suggest("'", &playlists, &content).songs.is_empty());
+        assert!(suggest("\u{2019}", &playlists, &content).playlists.is_empty());
+    }
+
+    #[test]
+    fn matched_ranges_cover_prefixes_apostrophes_and_accents() {
+        fn slice<'a>(text: &'a str, query: &str) -> Vec<&'a str> {
+            matched_ranges(text, query)
+                .into_iter()
+                .map(|r| &text[r])
+                .collect()
+        }
+        assert_eq!(slice("Dancing Queen", "da"), vec!["Da"]);
+        assert_eq!(slice("Don't Stop", "dont"), vec!["Don't"]);
+        assert_eq!(slice("Don\u{2019}t Stop", "dont"), vec!["Don\u{2019}t"]);
+        assert_eq!(slice("Don't Stop", "don't"), vec!["Don't"]);
+        assert_eq!(slice("Don't Stop", "stop don"), vec!["Don", "Stop"]);
+        assert_eq!(slice("Café Classics", "cafe"), vec!["Café"]);
+        assert_eq!(slice("Beyonce\u{0301} Intro", "beyonce"), vec!["Beyonce\u{0301}"]);
+        assert_eq!(slice("Daft Get", "da daf"), vec!["Daf"]);
+        assert_eq!(slice("'Tis the Season", "tis"), vec!["Tis"]);
+        assert!(matched_ranges("One More Time", "da").is_empty());
+        assert!(matched_ranges("Drive", "   ").is_empty());
+    }
+
+    #[test]
+    fn measure_suggest_over_five_thousand_songs() {
+        let playlists: Vec<_> = (0..16)
+            .map(|i| playlist(&format!("p{i}"), &format!("Playlist {i}")))
+            .collect();
+        let songs: Vec<_> = (0..5_000)
+            .map(|i| {
+                song(
+                    &format!("v{i}"),
+                    &format!("Track Number {i} Don't Stop"),
+                    &[&format!("Artist {i}")],
+                )
+            })
+            .collect();
+        let content = [loaded(songs)];
+
+        let t0 = std::time::Instant::now();
+        let miss = suggest("zzzzzz", &playlists, &content);
+        let miss_us = t0.elapsed().as_micros();
+        assert!(miss.songs.is_empty());
+
+        let t1 = std::time::Instant::now();
+        let hit = suggest("dont 4999", &playlists, &content);
+        let hit_us = t1.elapsed().as_micros();
+        assert_eq!(song_ids(&hit), vec!["v4999"]);
+
+        let t2 = std::time::Instant::now();
+        let early = suggest("track", &playlists, &content);
+        let early_us = t2.elapsed().as_micros();
+        assert_eq!(early.songs.len(), 4);
+
+        println!("suggest 5000 songs: miss={miss_us}us, rare_hit={hit_us}us, early_hit={early_us}us");
     }
 }
