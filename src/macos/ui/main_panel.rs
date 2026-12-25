@@ -4473,6 +4473,8 @@ fn format_playlist_facts(summary: &PlaylistSummary, content: Option<&PlaylistCon
                 .sum();
             (Some(entries.len() as u64), (secs > 0).then_some(secs))
         }
+        // an error page must not also claim the playlist has no songs
+        Some(PlaylistContentState::Error(_)) => (summary.item_count.filter(|n| *n > 0), None),
         _ => (summary.item_count, None),
     };
     if let Some(n) = count {
@@ -4507,4 +4509,35 @@ fn format_catalog_facts(page: &crate::model::CatalogPage) -> String {
         parts.push(format_span(secs));
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ContinuationState, PlaylistLoadError, PlaylistPrivacy};
+    use crate::model::PlaylistId;
+
+    #[test]
+    fn empty_count_shows_only_when_the_playlist_loaded() {
+        let summary = PlaylistSummary {
+            id: PlaylistId("PL1".to_string()),
+            title: "Focus".to_string(),
+            privacy: PlaylistPrivacy::Private,
+            thumbnail_url: None,
+            item_count: Some(0),
+            writable: true,
+        };
+        let failed = PlaylistContentState::Error(PlaylistLoadError::NotFound);
+        assert_eq!(format_playlist_facts(&summary, Some(&failed)), "Private");
+
+        let loaded = PlaylistContentState::Loaded {
+            entries: Vec::new(),
+            next_page_token: None,
+            continuation: ContinuationState::Idle,
+        };
+        assert_eq!(
+            format_playlist_facts(&summary, Some(&loaded)),
+            "Private, no songs yet"
+        );
+    }
 }
