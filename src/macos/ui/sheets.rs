@@ -75,12 +75,12 @@ fn is_valid_playlist_name(name: &str) -> bool {
 fn remove_confirm_title(st: &RemoveConfirmState) -> String {
     if st.item_ids.len() == 1 {
         format!(
-            "Remove “{}” from “{}”?",
+            "Remove \"{}\" from \"{}\"?",
             st.first_song_title, st.playlist_title
         )
     } else {
         format!(
-            "Remove {} songs from “{}”?",
+            "Remove {} songs from \"{}\"?",
             st.item_ids.len(),
             st.playlist_title
         )
@@ -508,7 +508,7 @@ impl MainPanelModalHost {
         name_field.setFocusRingType(NSFocusRingType::None);
         name_field.setFont(Some(&font_regular(14.0)));
         name_field.setTextColor(Some(&color_text()));
-        name_field.setPlaceholderString(Some(ns_string!("My playlist")));
+        name_field.setPlaceholderString(Some(ns_string!("Name")));
         name_field.setAccessibilityIdentifier(Some(ns_string!("sheet.newPlaylist.name")));
         name_field.setAccessibilityLabel(Some(ns_string!("Playlist name")));
         {
@@ -544,7 +544,7 @@ impl MainPanelModalHost {
         privacy_box.set_background(Some(color_control_bg()));
         privacy_box.set_corner_radius(7.0);
         privacy_box.setAccessibilityElement(true);
-        privacy_box.setAccessibilityLabel(Some(ns_string!("Private — only you can see it.")));
+        privacy_box.setAccessibilityLabel(Some(ns_string!("Private. Only you can see it.")));
 
         let privacy_icon = NSImageView::new(mtm);
         if let Some(img) = symbol_with_color(
@@ -825,7 +825,7 @@ impl MainPanelModalHost {
                 self.error_box.setHidden(true);
                 self.body_label.setHidden(false);
                 self.body_label.setStringValue(ns_string!(
-                    "Your playlists will be removed from this Mac. Nothing changes on YouTube."
+                    "Disconnecting removes your playlists from this Mac. Nothing changes on YouTube."
                 ));
 
                 self.cancel_btn.setEnabled(true);
@@ -1671,9 +1671,9 @@ impl AddToPlaylistPopover {
         let empty_label = make_label(
             mtm,
             if writable_playlists.is_empty() {
-                "No playlists yet"
+                "You have no playlists yet."
             } else {
-                "No matching playlists"
+                "No playlists match."
             },
             &font_regular(12.5),
             &color_subdued(),
@@ -1693,9 +1693,9 @@ impl AddToPlaylistPopover {
         ));
 
         let new_btn = ActionButton::new(mtm, ButtonStyle::Text);
-        new_btn.set_label_text("+  New playlist");
+        new_btn.set_label_text("+ New playlist…");
         new_btn.setAccessibilityIdentifier(Some(ns_string!("popover.addToPlaylist.newPlaylist")));
-        new_btn.setAccessibilityLabel(Some(ns_string!("New Playlist…")));
+        new_btn.setAccessibilityLabel(Some(ns_string!("New playlist…")));
         new_btn.setFrame(NSRect::new(
             NSPoint::new(10.0, 92.0 + list_h + 12.0),
             NSSize::new(pop_w - 20.0, 34.0),
@@ -1860,9 +1860,9 @@ impl AddToPlaylistPopover {
                     }
                     if let Some(emp) = emp_w.load() {
                         emp.setStringValue(&NSString::from_str(if all.is_empty() {
-                            "No playlists yet"
+                            "You have no playlists yet."
                         } else {
-                            "No matching playlists"
+                            "No playlists match."
                         }));
                         emp.setHidden(has);
                     }
@@ -2018,7 +2018,7 @@ mod tests {
         };
         assert_eq!(
             remove_confirm_title(&single_dup),
-            "Remove “One More Time” from “Drive”?"
+            "Remove \"One More Time\" from \"Drive\"?"
         );
 
         let multi_dup = RemoveConfirmState {
@@ -2032,7 +2032,7 @@ mod tests {
         };
         assert_eq!(
             remove_confirm_title(&multi_dup),
-            "Remove 2 songs from “Drive”?"
+            "Remove 2 songs from \"Drive\"?"
         );
         assert_eq!(picker_selection_count_label(1), "1 song selected");
         assert_eq!(picker_selection_count_label(2), "2 songs selected");
