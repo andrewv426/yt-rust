@@ -676,6 +676,7 @@ pub struct ActionButtonIvars {
     has_active_dot: Cell<bool>,
     is_accent_active: Cell<bool>,
     is_loading: Cell<bool>,
+    primary_text: Cell<bool>,
     symbol_name: RefCell<Option<String>>,
     symbol_size: Cell<f64>,
     avatar_bg: RefCell<Option<Retained<NSColor>>>,
@@ -691,6 +692,7 @@ impl Default for ActionButtonIvars {
             has_active_dot: Cell::new(false),
             is_accent_active: Cell::new(false),
             is_loading: Cell::new(false),
+            primary_text: Cell::new(false),
             symbol_name: RefCell::new(None),
             symbol_size: Cell::new(16.0),
             avatar_bg: RefCell::new(None),
@@ -870,7 +872,16 @@ define_class!(
                 ButtonStyle::SolidPill | ButtonStyle::SolidCircle | ButtonStyle::AccentCircle => {
                     if enabled { canvas() } else { ink2() }
                 }
-                ButtonStyle::OutlinedPill | ButtonStyle::Text => {
+                ButtonStyle::Text => {
+                    if !enabled {
+                        ink3()
+                    } else if hovered || self.ivars().primary_text.get() {
+                        ink()
+                    } else {
+                        ink2()
+                    }
+                }
+                ButtonStyle::OutlinedPill => {
                     if !enabled {
                         ink3()
                     } else if hovered {
@@ -1072,6 +1083,12 @@ impl ActionButton {
     pub fn set_loading(&self, loading: bool) {
         if self.ivars().is_loading.get() != loading {
             self.ivars().is_loading.set(loading);
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+
+    pub fn set_primary_text(&self, primary: bool) {
+        if self.ivars().primary_text.replace(primary) != primary {
             NSView::setNeedsDisplay(self, true);
         }
     }

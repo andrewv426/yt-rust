@@ -101,6 +101,7 @@ impl SelfTestRunner {
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
+        self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
 
         self.write_report();
         app.terminate(None);
@@ -396,7 +397,7 @@ impl SelfTestRunner {
                 .is_some_and(|v| appkit::extract_text(&v).contains("YouTube Music"))
         })?;
         let retry_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.action")
-            .ok_or("missing Try Again button content.state.action")?;
+            .ok_or("missing Try again button content.state.action")?;
         appkit::click_control(&retry_btn)?;
 
         appkit::wait_until("search retry loaded results", Duration::from_secs(5), || {
@@ -848,6 +849,205 @@ impl SelfTestRunner {
         Ok(shot)
     }
 
+    fn check_page_states(&mut self) -> Result<String, String> {
+        if let Some(close) = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close") {
+            appkit::click_control(&close)?;
+        }
+        let _ = appkit::resize_window(&self.window, 860.0, 640.0);
+        appkit::invoke_menu_item_by_title(self.mtm, &["Home"])?;
+        appkit::wait_until("home.view before loading state", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.view").is_some()
+        })?;
+
+        // 1. Loading skeleton stays hidden before 250 ms, then shows still shapes.
+        fixtures::set_home_pending(true);
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::pump_run_loop(0.08);
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "content.loading").is_some() {
+            fixtures::set_home_pending(false);
+            return Err("loading skeleton appeared before 250 ms".into());
+        }
+        appkit::wait_until("loading skeleton after 250 ms", Duration::from_secs(2), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.loading").is_some()
+        })?;
+        let loading_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "07-state-loading.png",
+        )?;
+        fixtures::set_home_pending(false);
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("home.view after loading", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.view").is_some()
+        })?;
+
+        // 2. Offline state.
+        fixtures::set_home_error(Some(crate::app::SearchErrorKind::Network));
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("offline state", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Can't reach YouTube Music"))
+        })?;
+        let offline_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "08-state-offline.png",
+        )?;
+        fixtures::set_home_error(None);
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("home.view after offline", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.view").is_some()
+        })?;
+
+        // 3. Empty playlist state.
+        appkit::select_table_row_by_cell_id(
+            self.mtm,
+            &self.window,
+            "library.panel",
+            "library.playlist.PL_FOCUS_002",
+        )?;
+        appkit::wait_until("empty Focus playlist", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("This playlist is empty"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.action")
+                    .is_some_and(|v| appkit::extract_text(&v).contains("Search"))
+        })?;
+        let empty_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "09-state-empty-playlist.png",
+        )?;
+
+        // 4. Not found playlist state.
+        fixtures::set_playlist_load_error(Some((
+            crate::model::PlaylistId("PL_FOCUS_002".into()),
+            crate::app::PlaylistLoadError::NotFound,
+        )));
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("playlist not found state", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Playlist not found"))
+        })?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "content.state.action").is_some() {
+            fixtures::set_playlist_load_error(None);
+            return Err("not found state should not show a retry button".into());
+        }
+        let not_found_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "10-state-not-found.png",
+        )?;
+        fixtures::set_playlist_load_error(None);
+
+        // 5. Header scrolled away -> toolbar.title and toolbar.play appear, then hide at top.
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::submit_search_field(&self.window, &search_field, "discovery daft punk")?;
+        appkit::wait_until("Discovery album match", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+                .is_some_and(|b| appkit::extract_text(&b).contains("Discovery"))
+        })?;
+        let album_match = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+            .ok_or("missing Discovery match")?;
+        appkit::click_control(&album_match)?;
+        self.wait_for_catalog("Album", "Discovery", 14)?;
+        let table = self.content_table()?;
+        appkit::scroll_table_to_last_row(&table)?;
+        appkit::wait_until("toolbar title and play after scrolling", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "toolbar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Discovery"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "toolbar.play").is_some()
+        })?;
+        let scrolled_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "11-state-header-scrolled.png",
+        )?;
+        table.scrollRowToVisible(0);
+        appkit::wait_until("toolbar title hidden back at top", Duration::from_secs(2), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "toolbar.title").is_none()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "toolbar.play").is_none()
+        })?;
+
+        // 6. Banner + reconnect state in sidebar (208 pt) and in rail (76 pt).
+        appkit::select_table_row_by_cell_id(
+            self.mtm,
+            &self.window,
+            "library.panel",
+            "library.playlist.PL_DRIVE_001",
+        )?;
+        appkit::wait_until("Drive selected before auth expiry", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Drive"))
+        })?;
+        fixtures::set_playlist_load_error(Some((
+            crate::model::PlaylistId("PL_DRIVE_001".into()),
+            crate::app::PlaylistLoadError::AuthExpired,
+        )));
+        appkit::invoke_menu_item_by_title(self.mtm, &["Reload"])?;
+        appkit::wait_until("reconnect banner and sidebar state", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "banner")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Reconnect"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "banner.action")
+                    .is_some_and(|v| appkit::extract_text(&v).contains("Reconnect"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+                    .is_some_and(|v| appkit::extract_text(&v).contains("Reconnect"))
+        })?;
+        fixtures::set_playlist_load_error(None);
+        let banner = appkit::find_visible_view_by_id(self.mtm, &self.window, "banner")
+            .ok_or("missing banner")?;
+        if banner.frame().size.height > 42.0 {
+            return Err(format!("banner should be one 40pt line, got {:.1}pt", banner.frame().size.height));
+        }
+        let banner_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "12-state-banner.png",
+        )?;
+
+        let dismiss = find_button_by_ax_label(&banner, "Dismiss")
+            .ok_or("missing banner Dismiss button")?;
+        appkit::click_control(&dismiss)?;
+        appkit::wait_until("banner dismissed", Duration::from_secs(2), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "banner").is_none()
+        })?;
+        let reconnect_side_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "13-state-reconnect-sidebar.png",
+        )?;
+
+        let toggle = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.toggle")
+            .ok_or("missing library.toggle")?;
+        appkit::click_control(&toggle)?;
+        appkit::wait_until("sidebar collapsed to rail", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel")
+                .is_some_and(|p| p.frame().size.width <= 80.0)
+        })?;
+        let rail_account = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account in rail")?;
+        let tip = rail_account
+            .toolTip()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if !tip.to_lowercase().contains("expired") {
+            return Err(format!("rail account tooltip should explain problem, got '{tip}'"));
+        }
+        let reconnect_rail_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "14-state-reconnect-rail.png",
+        )?;
+        let toggle_back = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.toggle")
+            .ok_or("missing library.toggle in rail")?;
+        appkit::click_control(&toggle_back)?;
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+
+        Ok(format!(
+            "{loading_shot}, {offline_shot}, {empty_shot}, {not_found_shot}, {scrolled_shot}, {banner_shot}, {reconnect_side_shot}, {reconnect_rail_shot}"
+        ))
+    }
+
     fn check_resize_and_accessibility(&mut self) -> Result<String, String> {
         // Play Drive's first song so Now Playing is visible during minimum resize check (L-1).
         let playlist_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
@@ -940,6 +1140,22 @@ fn click_button_titled_in_view(root: &objc2_app_kit::NSView, title: &str) {
     for sub in root.subviews().iter() {
         click_button_titled_in_view(&sub, title);
     }
+}
+
+fn find_button_by_ax_label(
+    root: &objc2_app_kit::NSView,
+    label: &str,
+) -> Option<Retained<objc2_app_kit::NSView>> {
+    if !root.isHidden()
+        && root.retain().downcast::<objc2_app_kit::NSButton>().is_ok()
+        && objc2_app_kit::NSAccessibility::accessibilityLabel(root)
+            .is_some_and(|s| s.to_string() == label)
+    {
+        return Some(root.retain());
+    }
+    root.subviews()
+        .iter()
+        .find_map(|sub| find_button_by_ax_label(&sub, label))
 }
 
 fn find_descendant_by_id(root: &objc2_app_kit::NSView, id: &str) -> Option<Retained<objc2_app_kit::NSView>> {

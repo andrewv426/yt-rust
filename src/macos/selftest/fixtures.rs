@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::app::{
-    CatalogErrorKind, Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistPrivacy,
-    PlaylistSummary, SearchErrorKind, UnavailableReason,
+    CatalogErrorKind, Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistLoadError,
+    PlaylistPrivacy, PlaylistSummary, SearchErrorKind, UnavailableReason,
 };
 use crate::catalog;
 use crate::model::{CatalogPage, CatalogRequest, Credit, Page, PlaylistId, PlaylistItemId, Song, VideoId};
@@ -29,6 +29,9 @@ struct FixtureStore {
     playlists: Vec<PlaylistSummary>,
     playlist_entries: HashMap<PlaylistId, Vec<PlaylistEntry>>,
     song_catalog: HashMap<VideoId, Song>,
+    home_pending: bool,
+    home_error: Option<SearchErrorKind>,
+    playlist_load_error: Option<(PlaylistId, PlaylistLoadError)>,
 }
 
 impl FixtureStore {
@@ -100,6 +103,9 @@ impl FixtureStore {
             playlists,
             playlist_entries,
             song_catalog,
+            home_pending: false,
+            home_error: None,
+            playlist_load_error: None,
         }
     }
 }
@@ -119,6 +125,18 @@ pub fn swap_drive_duplicates() {
     entries.swap(0, 1);
     entries[0].position = 1;
     entries[1].position = 2;
+}
+
+pub fn set_home_pending(pending: bool) {
+    store().lock().expect("selftest fixture store poisoned").home_pending = pending;
+}
+
+pub fn set_home_error(error: Option<SearchErrorKind>) {
+    store().lock().expect("selftest fixture store poisoned").home_error = error;
+}
+
+pub fn set_playlist_load_error(error: Option<(PlaylistId, PlaylistLoadError)>) {
+    store().lock().expect("selftest fixture store poisoned").playlist_load_error = error;
 }
 
 fn playable_test_songs() -> Vec<Song> {
@@ -311,10 +329,21 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             None => Message::CatalogFailed { generation: *generation, kind: CatalogErrorKind::NotFound },
         }]),
 
-        Effect::FetchHome { generation } => Some(vec![Message::HomeLoaded {
-            generation: *generation,
-            feed: crate::explore::parse_explore(EXPLORE_JSON).expect("explore fixture parses"),
-        }]),
+        Effect::FetchHome { generation } => {
+            if guard.home_pending {
+                return Some(Vec::new());
+            }
+            if let Some(kind) = guard.home_error {
+                return Some(vec![Message::HomeFailed {
+                    generation: *generation,
+                    kind,
+                }]);
+            }
+            Some(vec![Message::HomeLoaded {
+                generation: *generation,
+                feed: crate::explore::parse_explore(EXPLORE_JSON).expect("explore fixture parses"),
+            }])
+        }
 
         Effect::FetchForYou { generation } => Some(vec![Message::ForYouLoaded {
             generation: *generation,
@@ -369,6 +398,16 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             min_items,
         } => {
             if page_token.is_none() {
+                if let Some((err_pid, error)) = &guard.playlist_load_error
+                    && err_pid == playlist_id
+                {
+                    return Some(vec![Message::PlaylistEntriesFailed {
+                        account_gen: *account_gen,
+                        view_gen: *view_gen,
+                        playlist_id: playlist_id.clone(),
+                        error: error.clone(),
+                    }]);
+                }
                 guard.first_page_reads += 1;
             }
             let entries = guard

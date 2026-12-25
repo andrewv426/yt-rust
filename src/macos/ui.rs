@@ -936,6 +936,19 @@ impl Ui {
             })
         };
         main_panel.set_on_add_to_playlist(on_add_to_playlist.clone());
+        main_panel.set_on_announce(announce_text);
+        {
+            let tb_s = topbar.clone();
+            main_panel.set_on_header_scrolled(move |scrolled| tb_s.set_header_scrolled(scrolled));
+        }
+        {
+            let tb_f = topbar.clone();
+            let send_f = send.clone();
+            main_panel.set_on_focus_search(move || {
+                send_f(Message::SelectSidebar(SidebarSelection::Search));
+                tb_f.focus_search();
+            });
+        }
 
         let now_playing = Rc::new(NowPlayingPanel::new(
             mtm,
@@ -1649,6 +1662,7 @@ impl Ui {
             &self.library.account_btn,
             &self.topbar.back_btn,
             &self.topbar.search_field,
+            &self.topbar.play_btn,
             &self.main_panel.banner_action_btn,
             &self.main_panel.banner_close_btn,
             &self.main_panel.play_playlist_btn,
