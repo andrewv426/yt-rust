@@ -9,7 +9,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath, NSButton,
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSFocusRingType, NSFontAttributeName, NSFontWeightRegular,
+    NSEventModifierFlags, NSFocusRingType, NSFontWeightRegular,
     NSImageView, NSLineBreakMode, NSMenu,
     NSMenuItem, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
     NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
@@ -17,7 +17,7 @@ use objc2_app_kit::{
     NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSView, NSViewBoundsDidChangeNotification, NSWorkspace,
 };
 use objc2_foundation::{
-    NSAttributedStringKey, NSDictionary, NSEdgeInsets, NSIndexSet, NSMutableIndexSet, NSRange, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSEdgeInsets, NSIndexSet, NSMutableIndexSet, NSRange, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
     NSURL, ns_string,
 };
 
@@ -2922,18 +2922,9 @@ impl MainPanel {
                 NSSize::new(text_w, 17.0),
             ));
             let msg = self.banner_text.borrow();
-            let font = font_regular(13.0);
-            let attrs = unsafe {
-                let keys: [&NSAttributedStringKey; 1] = [NSFontAttributeName];
-                let vals: [&objc2::runtime::AnyObject; 1] = [
-                    &*(&*font as *const objc2_app_kit::NSFont as *const objc2::runtime::AnyObject),
-                ];
-                NSDictionary::from_slices(&keys, &vals)
-            };
-            let ns_msg = NSString::from_str(&msg);
-            let measured: NSSize = unsafe { msg_send![&*ns_msg, sizeWithAttributes: &*attrs] };
+            let measured = self.banner_label.sizeThatFits(NSSize::new(10000.0, 24.0));
             if measured.width > text_w {
-                self.banner_label.setToolTip(Some(&ns_msg));
+                self.banner_label.setToolTip(Some(&NSString::from_str(&msg)));
             } else {
                 self.banner_label.setToolTip(None);
             }

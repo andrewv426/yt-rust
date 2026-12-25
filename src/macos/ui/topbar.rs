@@ -640,8 +640,8 @@ impl TopBar {
 
         let box_w = if self.cond_has_content.get() && self.cond_scrolled_past.get() {
             let gap = 16.0;
-            let title_w = measure_title_width(&self.cond_title.borrow());
-            let desired = (28.0 + 6.0 + title_w.ceil()).min((width * 0.45).floor());
+            let title_w = self.title_label.sizeThatFits(NSSize::new(width, 24.0)).width;
+            let desired = (28.0 + 6.0 + title_w.ceil() + 2.0).min((width * 0.45).floor());
             let avail_for_cond = width - search_x - pad_x - gap - MIN_SEARCH_W_WITH_TITLE;
             let cond_w = desired.min(avail_for_cond);
             if cond_w >= MIN_COND_W {
@@ -745,23 +745,6 @@ impl TopBar {
         set_search_icon_focused(&self.search_icon, self.is_search_focused());
         self.search_box.setNeedsDisplay(true);
     }
-}
-
-fn measure_title_width(title: &str) -> f64 {
-    if title.is_empty() {
-        return 0.0;
-    }
-    let font = font_semibold(13.0);
-    let attrs = unsafe {
-        let keys: [&NSAttributedStringKey; 1] = [NSFontAttributeName];
-        let vals: [&objc2::runtime::AnyObject; 1] = [
-            &*(&*font as *const objc2_app_kit::NSFont as *const objc2::runtime::AnyObject),
-        ];
-        NSDictionary::from_slices(&keys, &vals)
-    };
-    let ns_text = NSString::from_str(title);
-    let measured: NSSize = unsafe { msg_send![&*ns_text, sizeWithAttributes: &*attrs] };
-    measured.width
 }
 
 fn add_opacity_fade(layer: &CALayer, from: f32, to: f32) {

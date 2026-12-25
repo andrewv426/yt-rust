@@ -1120,6 +1120,9 @@ impl Ui {
                     (lw, mw, pw, rail, p_vis)
                 };
 
+                let prev_lib_w = lib.view.frame().size.width;
+                let prev_main_w = mc.frame().size.width;
+                let prev_player_hidden = np.view.isHidden();
                 lib.set_rail_mode(rail);
                 lib.view.setFrame(NSRect::new(
                     NSPoint::ZERO,
@@ -1142,6 +1145,12 @@ impl Ui {
                     ));
                 } else {
                     np.view.setHidden(true);
+                }
+                if (prev_lib_w - lib_w).abs() > 0.5
+                    || (prev_main_w - main_w).abs() > 0.5
+                    || prev_player_hidden == p_vis
+                {
+                    sv.setNeedsDisplay(true);
                 }
 
                 lib.layout();
