@@ -101,6 +101,7 @@ impl SelfTestRunner {
         self.run_step("account sign-in cancel/connect and playlist edits", Self::check_account_and_playlists);
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
+        self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
 
         self.write_report();
         app.terminate(None);
@@ -737,9 +738,33 @@ impl SelfTestRunner {
         })?;
         let name_field = appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.name")
             .ok_or("missing sheet.newPlaylist.name")?;
-        appkit::set_text_field_value(&self.window, &name_field, "Road Trip")?;
+        appkit::set_text_field_value(&self.window, &name_field, "Late night")?;
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "07-dialog-new-playlist.png",
+        )?;
+
+        appkit::set_text_field_value(&self.window, &name_field, "fail-create")?;
         let create_btn = appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.create")
             .ok_or("missing sheet.newPlaylist.create")?;
+        appkit::click_control(&create_btn)?;
+        appkit::wait_until("new playlist error shown under field", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.newPlaylist")
+                .is_some_and(|v| {
+                    descendant_text(&v).contains("Couldn't create the playlist.")
+                })
+        })?;
+        if !appkit::is_view_focused(&self.window, &name_field) {
+            return Err("name field lost focus after failed playlist create".into());
+        }
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "08-dialog-new-playlist-error.png",
+        )?;
+
+        appkit::set_text_field_value(&self.window, &name_field, "Road Trip")?;
         appkit::click_control(&create_btn)?;
 
         appkit::wait_until("new playlist selected and empty", Duration::from_secs(5), || {
@@ -804,9 +829,16 @@ impl SelfTestRunner {
         appkit::focus_view(&self.window, &playlist_table);
         appkit::select_table_row(&playlist_table, 1)?;
         appkit::invoke_menu_item_by_title(self.mtm, &["Remove from Playlist", "Remove from Playlist…"])?;
-        // If confirmation modal/sheet appeared, click Remove button.
-        appkit::pump_run_loop(0.2);
+        // If confirmation modal/sheet appeared, capture it and click Remove.
+        appkit::wait_until("remove confirmation sheet", Duration::from_secs(3), || {
+            self.window.attachedSheet().is_some()
+        })?;
         if let Some(sheet) = self.window.attachedSheet() {
+            appkit::capture_and_verify_overlay_screenshot(
+                &sheet,
+                &self.out_dir,
+                "09-dialog-remove.png",
+            )?;
             if let Some(content) = sheet.contentView() {
                 click_button_titled_in_view(&content, "Remove");
             }
@@ -815,7 +847,127 @@ impl SelfTestRunner {
             appkit::table_row_count(&playlist_table) == 1
         })?;
 
+        appkit::invoke_menu_item_by_title(
+            self.mtm,
+            &["Disconnect “Test Listener”…", "Disconnect \"Test Listener\"…"],
+        )?;
+        appkit::wait_until("disconnect dialog open", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.disconnect").is_some()
+        })?;
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "10-dialog-disconnect.png",
+        )?;
+        let cancel_disc = appkit::find_visible_view_by_id(
+            self.mtm,
+            &self.window,
+            "sheet.disconnect.cancel",
+        )
+        .ok_or("missing sheet.disconnect.cancel")?;
+        appkit::click_control(&cancel_disc)?;
+        appkit::wait_until("disconnect dialog closed", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.disconnect").is_none()
+        })?;
+
         Ok(shot)
+    }
+
+    fn check_add_to_playlist_pickers(&mut self) -> Result<String, String> {
+        let _ = appkit::resize_window(&self.window, 1024.0, 680.0);
+        let add_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add")
+            .ok_or("missing bar.add")?;
+        appkit::click_control(&add_btn)?;
+        appkit::wait_until("short picker popover open", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .is_some()
+        })?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.search")
+            .is_some()
+        {
+            return Err("short picker should hide filter field with <= 8 playlists".into());
+        }
+        let short_pop =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .ok_or("missing popover.addToPlaylist")?;
+        let short_win = short_pop.window().ok_or("short picker has no window")?;
+        let short_table =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.table")
+                .ok_or("missing popover.addToPlaylist.table")?;
+        if !appkit::is_view_focused(&short_win, &short_table) {
+            return Err("short picker should focus playlist table".into());
+        }
+        let short_shot = appkit::capture_and_verify_overlay_screenshot(
+            &short_win,
+            &self.out_dir,
+            "11-picker-short.png",
+        )?;
+        appkit::send_key_event(&short_win, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::wait_until("short picker closed on Esc", Duration::from_secs(3), || {
+            !short_win.isVisible()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                    .is_none()
+        })?;
+        // let popoverDidClose clear picker.is_open() before checking the menu bar
+        appkit::pump_run_loop(0.35);
+
+        fixtures::add_extra_playlists();
+        appkit::invoke_menu_item_by_title(
+            self.mtm,
+            &["Disconnect “Test Listener”…", "Disconnect \"Test Listener\"…"],
+        )?;
+        appkit::wait_until("disconnect dialog open for reload", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.disconnect.confirm")
+                .is_some()
+        })?;
+        let confirm_disc = appkit::find_visible_view_by_id(
+            self.mtm,
+            &self.window,
+            "sheet.disconnect.confirm",
+        )
+        .ok_or("missing sheet.disconnect.confirm")?;
+        appkit::click_control(&confirm_disc)?;
+        appkit::wait_until("signed out before reconnect", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Connect Google Account"))
+        })?;
+        let connect_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account")?;
+        appkit::click_control(&connect_btn)?;
+        appkit::wait_until("extra playlists loaded", Duration::from_secs(5), || {
+            appkit::find_view_by_id(self.mtm, &self.window, "library.playlist.PL_EXTRA_0").is_some()
+        })?;
+
+        let add_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add")
+            .ok_or("missing bar.add after reconnect")?;
+        appkit::click_control(&add_btn)?;
+        appkit::wait_until("long picker filter visible", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.search")
+                .is_some()
+        })?;
+        let long_pop =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .ok_or("missing long popover.addToPlaylist")?;
+        let long_win = long_pop.window().ok_or("long picker has no window")?;
+        let long_search =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.search")
+                .ok_or("missing popover.addToPlaylist.search")?;
+        if !appkit::is_view_focused(&long_win, &long_search) {
+            return Err("long picker should focus filter field".into());
+        }
+        let long_shot = appkit::capture_and_verify_overlay_screenshot(
+            &long_win,
+            &self.out_dir,
+            "12-picker-long.png",
+        )?;
+        appkit::send_key_event(&long_win, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::wait_until("long picker closed on Esc", Duration::from_secs(3), || {
+            !long_win.isVisible()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                    .is_none()
+        })?;
+
+        Ok(format!("{short_shot}, {long_shot}"))
     }
 
     fn check_home_shelves(&mut self) -> Result<String, String> {
@@ -922,6 +1074,32 @@ impl SelfTestRunner {
             art_frame.size.width,
             art_frame.size.height
         ))
+    }
+}
+
+fn descendant_text(root: &objc2_app_kit::NSView) -> String {
+    let mut parts = Vec::new();
+    collect_visible_text(root, &mut parts);
+    parts.join(" ")
+}
+
+fn collect_visible_text(view: &objc2_app_kit::NSView, out: &mut Vec<String>) {
+    if view.isHidden() {
+        return;
+    }
+    if let Ok(tf) = view.retain().downcast::<objc2_app_kit::NSTextField>() {
+        let s = tf.stringValue().to_string();
+        if !s.trim().is_empty() {
+            out.push(s);
+        }
+    } else if let Ok(btn) = view.retain().downcast::<objc2_app_kit::NSButton>() {
+        let t = btn.title().to_string();
+        if !t.trim().is_empty() {
+            out.push(t);
+        }
+    }
+    for sub in view.subviews().iter() {
+        collect_visible_text(&sub, out);
     }
 }
 
