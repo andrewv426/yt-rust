@@ -43,7 +43,7 @@ use super::theme::{
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
     make_label, make_spinner, make_wrapping_label, reduce_motion, symbol_with_color,
-    update_focus_ring_layer,
+    table_shows_focus_ring, update_focus_ring_layer,
 };
 
 mod rows;
@@ -171,6 +171,18 @@ define_class!(
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
                 self.ivars().focused.set(true);
+                let weak = Weak::new(self);
+                super::theme::register_focus_ring_sync(Some(Box::new(move || {
+                    if let Some(btn) = weak.load() {
+                        update_focus_ring_layer(
+                            &btn,
+                            &btn.ivars().focus_layer,
+                            btn.ivars().focused.get(),
+                            1.0,
+                            3.0,
+                        );
+                    }
+                })));
                 update_focus_ring_layer(self, &self.ivars().focus_layer, true, 1.0, 3.0);
             }
             ok
@@ -360,6 +372,18 @@ define_class!(
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
                 self.ivars().focused.set(true);
+                let weak = Weak::new(self);
+                super::theme::register_focus_ring_sync(Some(Box::new(move || {
+                    if let Some(btn) = weak.load() {
+                        update_focus_ring_layer(
+                            &btn,
+                            &btn.ivars().focus_layer,
+                            btn.ivars().focused.get(),
+                            2.0,
+                            6.0,
+                        );
+                    }
+                })));
                 update_focus_ring_layer(self, &self.ivars().focus_layer, true, 2.0, 6.0);
             }
             ok
@@ -573,7 +597,7 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
-                && table_is_focused(tv)
+                && table_shows_focus_ring(tv)
             {
                 color_text().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -638,16 +662,6 @@ impl TrackRowView {
             }
         }
     }
-}
-
-fn table_is_focused(table: &NSTableView) -> bool {
-    let Some(win) = table.window() else {
-        return false;
-    };
-    win.isKeyWindow()
-        && win
-            .firstResponder()
-            .is_some_and(|fr| Retained::as_ptr(&fr) as *const () == (table as *const NSTableView) as *const ())
 }
 
 pub struct IndexCellIvars {

@@ -915,10 +915,18 @@ impl NowPlayingPanel {
         }
         {
             let qc_weak = Weak::from_retained(&queue_card);
+            let qt_weak = Weak::from_retained(&queue_table);
             *queue_table.ivars().on_focus.borrow_mut() = Some(Box::new(move |focused| {
                 if let Some(qc) = qc_weak.load() {
-                    qc.set_focus_ring(focused);
+                    qc.set_focus_ring(focused && super::theme::keyboard_focus_active());
                     if focused {
+                        let qc_sync = Weak::from_retained(&qc);
+                        let qt_sync = qt_weak.clone();
+                        super::theme::register_focus_ring_sync(Some(Box::new(move || {
+                            if let (Some(card), Some(qt)) = (qc_sync.load(), qt_sync.load()) {
+                                card.set_focus_ring(super::theme::table_shows_focus_ring(&qt));
+                            }
+                        })));
                         qc.scrollRectToVisible(qc.bounds());
                     }
                 }

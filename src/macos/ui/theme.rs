@@ -12,8 +12,8 @@ use objc2_app_kit::{
     NSAppearanceNameAccessibilityHighContrastAqua,
     NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSBezierPath, NSButton, NSColor,
-    NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight,
-    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
+    NSCompositingOperation, NSControlSize, NSEvent, NSEventType, NSFocusRingType, NSFont,
+    NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
     NSImageSymbolConfiguration, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
     NSResponder, NSTableView, NSTextAlignment, NSTextField, NSTextView, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSWorkspace,
@@ -496,6 +496,103 @@ pub fn apply_field_editor_style(tv: &NSTextView) {
     }
 }
 
+const KEY_CODE_TAB: u16 = 48;
+const KEY_CODE_LEFT: u16 = 123;
+const KEY_CODE_RIGHT: u16 = 124;
+const KEY_CODE_DOWN: u16 = 125;
+const KEY_CODE_UP: u16 = 126;
+
+thread_local! {
+    static KEYBOARD_FOCUS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static FOCUS_RING_SYNC: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub fn focus_ring_visible_for_event(
+    current: bool,
+    is_mouse_down: bool,
+    is_key_down: bool,
+    key_code: u16,
+) -> bool {
+    if is_mouse_down {
+        false
+    } else if is_key_down
+        && matches!(
+            key_code,
+            KEY_CODE_TAB | KEY_CODE_LEFT | KEY_CODE_RIGHT | KEY_CODE_DOWN | KEY_CODE_UP
+        )
+    {
+        true
+    } else {
+        current
+    }
+}
+
+pub fn keyboard_focus_active() -> bool {
+    KEYBOARD_FOCUS_ACTIVE.with(Cell::get)
+}
+
+pub fn register_focus_ring_sync(cb: Option<Box<dyn Fn()>>) {
+    FOCUS_RING_SYNC.with(|slot| *slot.borrow_mut() = cb);
+}
+
+pub fn note_window_event(event: &NSEvent) -> bool {
+    let kind = event.r#type();
+    let is_mouse = matches!(
+        kind,
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    );
+    let is_key = kind == NSEventType::KeyDown;
+    let key_code = if is_key { event.keyCode() } else { 0 };
+    let prev = KEYBOARD_FOCUS_ACTIVE.with(Cell::get);
+    let next = focus_ring_visible_for_event(prev, is_mouse, is_key, key_code);
+    if next != prev {
+        KEYBOARD_FOCUS_ACTIVE.with(|c| c.set(next));
+        FOCUS_RING_SYNC.with(|slot| {
+            if let Some(cb) = slot.borrow().as_ref() {
+                cb();
+            }
+        });
+        true
+    } else {
+        false
+    }
+}
+
+pub fn table_shows_focus_ring(table: &NSTableView) -> bool {
+    if !keyboard_focus_active() {
+        return false;
+    }
+    let Some(win) = table.window() else {
+        return false;
+    };
+    win.isKeyWindow()
+        && win.firstResponder().is_some_and(|fr| {
+            std::ptr::eq(
+                Retained::as_ptr(&fr) as *const (),
+                table as *const NSTableView as *const (),
+            )
+        })
+}
+
+pub fn redraw_responder_focus_ring(responder: Option<&objc2_app_kit::NSResponder>) {
+    let Some(fr) = responder else {
+        return;
+    };
+    if let Some(table) = fr.downcast_ref::<NSTableView>() {
+        let indices = table.selectedRowIndexes();
+        let mut idx = indices.firstIndex();
+        while idx != objc2_foundation::NSNotFound as usize {
+            if let Some(rv) = table.rowViewAtRow_makeIfNecessary(idx as isize, false) {
+                rv.setNeedsDisplay(true);
+            }
+            idx = indices.indexGreaterThanIndex(idx);
+        }
+        NSView::setNeedsDisplay(table, true);
+    } else if let Some(view) = fr.downcast_ref::<NSView>() {
+        view.setNeedsDisplay(true);
+    }
+}
+
 // 2 pt ink focus ring; positive offset leaves a gap outside bounds, negative sits inside
 pub fn update_focus_ring_layer(
     view: &NSView,
@@ -504,7 +601,7 @@ pub fn update_focus_ring_layer(
     offset: f64,
     corner_radius: f64,
 ) {
-    if !focused || view.isHiddenOrHasHiddenAncestor() {
+    if !focused || !keyboard_focus_active() || view.isHiddenOrHasHiddenAncestor() {
         if let Some(layer) = slot.borrow().as_ref() {
             without_implicit_actions(|| layer.setHidden(true));
         }
@@ -874,6 +971,12 @@ define_class!(
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
                 self.ivars().focused.set(true);
+                let weak = objc2::rc::Weak::new(self);
+                register_focus_ring_sync(Some(Box::new(move || {
+                    if let Some(btn) = weak.load() {
+                        btn.sync_focus_ring();
+                    }
+                })));
                 self.sync_focus_ring();
             }
             ok
@@ -884,6 +987,7 @@ define_class!(
             let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
             if ok {
                 self.ivars().focused.set(false);
+                register_focus_ring_sync(None);
                 self.sync_focus_ring();
             }
             ok
@@ -1787,5 +1891,20 @@ mod tests {
         for i in 0..play.elementCount() {
             assert_eq!(play.elementAtIndex(i), pause.elementAtIndex(i));
         }
+    }
+
+    #[test]
+    fn focus_ring_only_shows_for_keyboard_navigation() {
+        assert!(!focus_ring_visible_for_event(false, true, false, 0));
+        assert!(focus_ring_visible_for_event(false, false, true, KEY_CODE_TAB));
+        assert!(focus_ring_visible_for_event(false, false, true, KEY_CODE_DOWN));
+        assert!(focus_ring_visible_for_event(false, false, true, KEY_CODE_UP));
+        assert!(focus_ring_visible_for_event(false, false, true, KEY_CODE_LEFT));
+        assert!(focus_ring_visible_for_event(false, false, true, KEY_CODE_RIGHT));
+        // other keys keep whatever mode was active
+        assert!(!focus_ring_visible_for_event(false, false, true, 0));
+        assert!(focus_ring_visible_for_event(true, false, true, 0));
+        // a mouse click hides an active ring
+        assert!(!focus_ring_visible_for_event(true, true, false, 0));
     }
 }

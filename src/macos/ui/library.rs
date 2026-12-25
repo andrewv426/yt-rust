@@ -30,7 +30,7 @@ use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, canvas, color_row_hover, color_row_selected,
     color_subdued, color_text, font_medium, font_regular, increase_contrast, inset_rect,
     install_tracking_area, is_pointer_in_view, make_label, make_spinner, make_wrapping_label,
-    symbol_with_color, update_focus_ring_layer,
+    symbol_with_color, table_shows_focus_ring, update_focus_ring_layer,
 };
 
 pub struct AccountMenuTargetIvars {
@@ -142,6 +142,18 @@ define_class!(
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
                 self.ivars().focused.set(true);
+                let weak = objc2::rc::Weak::new(self);
+                super::theme::register_focus_ring_sync(Some(Box::new(move || {
+                    if let Some(btn) = weak.load() {
+                        update_focus_ring_layer(
+                            &btn,
+                            &btn.ivars().focus_layer,
+                            btn.ivars().focused.get(),
+                            -3.0,
+                            6.0,
+                        );
+                    }
+                })));
                 update_focus_ring_layer(self, &self.ivars().focus_layer, true, -3.0, 6.0);
             }
             ok
@@ -390,7 +402,7 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
-                && table_is_focused(tv)
+                && table_shows_focus_ring(tv)
             {
                 color_text().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -415,19 +427,6 @@ impl LibraryRowView {
         v.setSelectionHighlightStyle(objc2_app_kit::NSTableViewSelectionHighlightStyle::Regular);
         v
     }
-}
-
-fn table_is_focused(table: &NSTableView) -> bool {
-    let Some(win) = table.window() else {
-        return false;
-    };
-    win.isKeyWindow()
-        && win.firstResponder().is_some_and(|fr| {
-            std::ptr::eq(
-                Retained::as_ptr(&fr) as *const (),
-                table as *const NSTableView as *const (),
-            )
-        })
 }
 
 pub struct LibraryCellIvars {

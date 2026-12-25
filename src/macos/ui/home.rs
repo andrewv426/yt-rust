@@ -99,6 +99,18 @@ define_class!(
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
                 self.ivars().focused.set(true);
+                let weak = objc2::rc::Weak::new(self);
+                super::theme::register_focus_ring_sync(Some(Box::new(move || {
+                    if let Some(item) = weak.load() {
+                        update_focus_ring_layer(
+                            &item,
+                            &item.ivars().focus_layer,
+                            item.ivars().focused.get(),
+                            -3.0,
+                            6.0,
+                        );
+                    }
+                })));
                 update_focus_ring_layer(self, &self.ivars().focus_layer, true, -3.0, 6.0);
             }
             ok

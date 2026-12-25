@@ -316,6 +316,15 @@ define_class!(
     pub struct MainWindow;
 
     impl MainWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            let changed = theme::note_window_event(event);
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            if changed {
+                theme::redraw_responder_focus_ring(self.firstResponder().as_deref());
+            }
+        }
+
         #[unsafe(method(makeFirstResponder:))]
         fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
             let ok: bool = unsafe { msg_send![super(self), makeFirstResponder: responder] };

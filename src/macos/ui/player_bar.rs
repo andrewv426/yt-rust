@@ -28,7 +28,7 @@ use super::motion::set_layer_background_color;
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, canvas, font_medium, font_mono_digits,
     font_regular, format_time_f64, hairline, increase_contrast, ink, ink2, inset_rect,
-    install_tracking_area, is_pointer_in_view, make_label, reduce_motion,
+    install_tracking_area, is_pointer_in_view, keyboard_focus_active, make_label, reduce_motion,
 };
 
 type FloatCb = RefCell<Option<Box<dyn Fn(f64)>>>;
@@ -560,7 +560,7 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            if self.isEnabled() && self.ivars().focused.get() {
+            if self.isEnabled() && self.ivars().focused.get() && keyboard_focus_active() {
                 ink().setStroke();
                 let rect = inset_rect(self.bounds(), 1.0, 1.0);
                 let path = NSBezierPath::bezierPathWithRect(rect);
@@ -1158,7 +1158,7 @@ define_class!(
                 ));
             }
 
-            if self.ivars().focused.get() {
+            if self.ivars().focused.get() && keyboard_focus_active() {
                 ink().setStroke();
                 let inset = inset_rect(bounds, 1.0, 1.0);
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 3.0, 3.0);
