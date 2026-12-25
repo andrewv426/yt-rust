@@ -148,6 +148,23 @@ fn constrain_split_max(split_view: &NSSplitView, proposed: f64, divider_index: i
     }
 }
 
+fn progress_key(position_secs: f64, duration_secs: Option<f64>) -> (u64, Option<f64>) {
+    let second = if !position_secs.is_finite() || position_secs < 0.0 {
+        0
+    } else {
+        position_secs.floor() as u64
+    };
+    (second, duration_secs)
+}
+
+fn progress_changed(
+    last: Option<(u64, Option<f64>)>,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+) -> bool {
+    last != Some(progress_key(position_secs, duration_secs))
+}
+
 const PREF_LIB_WIDTH: &str = "yt-rust.libraryWidth";
 const PREF_LIB_COLLAPSED: &str = "yt-rust.libraryCollapsed";
 const PREF_PLAYER_WIDTH: &str = "yt-rust.playerWidth";
@@ -599,6 +616,7 @@ pub struct Ui {
     remove_modal: Rc<RefCell<Option<RemoveConfirmState>>>,
     local_modal: Rc<RefCell<LocalModalState>>,
     snapshot: Rc<RefCell<AppSnapshotForUi>>,
+    last_progress: Cell<Option<(u64, Option<f64>)>>,
     menus: MenuHandles,
 }
 
@@ -886,6 +904,7 @@ impl Ui {
             remove_modal,
             local_modal,
             snapshot,
+            last_progress: Cell::new(None),
             menus,
         };
 
@@ -1506,6 +1525,17 @@ impl Ui {
     }
 
     pub(super) fn render_progress(&self, app: &App) {
+        if !progress_changed(
+            self.last_progress.get(),
+            app.player.position_secs,
+            app.player.duration_secs,
+        ) {
+            return;
+        }
+        self.last_progress.set(Some(progress_key(
+            app.player.position_secs,
+            app.player.duration_secs,
+        )));
         self.player_bar.render(app);
         self.now_playing_center.update(app);
     }
@@ -1600,6 +1630,10 @@ impl Ui {
         self.library.render(app);
         self.main_panel.render(app, &self.cont_hook);
         self.now_playing.render(app);
+        self.last_progress.set(Some(progress_key(
+            app.player.position_secs,
+            app.player.duration_secs,
+        )));
         self.player_bar.render(app);
         self.now_playing_center.update(app);
         if self.remove_modal.borrow().as_ref().is_some_and(|remove|
@@ -2219,5 +2253,19 @@ mod tests {
         assert_eq!(lw, 72.0);
         assert_eq!(pw, 0.0);
         assert_eq!(mw, split_w - 8.0 - 72.0);
+    }
+
+    #[test]
+    fn progress_changed_tracks_whole_second_and_duration() {
+        let prev = Some(progress_key(10.1, Some(180.0)));
+        assert!(progress_changed(None, 10.1, Some(180.0)));
+        assert!(!progress_changed(prev, 10.8, Some(180.0)));
+        assert!(progress_changed(prev, 11.0, Some(180.0)));
+        assert!(progress_changed(prev, 9.9, Some(180.0)));
+        assert!(progress_changed(prev, 10.5, Some(200.0)));
+        assert!(progress_changed(prev, 10.5, Some(180.5)));
+
+        let no_dur = Some(progress_key(10.1, None));
+        assert!(progress_changed(no_dur, 10.5, Some(180.0)));
     }
 }
