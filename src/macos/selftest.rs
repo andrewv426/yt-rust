@@ -131,6 +131,7 @@ impl SelfTestRunner {
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
         self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
+        self.run_step("cover accent, paused drain, morph flight, focus ring, and selection", Self::check_accent_and_focus);
 
         self.write_report();
         app.terminate(None);
@@ -1309,6 +1310,270 @@ impl SelfTestRunner {
             art_frame.size.height
         ))
     }
+
+    fn check_accent_and_focus(&mut self) -> Result<String, String> {
+        use crate::macos::ui::accent::current_accent;
+        use crate::macos::ui::theme::keyboard_focus_active;
+        use crate::model::{Credit, VideoId};
+
+        let red_path = write_solid_png(&self.out_dir.join("fixture-red.png"), [220, 40, 40, 255])?;
+        let blue_path = write_solid_png(&self.out_dir.join("fixture-blue.png"), [40, 100, 225, 255])?;
+        let grey_path = write_solid_png(&self.out_dir.join("fixture-grey.png"), [128, 128, 128, 255])?;
+
+        let _ = appkit::resize_window(&self.window, 1024.0, 680.0);
+        // keep Drive open so the duplicate One More Time rows show the equalizer and title tint
+        let _ = appkit::select_table_row_by_cell_id(
+            self.mtm,
+            &self.window,
+            "library.panel",
+            "library.playlist.PL_DRIVE_001",
+        );
+        appkit::pump_run_loop(0.2);
+
+        let song_with_cover = |vid: &str, title: &str, path: &str| Song {
+            video_id: VideoId(vid.to_string()),
+            title: title.to_string(),
+            thumbnail_url: Some(path.to_string()),
+            artists: vec![Credit::unlinked("Daft Punk")],
+            album: Some(Credit::unlinked("Discovery")),
+            duration_secs: Some(243),
+        };
+        let red_song = song_with_cover("FGBhQbmPwH8", "One More Time", &red_path);
+        let blue_song = song_with_cover("FIXTURE_BLUE_01", "Midnight City", &blue_path);
+        let grey_song = song_with_cover("FIXTURE_GREY_01", "Mono Study", &grey_path);
+
+        // 1. Red cover playing, with shuffle & repeat dots enabled.
+        self.set_player_state(red_song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        if let Some(shuf) = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.shuffle") {
+            let _ = appkit::click_control(&shuf);
+        }
+        if let Some(rep) = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.repeat") {
+            let _ = appkit::click_control(&rep);
+        }
+        appkit::wait_until("red cover accent", Duration::from_secs(5), || {
+            current_accent().is_some_and(|a| a.lit_dark.r > a.lit_dark.g && a.lit_dark.r > a.lit_dark.b)
+        })?;
+        appkit::pump_run_loop(0.75);
+        let red_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "21-accent-red-playing.png",
+        )?;
+
+        // 2. Blue cover playing.
+        self.set_player_state(blue_song, FixturePlayback::Playing, 120.0, 243.0);
+        appkit::wait_until("blue cover accent", Duration::from_secs(5), || {
+            current_accent().is_some_and(|a| a.lit_dark.b > a.lit_dark.r)
+        })?;
+        appkit::pump_run_loop(0.75);
+        let blue_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "22-accent-blue-playing.png",
+        )?;
+
+        // 3. Grey cover playing -> falls back to ink.
+        self.set_player_state(grey_song, FixturePlayback::Playing, 60.0, 243.0);
+        appkit::pump_run_loop(0.75);
+        if current_accent().is_some() {
+            return Err("grey cover should fall back to ink (None)".into());
+        }
+        let grey_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "23-accent-grey-playing.png",
+        )?;
+
+        // 4. Pause drains red back to ink, and layout_all mid-flight keeps animations alive.
+        self.set_player_state(red_song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        appkit::wait_until("red cover cached before pause", Duration::from_secs(5), || {
+            current_accent().is_some_and(|a| a.lit_dark.r > a.lit_dark.g)
+        })?;
+        appkit::pump_run_loop(0.75);
+        self.set_player_state(red_song, FixturePlayback::Paused, 74.0, 243.0);
+        if current_accent().is_some() {
+            return Err("paused state should clear accent to ink".into());
+        }
+        // trigger layout_all mid-flight before the 180/600 ms transitions finish
+        self.window.setContentSize(NSSize::new(1028.0, 680.0));
+        self.window.layoutIfNeeded();
+        self.window.setContentSize(NSSize::new(1024.0, 680.0));
+        self.window.layoutIfNeeded();
+        let seek_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+            .ok_or("missing transport.seek")?;
+        let seam_anim = has_sublayer_animation(&seek_view, "backgroundColor");
+        if !seam_anim {
+            return Err("layout_all cancelled seam backgroundColor drain animation mid-flight".into());
+        }
+        let play_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.playPause")
+            .ok_or("missing transport.playPause")?;
+        if !has_sublayer_animation(&play_view, "path") {
+            return Err("layout_all cancelled play/pause path morph animation mid-flight".into());
+        }
+        appkit::pump_run_loop(0.75);
+        let paused_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "24-accent-paused.png",
+        )?;
+
+        // 5. Keyboard focus shows ring on round icon button; mouse click hides it.
+        let prev_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.previous")
+            .ok_or("missing transport.previous")?;
+        appkit::focus_view(&self.window, &prev_btn);
+        appkit::send_app_key_event(self.mtm, &self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if !keyboard_focus_active() {
+            return Err("Tab key did not activate keyboard focus ring mode".into());
+        }
+        let focus_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "25-focus-ring-keyboard.png",
+        )?;
+        // post mouse-up before sending mouse-down so AppKit tracking never hangs
+        send_safe_click(self.mtm, &self.window, objc2_foundation::NSPoint::new(760.0, 656.0))?;
+        if keyboard_focus_active() {
+            return Err("mouse click did not clear keyboard focus ring mode".into());
+        }
+
+        // 6. Quiet ink text selection in search field.
+        let search = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::set_text_field_value(&self.window, &search, "daft punk")?;
+        if let Ok(ctrl) = search.retain().downcast::<objc2_app_kit::NSControl>()
+            && let Some(editor) = ctrl.currentEditor()
+            && let Ok(tv) = editor.downcast::<objc2_app_kit::NSTextView>()
+        {
+            tv.setSelectedRange(objc2_foundation::NSRange::new(0, 9));
+            let attrs = tv.selectedTextAttributes();
+            if let Some(bg_obj) = attrs.objectForKey(unsafe { objc2_app_kit::NSBackgroundColorAttributeName })
+                && let Ok(bg) = bg_obj.downcast::<objc2_app_kit::NSColor>()
+                && let Some(rgb) = bg.colorUsingColorSpace(&objc2_app_kit::NSColorSpace::sRGBColorSpace())
+            {
+                let spread = (rgb.redComponent() - rgb.blueComponent()).abs();
+                if spread > 0.08 {
+                    return Err(format!(
+                        "search selection background is tinted instead of ink: r={:.3} g={:.3} b={:.3}",
+                        rgb.redComponent(),
+                        rgb.greenComponent(),
+                        rgb.blueComponent()
+                    ));
+                }
+            }
+        }
+        let sel_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "26-search-selection.png",
+        )?;
+
+        Ok(format!(
+            "{red_shot}, {blue_shot}, {grey_shot}, {paused_shot}, {focus_shot}, {sel_shot}"
+        ))
+    }
+}
+
+fn write_solid_png(path: &Path, rgba: [u8; 4]) -> Result<String, String> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace};
+    use objc2_foundation::NSDictionary;
+
+    let side: isize = 64;
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            side,
+            side,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            NSBitmapFormat::empty(),
+            0,
+            32,
+        )
+    }
+    .ok_or("failed to allocate fixture bitmap")?;
+    let ptr = rep.bitmapData();
+    let stride = rep.bytesPerRow() as usize;
+    for y in 0..side as usize {
+        for x in 0..side as usize {
+            unsafe {
+                let p = ptr.add(y * stride + x * 4);
+                *p = rgba[0];
+                *p.add(1) = rgba[1];
+                *p.add(2) = rgba[2];
+                *p.add(3) = rgba[3];
+            }
+        }
+    }
+    let props: Retained<NSDictionary<objc2_app_kit::NSBitmapImageRepPropertyKey, objc2::runtime::AnyObject>> =
+        NSDictionary::new();
+    let data = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+        .ok_or("failed to encode fixture PNG")?;
+    fs::write(path, data.to_vec()).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn has_sublayer_animation(view: &objc2_app_kit::NSView, key: &str) -> bool {
+    let Some(root) = view.layer() else {
+        return false;
+    };
+    let ns_key = objc2_foundation::NSString::from_str(key);
+    let mut stack = vec![root];
+    while let Some(layer) = stack.pop() {
+        if unsafe { layer.animationForKey(&ns_key) }.is_some() {
+            return true;
+        }
+        if let Some(subs) = unsafe { layer.sublayers() } {
+            for sub in subs.iter() {
+                stack.push(sub);
+            }
+        }
+    }
+    false
+}
+
+fn send_safe_click(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    location: objc2_foundation::NSPoint,
+) -> Result<(), String> {
+    use objc2_app_kit::{NSEvent, NSEventType};
+    use objc2_foundation::NSProcessInfo;
+
+    let app = NSApplication::sharedApplication(mtm);
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let down = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        location,
+        NSEventModifierFlags::empty(),
+        uptime,
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .ok_or("failed to create mouse down event")?;
+    let up = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseUp,
+        location,
+        NSEventModifierFlags::empty(),
+        uptime + 0.01,
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        0.0,
+    )
+    .ok_or("failed to create mouse up event")?;
+    app.postEvent_atStart(&up, false);
+    window.sendEvent(&down);
+    appkit::pump_run_loop(0.08);
+    Ok(())
 }
 
 fn descendant_text(root: &objc2_app_kit::NSView) -> String {
