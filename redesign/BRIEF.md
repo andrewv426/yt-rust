@@ -27,7 +27,8 @@ Goal: rebuild the yt-rust interface so it is minimal, with taste in how it moves
 - `cargo test --locked` passes. `cargo clippy --locked --all-targets` adds no warnings in lines you wrote.
 - If you changed anything visible, run `Scripts/vm-selftest.sh`. It runs in a headless VM. Open the screenshots it writes under `.build/vm-selftest/` and compare them with `redesign/shots/`.
 - The VM is shared. "Another test runner is using flotion-test" (exit 2) means wait a minute and run it again. Never stop someone else's run.
-- One self-test check, live playback, already fails on `main` because the signed-out stream never resolves. Every other check must pass.
+- Live playback and the catalog checks use the real network. If one fails, read `app.log` in the results folder. "error sending request" means the guest network failed, so run it again. Any other failure is yours to explain.
+- Do not `cd` into another checkout. Only your own.
 - Never launch the app, open a window, take a screenshot or send input on the host Mac. Everything visible happens in the VM.
 
 ## Finish
