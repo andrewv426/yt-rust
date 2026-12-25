@@ -6,12 +6,11 @@ Goal: rebuild the yt-rust interface so it is minimal, with taste in how it moves
 
 1. You are in your own checkout, but it starts on an old commit. Run `git switch -c <your branch> feat/redesign` first. Your task names the branch.
 2. Read `AGENTS.md`, `redesign/PLAN.md` and the pictures in `redesign/shots/`. `redesign/components.html` has the exact CSS and text behind the pictures.
-3. Run these in every shell:
+3. Give your checkout its own build folder, once. It is a copy-on-write clone, so it takes a second and almost no disk:
    ```
-   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-   export CARGO_TARGET_DIR=/Users/andrewvong/Documents/Projects/yt-rust-redesign/target
+   test -d target || cp -cpR /Users/andrewvong/Documents/Projects/yt-rust-redesign/.build/cargo-seed target
    ```
-   The disk is nearly full. Do not create another build folder. Cargo may wait for another agent's build to finish. That is normal.
+   Then run `export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"; unset CARGO_TARGET_DIR` in every shell. Never point two checkouts at one build folder. They write the same test program, so you can run another agent's tests and see a false pass. The disk is nearly full, so keep to this one folder and skip release builds unless your task asks for one.
 
 ## Work
 
