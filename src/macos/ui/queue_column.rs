@@ -1527,7 +1527,7 @@ impl QueueColumn {
             NSPoint::new(0.0, (QUEUE_HEADER_H - 18.0) * 0.5),
             NSSize::new(title_w, 18.0),
         ));
-        let count_x = title_w + 8.0;
+        let count_x = (title_w + 4.0).max(0.0);
         self.header_count.setFrame(NSRect::new(
             NSPoint::new(count_x, (QUEUE_HEADER_H - 18.0) * 0.5),
             NSSize::new((header_w - count_x).max(0.0), 18.0),

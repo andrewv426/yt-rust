@@ -32,6 +32,8 @@ const NEXT_HEADER_H: f64 = 16.0;
 const NEXT_HEADER_GAP: f64 = 6.0;
 const MAX_NEXT_ROWS: usize = 5;
 const TOAST_SECS: f64 = 2.2;
+// NSTextField draws text 2 pt inset from its frame origin
+const TEXT_INSET_X: f64 = 2.0;
 
 // single function for the listening room fill so cover accent can replace canvas() in one place
 pub fn room_color() -> Retained<NSColor> {
@@ -961,8 +963,8 @@ impl RoomPanel {
 
         let mut cy = m.top_y;
         self.title_label.setFrame(NSRect::new(
-            NSPoint::new(m.info_x, cy),
-            NSSize::new(m.info_w, title_h),
+            NSPoint::new(m.info_x - TEXT_INSET_X, cy),
+            NSSize::new(m.info_w + TEXT_INSET_X, title_h),
         ));
         cy += title_h + 10.0;
 
@@ -988,14 +990,14 @@ impl RoomPanel {
                 ));
                 if !self.quality_label.isHidden() {
                     self.quality_label.setFrame(NSRect::new(
-                        NSPoint::new(m.info_x + alb_w, cy),
-                        NSSize::new((m.info_w - alb_w).max(0.0), 18.0),
+                        NSPoint::new(m.info_x + alb_w - TEXT_INSET_X, cy),
+                        NSSize::new((m.info_w - alb_w + TEXT_INSET_X).max(0.0), 18.0),
                     ));
                 }
             } else {
                 self.quality_label.setFrame(NSRect::new(
-                    NSPoint::new(m.info_x, cy),
-                    NSSize::new(m.info_w, 18.0),
+                    NSPoint::new(m.info_x - TEXT_INSET_X, cy),
+                    NSSize::new(m.info_w + TEXT_INSET_X, 18.0),
                 ));
             }
             cy += 18.0;
@@ -1019,16 +1021,16 @@ impl RoomPanel {
         let next_bottom_y = (m.top_y + m.block_h - next_rows_h).max(cy + 20.0);
         let mut ny = next_bottom_y;
         self.next_header.setFrame(NSRect::new(
-            NSPoint::new(m.info_x, ny),
-            NSSize::new(m.info_w, NEXT_HEADER_H),
+            NSPoint::new(m.info_x - TEXT_INSET_X, ny),
+            NSSize::new(m.info_w + TEXT_INSET_X, NEXT_HEADER_H),
         ));
         ny += NEXT_HEADER_H + NEXT_HEADER_GAP;
 
         if upcoming == 0 || m.max_next == 0 {
             self.next_empty.setHidden(upcoming > 0);
             self.next_empty.setFrame(NSRect::new(
-                NSPoint::new(m.info_x, ny),
-                NSSize::new(m.info_w, 18.0),
+                NSPoint::new(m.info_x - TEXT_INSET_X, ny),
+                NSSize::new(m.info_w + TEXT_INSET_X, 18.0),
             ));
             for row in &self.next_rows {
                 row.setHidden(true);
