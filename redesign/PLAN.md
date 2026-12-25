@@ -5,7 +5,7 @@ Two references. When this plan disagrees with them, follow them.
 - [components.html](components.html) shows every screen and every component in each state, in dark and light.
 - [preview.html](preview.html) is the same design as a working window. Use it for movement and behaviour.
 
-Status: designed and prototyped. No app code has changed.
+Status: being built on `feat/redesign`, on top of the open performance PRs 16 to 19. Agents follow [BRIEF.md](BRIEF.md). Pictures of every mockup are in [shots](shots).
 
 ## The idea
 
@@ -55,7 +55,7 @@ Increase Contrast: ink2 becomes ink and the hairline becomes ink 30%.
 | Cover on next / previous | slides toward the direction of travel | fade |
 | Accent change, pause drain | 600 ms cross-fade | instant |
 | Play / pause glyph | path morph, 180 ms | instant |
-| Equalizer | follows the audio, settles to dots on pause | still bars, dots on pause |
+| Equalizer | the Core Animation loop from PR 18, settles to dots on pause | the speaker symbol from PR 18 |
 
 With Reduce Motion the preview is simply instant. The app should use the fades listed above.
 
@@ -71,7 +71,7 @@ As a `CASpringAnimation` with mass 1: stiffness 224 and damping 24.5 for .42 s, 
 
 ## Phases
 
-One PR per phase, into `feat/redesign`. Merge that branch to `main` once at the end, so `main` never shows a half-changed app. Order: 1, 2, then 3 and 4 side by side, 3b after 3, then 5, 6, 7, 8.
+One branch per phase, merged locally into `feat/redesign`. It goes to `main` once at the end, so `main` never shows a half-changed app. Order: 1, 2, then 3 and 4 side by side, 3b after 3, then 5, 6, 7, 8.
 
 Every phase ends with the same check: `cargo test --locked`, then `Scripts/vm-selftest.sh` in the guest, then compare the guest screenshots with the mockups in `components.html`. Never test on the host desktop.
 
@@ -127,21 +127,20 @@ Self-test: keep the ids. It checks some of the current wording, so change those 
 
 Files: `ui/player_bar.rs`, `ui/main_panel.rs` (delete toast), `ui.rs`, `ui/now_playing.rs` (notice logic moves out).
 
-- The hairline above the strip is the playhead, full width. It thickens on hover, shows the time under the pointer, and drags to seek. While buffering, a short segment sweeps along it. Keep it an accessible slider with `transport.seek`; arrow keys move 5 s.
+- The hairline above the strip is the playhead, full width. It thickens on hover, shows the time under the pointer, and drags to seek. While buffering, a short segment sweeps along it. The fill is a layer with one linear animation that ends when the song does, so it moves smoothly with no app wakeups. Restart it only on play, pause, seek, song change, resize, or when it is more than half a second out. Keep it an accessible slider with `transport.seek`; arrow keys move 5 s.
 - The volume slider appears when the pointer is over the speaker.
 - "Added to Drive", "Playing next" and "Added to queue" replace the artist line for 2.2 s. Delete the toast view and timer. Keep the id `toast` on that line while it shows a message, and keep the VoiceOver announcement.
 - "Can't play this song" stays on that line with Skip and Open on YouTube beside it, until the song changes. Move `player.notice`, `.title`, `.skip` and `.youtube` here.
 
 ### 5. Motion, accent, equalizer
 
-Files: new `ui/motion.rs`, new `ui/accent.rs`, `ui/theme.rs` (`EqualizerView`), `ui/art.rs`, `audio/engine.rs`. Add `objc2-quartz-core = "0.3"` to `Cargo.toml`; it is already in the lock file.
+Files: new `ui/motion.rs`, new `ui/accent.rs`, `ui/theme.rs` (`EqualizerView`), `ui/art.rs`. PR 18 already added `objc2-quartz-core`.
 
 - `accent.rs`: port [accent.py](accent.py) as a pure function from 32x32 pixels to `Option<Accent>`. `None` means a grey cover, which uses ink. Run it once per cover, off the main thread, and cache by video id.
 - `motion.rs`: the spring, the curves, the overlay and the Reduce Motion switch, in one place.
-- `PcmSource::refill` ([engine.rs:659](../src/audio/engine.rs)) computes three band levels into atomics. It must not lock or allocate more than it does now. It runs slightly ahead of what is heard. Measure how far, and delay the levels if it is visible.
-- `EqualizerView` drops its 0.12 s timer and draws from a display link. The link runs only while music plays and the window is visible.
+- The equalizer keeps PR 18's Core Animation loop. It takes the accent colour and settles to dots on pause. Live audio levels are dropped, because redrawing bars from them would undo that PR's CPU saving.
 
-Tests: accent on a red, a grey, a black and a letterboxed image. Silence gives level zero.
+Tests: accent on a red, a grey, a black and a letterboxed image.
 Check: idle CPU while paused is no higher than before.
 
 ### 6. The room and the queue column
