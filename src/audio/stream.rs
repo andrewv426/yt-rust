@@ -2,7 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use reqwest::Client;
 use tokio::runtime::Handle;
 
@@ -130,6 +130,40 @@ impl StreamShared {
     }
 }
 
+/// Only block zero is fetched speculatively. The foreground workers fetch the rest on promotion.
+pub(super) struct EncodedPrefix(Bytes);
+
+impl EncodedPrefix {
+    pub(super) async fn fetch(http: &Client, stream: &super::ResolvedStream) -> Result<Self, String> {
+        let end = block_len(0, stream.content_length)
+            .checked_sub(1)
+            .ok_or("empty audio stream")?;
+        let response = range_request(http, &stream.url, 0, end, &stream.user_agent)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        read_exact_range(response, end + 1).await.map(Self)
+    }
+}
+
+async fn read_exact_range(mut response: reqwest::Response, len: u64) -> Result<Bytes, String> {
+    if response.content_length().is_some_and(|n| n != len) {
+        return Err(format!("unexpected response size for {len}-byte audio range"));
+    }
+    let mut data = BytesMut::with_capacity(len as usize);
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > len as usize - data.len() {
+            return Err(format!("audio range exceeds {len} bytes"));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.len() as u64 != len {
+        return Err(format!("incomplete {len}-byte audio range"));
+    }
+    Ok(data.freeze())
+}
+
 pub struct BufferedHttpStream {
     shared: Arc<StreamShared>,
     pos: u64,
@@ -143,11 +177,26 @@ impl BufferedHttpStream {
         total: u64,
         user_agent: String,
     ) -> Self {
+        Self::open_with_prefix(rt, http, url, total, user_agent, None)
+    }
+
+    pub(super) fn open_with_prefix(
+        rt: &Handle,
+        http: Client,
+        url: String,
+        total: u64,
+        user_agent: String,
+        prefix: Option<EncodedPrefix>,
+    ) -> Self {
         let count = block_count(total);
+        let mut blocks = vec![None; count];
+        if let Some(prefix) = prefix {
+            blocks[0] = Some(prefix.0);
+        }
         let shared = Arc::new(StreamShared {
             total,
             state: Mutex::new(StreamState {
-                blocks: vec![None; count],
+                blocks,
                 in_flight: vec![false; count],
                 want_block: 0,
                 error: None,
@@ -275,6 +324,19 @@ impl Seek for BufferedHttpStream {
     }
 }
 
+fn range_request(
+    http: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    user_agent: &str,
+) -> reqwest::RequestBuilder {
+    http.get(url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+        .timeout(BLOCK_TIMEOUT)
+}
+
 async fn fetch_range_with_retry(
     http: &Client,
     url: &str,
@@ -284,15 +346,10 @@ async fn fetch_range_with_retry(
 ) -> Result<Bytes, String> {
     let mut last_err = String::new();
     for attempt in 0..MAX_RETRIES {
-        let req = http
-            .get(url)
-            .header(reqwest::header::USER_AGENT, user_agent)
-            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-            .timeout(BLOCK_TIMEOUT);
+        let req = range_request(http, url, start, end, user_agent);
         match req.send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) if !b.is_empty() => return Ok(b),
-                Ok(_) => last_err = format!("empty response for range {start}-{end}"),
+            Ok(resp) if resp.status().is_success() => match read_exact_range(resp, end - start + 1).await {
+                Ok(bytes) => return Ok(bytes),
                 Err(e) => last_err = format!("read range {start}-{end}: {e}"),
             },
             Ok(resp) => {
@@ -315,6 +372,83 @@ async fn fetch_range_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::{AudioCodec, ResolvedStream, StreamQuality};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn resolved(url: String, content_length: u64) -> ResolvedStream {
+        ResolvedStream {
+            url,
+            content_length,
+            user_agent: "test".into(),
+            duration_ms: 0,
+            loudness_db: None,
+            quality: StreamQuality {
+                codec: AudioCodec::Opus, itag: 251, bitrate_kbps: 128, is_premium: false,
+            },
+        }
+    }
+
+    async fn accept_range(listener: &TcpListener) -> (TcpStream, String) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut lines = (&mut reader).lines();
+        let mut range = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: ") {
+                range = Some(value.to_owned());
+            }
+        }
+        (reader.into_inner(), range.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn promotion_serves_cached_bytes_and_requests_only_the_remaining_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let total = FIRST_BLOCK_BYTES + 17;
+        let track = resolved(format!("http://{}", listener.local_addr().unwrap()), total);
+        let server = tokio::spawn(async move {
+            for (start, end, byte) in [(0, FIRST_BLOCK_BYTES - 1, 1), (FIRST_BLOCK_BYTES, total - 1, 2)] {
+                let (mut socket, range) = accept_range(&listener).await;
+                assert_eq!(range, format!("bytes={start}-{end}"));
+                let len = end - start + 1;
+                let headers = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(&vec![byte; len as usize]).await.unwrap();
+            }
+        });
+
+        let http = Client::new();
+        let prefix = EncodedPrefix::fetch(&http, &track).await.unwrap();
+        let mut stream = BufferedHttpStream::open_with_prefix(
+            &Handle::current(), http, track.url, total, track.user_agent, Some(prefix),
+        );
+        let data = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).unwrap();
+            data
+        }).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(data.len(), total as usize);
+        assert!(data[..FIRST_BLOCK_BYTES as usize].iter().all(|&b| b == 1));
+        assert_eq!(&data[FIRST_BLOCK_BYTES as usize..], &[2; 17]);
+    }
+
+    #[tokio::test]
+    async fn oversized_prefix_without_content_length_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let track = resolved(format!("http://{}", listener.local_addr().unwrap()), 5);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept_range(&listener).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n123456").await.unwrap();
+        });
+        assert!(EncodedPrefix::fetch(&Client::new(), &track).await.is_err());
+        server.await.unwrap();
+    }
 
     #[test]
     fn buffered_stream_reads_and_seeks_across_blocks() {

@@ -2,19 +2,22 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
+use crate::model::VideoId;
+
 use super::decoder::TrackDecoder;
 use super::resolver::StreamResolver;
-use super::stream::{BufferedHttpStream, StreamCancel};
+use super::stream::{BufferedHttpStream, EncodedPrefix, StreamCancel};
 use super::{
     ObservedPlaybackState, PlayerCommand, PlayerError, PlayerEvent, PlayerGeneration,
     ResolvedStream,
 };
 
+const PRELOAD_TTL: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_millis(250);
 // decoded pcm kept ahead of the output callback; network blocks are buffered separately
 const BUFFER_SECS: usize = 4;
@@ -24,9 +27,10 @@ pub type EventSink = Arc<dyn Fn(PlayerEvent) + Send + Sync>;
 
 enum EngineMsg {
     Command(PlayerCommand),
+    Preload(Option<VideoId>),
     Resolved {
         generation: PlayerGeneration,
-        result: Result<ResolvedStream, String>,
+        result: Result<(ResolvedStream, Option<EncodedPrefix>), String>,
     },
     DecoderReady {
         generation: PlayerGeneration,
@@ -69,6 +73,7 @@ impl AudioPlayer {
                     output: None,
                     volume: 1.0,
                     track: None,
+                    preload: None,
                 }
                 .run(rx)
             })
@@ -81,6 +86,10 @@ impl AudioPlayer {
 
     pub fn send(&self, command: PlayerCommand) {
         let _ = self.tx.send(EngineMsg::Command(command));
+    }
+
+    pub fn preload(&self, video_id: Option<VideoId>) {
+        let _ = self.tx.send(EngineMsg::Preload(video_id));
     }
 
     /// fetch and preprocess youtube's player script ahead of the first signed-in song
@@ -111,9 +120,38 @@ struct Engine {
     output: Option<(OutputStream, OutputStreamHandle)>,
     volume: f64,
     track: Option<Track>,
+    preload: Option<Preload>,
+}
+
+struct Preload {
+    video_id: VideoId,
+    started: Instant,
+    task: tokio::task::JoinHandle<Result<(ResolvedStream, EncodedPrefix), String>>,
+}
+
+async fn resolve_for_load(
+    preload: Option<Preload>,
+    resolve: impl Future<Output = Result<ResolvedStream, String>>,
+) -> Result<(ResolvedStream, Option<EncodedPrefix>), String> {
+    // Discard old signed URLs after a long pause.
+    if let Some(mut preload) = preload.filter(|p| p.started.elapsed() < PRELOAD_TTL) {
+        if let Ok(Ok((stream, prefix))) = (&mut preload.task).await {
+            return Ok((stream, Some(prefix)));
+        }
+    }
+    resolve.await.map(|stream| (stream, None))
+}
+
+impl Drop for Preload {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct Track {
+    video_id: VideoId,
+    load_task: tokio::task::JoinHandle<()>,
+    using_prefix: bool,
     generation: PlayerGeneration,
     shared: Arc<PcmShared>,
     want_playing: bool,
@@ -128,6 +166,7 @@ struct Track {
 
 impl Drop for Track {
     fn drop(&mut self) {
+        self.load_task.abort();
         self.shared.stop();
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
@@ -150,6 +189,7 @@ impl Engine {
             self.tick();
         }
         self.track = None;
+        self.preload = None;
     }
 
     fn emit(&self, event: PlayerEvent) {
@@ -159,11 +199,12 @@ impl Engine {
     fn handle(&mut self, msg: EngineMsg) {
         match msg {
             EngineMsg::Command(cmd) => self.command(cmd),
+            EngineMsg::Preload(video_id) => self.set_preload(video_id),
             EngineMsg::Resolved { generation, result } => self.on_resolved(generation, result),
             EngineMsg::DecoderReady { generation, source } => self.on_decoder_ready(generation, source),
             EngineMsg::DecoderFailed { generation, detail } => {
                 if self.is_current(generation) {
-                    self.fail(PlayerError::Playback { detail });
+                    self.playback_failed(detail);
                 }
             }
             EngineMsg::WarmUp => {
@@ -186,25 +227,8 @@ impl Engine {
                 start_seconds,
                 autoplay,
             } => {
-                let shared = Arc::new(PcmShared::new(start_seconds.max(0.0)));
-                self.track = Some(Track {
-                    generation,
-                    shared,
-                    want_playing: autoplay,
-                    gain: 1.0,
-                    duration_secs: 0.0,
-                    sink: None,
-                    cancel: None,
-                    reported: None,
-                    last_position: -1.0,
-                    done: false,
-                });
-                let resolver = Arc::clone(&self.resolver);
-                let tx = self.tx.clone();
-                self.rt.spawn(async move {
-                    let result = resolver.resolve(&video_id).await;
-                    let _ = tx.send(EngineMsg::Resolved { generation, result });
-                });
+                let preload = self.preload.take().filter(|p| p.video_id == video_id);
+                self.load(generation, video_id, start_seconds, autoplay, preload);
             }
             PlayerCommand::Play { generation } | PlayerCommand::Pause { generation } => {
                 let play = matches!(cmd, PlayerCommand::Play { .. });
@@ -239,18 +263,72 @@ impl Engine {
                 }
             }
             PlayerCommand::Stop { generation } => {
-                if self.track.as_ref().is_some_and(|t| t.generation == generation) {
+                if self.track.as_ref().is_some_and(|t| t.generation <= generation) {
                     self.track = None;
+                    self.preload = None;
                 }
             }
         }
     }
 
-    fn on_resolved(&mut self, generation: PlayerGeneration, result: Result<ResolvedStream, String>) {
+    fn set_preload(&mut self, video_id: Option<VideoId>) {
+        if self.preload.as_ref().map(|p| &p.video_id) == video_id.as_ref() {
+            return;
+        }
+        self.preload = None;
+        let Some(video_id) = video_id else { return };
+        let resolver = Arc::clone(&self.resolver);
+        let http = self.http.clone();
+        let id = video_id.clone();
+        let task = self.rt.spawn(async move {
+            let resolved = resolver.resolve(&id).await?;
+            let prefix = EncodedPrefix::fetch(&http, &resolved).await?;
+            Ok((resolved, prefix))
+        });
+        self.preload = Some(Preload { video_id, started: Instant::now(), task });
+    }
+
+    fn load(
+        &mut self,
+        generation: PlayerGeneration,
+        video_id: VideoId,
+        start_seconds: f64,
+        autoplay: bool,
+        preload: Option<Preload>,
+    ) {
+        let resolver = Arc::clone(&self.resolver);
+        let tx = self.tx.clone();
+        let id = video_id.clone();
+        let load_task = self.rt.spawn(async move {
+            let result = resolve_for_load(preload, resolver.resolve(&id)).await;
+            let _ = tx.send(EngineMsg::Resolved { generation, result });
+        });
+        self.track = Some(Track {
+            video_id,
+            load_task,
+            using_prefix: false,
+            generation,
+            shared: Arc::new(PcmShared::new(start_seconds.max(0.0))),
+            want_playing: autoplay,
+            gain: 1.0,
+            duration_secs: 0.0,
+            sink: None,
+            cancel: None,
+            reported: None,
+            last_position: -1.0,
+            done: false,
+        });
+    }
+
+    fn on_resolved(
+        &mut self,
+        generation: PlayerGeneration,
+        result: Result<(ResolvedStream, Option<EncodedPrefix>), String>,
+    ) {
         if !self.is_current(generation) {
             return;
         }
-        let resolved = match result {
+        let (resolved, prefix) = match result {
             Ok(r) => r,
             Err(reason) => return self.fail(PlayerError::Unplayable { reason }),
         };
@@ -259,14 +337,17 @@ impl Engine {
             quality: resolved.quality.clone(),
         });
 
-        let stream = BufferedHttpStream::open(
+        let using_prefix = prefix.is_some();
+        let stream = BufferedHttpStream::open_with_prefix(
             self.rt.handle(),
             self.http.clone(),
             resolved.url,
             resolved.content_length,
             resolved.user_agent,
+            prefix,
         );
         let track = self.track.as_mut().expect("checked current");
+        track.using_prefix = using_prefix;
         track.gain = normalization_gain(resolved.loudness_db);
         track.duration_secs = resolved.duration_ms as f64 / 1000.0;
         track.cancel = Some(stream.cancel_handle());
@@ -327,6 +408,22 @@ impl Engine {
         track.sink = Some(sink);
     }
 
+    fn playback_failed(&mut self, detail: String) {
+        if let Some(track) = self.track.as_ref().filter(|t| t.using_prefix) {
+            // The cached URL or prefix may no longer be playable. Resolve once from
+            // scratch and retain the user's playback intent, seek position and generation.
+            self.load(
+                track.generation,
+                track.video_id.clone(),
+                track.shared.snapshot().position_secs,
+                track.want_playing,
+                None,
+            );
+        } else {
+            self.fail(PlayerError::Playback { detail });
+        }
+    }
+
     fn fail(&mut self, error: PlayerError) {
         if let Some(track) = self.track.as_mut() {
             track.done = true;
@@ -344,8 +441,8 @@ impl Engine {
         let generation = track.generation;
         let snap = track.shared.snapshot();
 
-        if let Some(detail) = snap.error.filter(|_| snap.drained) {
-            return self.fail(PlayerError::Playback { detail });
+        if let Some(detail) = snap.error.filter(|_| snap.drained && track.sink.is_some()) {
+            return self.playback_failed(detail);
         }
         if snap.finished {
             track.done = true;
@@ -622,6 +719,84 @@ impl Source for PcmSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn superseding_a_load_cancels_its_inflight_preload_and_ignores_late_results() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = Client::new();
+        let resolver = Arc::new(StreamResolver::new(
+            http.clone(), crate::audio::resolver::AudioAuth::new(), Default::default(),
+        ));
+        let (tx, _) = mpsc::channel();
+        let mut engine = Engine {
+            rt, http, resolver, tx, volume: 1.0, output: None, track: None, preload: None,
+            on_event: Arc::new(|event| panic!("unexpected event: {event:?}")),
+        };
+        let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let id = VideoId("selected".into());
+        engine.preload = Some(Preload {
+            video_id: id.clone(),
+            started: Instant::now(),
+            task: engine.rt.spawn(async move {
+                let _held = held;
+                std::future::pending().await
+            }),
+        });
+        engine.command(PlayerCommand::Load {
+            generation: PlayerGeneration(1),
+            video_id: id,
+            start_seconds: 0.0,
+            autoplay: true,
+        });
+        assert!(engine.preload.is_none());
+        engine.rt.block_on(tokio::task::yield_now());
+        assert_eq!(dropped.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+
+        engine.command(PlayerCommand::Load {
+            generation: PlayerGeneration(2),
+            video_id: VideoId("replacement".into()),
+            start_seconds: 0.0,
+            autoplay: true,
+        });
+        engine.command(PlayerCommand::Stop { generation: PlayerGeneration(1) });
+        engine.handle(EngineMsg::Resolved {
+            generation: PlayerGeneration(1), result: Err("late error".into()),
+        });
+        assert!(engine.is_current(PlayerGeneration(2)));
+        // Clearing the queue advances the reducer's generation before emitting Stop.
+        engine.command(PlayerCommand::Stop { generation: PlayerGeneration(3) });
+        assert!(engine.track.is_none());
+        engine.rt.block_on(async {
+            assert!(tokio::time::timeout(Duration::from_secs(1), dropped).await.unwrap().is_err());
+        });
+    }
+
+    #[tokio::test]
+    async fn failed_preload_resolves_again_at_load() {
+        let preload = Preload {
+            video_id: VideoId("next".into()),
+            started: Instant::now(),
+            task: tokio::spawn(async { Err("speculative request failed".into()) }),
+        };
+        let result = resolve_for_load(Some(preload), async { Err("foreground resolution".into()) }).await;
+        assert_eq!(result.err().as_deref(), Some("foreground resolution"));
+    }
+
+    #[tokio::test]
+    async fn expired_preload_cancels_its_pending_request_and_resolves_again() {
+        let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+        let preload = Preload {
+            video_id: VideoId("next".into()),
+            started: Instant::now() - PRELOAD_TTL,
+            task: tokio::spawn(async move {
+                let _held = held;
+                std::future::pending().await
+            }),
+        };
+        let result = resolve_for_load(Some(preload), async { Err("fresh request".into()) }).await;
+        assert_eq!(result.err().as_deref(), Some("fresh request"));
+        assert!(tokio::time::timeout(Duration::from_secs(1), dropped).await.unwrap().is_err());
+    }
 
     #[test]
     fn loudness_normalization_only_attenuates() {
