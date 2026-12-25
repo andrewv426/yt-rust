@@ -35,7 +35,7 @@ use super::home::HomeView;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
-    color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border, color_on_pill, color_pill,
+    color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border,
     color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
@@ -1795,7 +1795,6 @@ define_class!(
 pub struct MainPanelObserverIvars {
     on_bounds_changed: RefCell<Option<Box<dyn Fn()>>>,
     on_spinner_timer: RefCell<Option<Box<dyn Fn()>>>,
-    on_toast_timer: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 define_class!(
@@ -1815,13 +1814,6 @@ define_class!(
         #[unsafe(method(spinnerTimerFired:))]
         fn spinner_timer_fired(&self, _timer: Option<&NSTimer>) {
             if let Some(cb) = self.ivars().on_spinner_timer.borrow().as_ref() {
-                cb();
-            }
-        }
-
-        #[unsafe(method(toastTimerFired:))]
-        fn toast_timer_fired(&self, _timer: Option<&NSTimer>) {
-            if let Some(cb) = self.ivars().on_toast_timer.borrow().as_ref() {
                 cb();
             }
         }
@@ -1876,10 +1868,6 @@ pub struct MainPanel {
     state_title: Retained<NSTextField>,
     state_subtitle: Retained<NSTextField>,
     pub(super) state_action_btn: Retained<ActionButton>,
-    // Toast
-    toast_view: Retained<SurfaceView>,
-    toast_label: Retained<NSTextField>,
-    toast_timer: RefCell<Option<Retained<NSTimer>>>,
     // Spinner 250 ms delay
     loading_since: Cell<Option<Instant>>,
     spinner_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -2368,17 +2356,6 @@ impl MainPanel {
         state_view.addSubview(&state_subtitle);
         state_view.addSubview(&state_action_btn);
 
-        // Toast
-        let toast_view = SurfaceView::new(mtm);
-        toast_view.set_background(Some(color_pill()));
-        toast_view.set_corner_radius(18.0);
-        toast_view.setAccessibilityIdentifier(Some(ns_string!("toast")));
-        toast_view.setHidden(true);
-
-        let toast_label = make_label(mtm, "", &font_medium(13.5), &color_on_pill());
-        toast_label.setAlignment(NSTextAlignment::Center);
-        toast_view.addSubview(&toast_label);
-
         let home = {
             let target = menu_target.clone();
             HomeView::new(
@@ -2406,14 +2383,12 @@ impl MainPanel {
         view.addSubview(&footer_view);
         view.addSubview(&home.scroll);
         view.addSubview(&state_view);
-        view.addSubview(&toast_view);
 
         let observer: Retained<MainPanelObserver> = unsafe {
             msg_send![
                 super(MainPanelObserver::alloc(mtm).set_ivars(MainPanelObserverIvars {
                     on_bounds_changed: RefCell::new(None),
                     on_spinner_timer: RefCell::new(None),
-                    on_toast_timer: RefCell::new(None),
                 })),
                 init
             ]
@@ -2470,9 +2445,6 @@ impl MainPanel {
             state_title,
             state_subtitle,
             state_action_btn,
-            toast_view,
-            toast_label,
-            toast_timer: RefCell::new(None),
             loading_since: Cell::new(None),
             spinner_timer: RefCell::new(None),
             menu_target,
@@ -2557,32 +2529,6 @@ impl MainPanel {
                 unsafe { sp.startAnimation(None) };
             }
         }));
-
-        let tv_toast_w = Weak::from_retained(&self.toast_view);
-        *self.observer.ivars().on_toast_timer.borrow_mut() = Some(Box::new(move || {
-            if let Some(tv) = tv_toast_w.load() {
-                tv.setHidden(true);
-            }
-        }));
-    }
-
-    pub fn show_toast(&self, text: &str) {
-        self.toast_label.setStringValue(&NSString::from_str(text));
-        self.toast_view.setHidden(false);
-        self.layout();
-        if let Some(old) = self.toast_timer.borrow_mut().take() {
-            old.invalidate();
-        }
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                3.0,
-                &*self.observer,
-                sel!(toastTimerFired:),
-                None,
-                false,
-            )
-        };
-        *self.toast_timer.borrow_mut() = Some(timer);
     }
 
     pub fn focus_table_and_select_first(&self) {
@@ -2940,23 +2886,6 @@ impl MainPanel {
                     NSSize::new(bw, 34.0),
                 ));
             }
-        }
-
-        // Toast centered 16 pt above bottom edge
-        if !self.toast_view.isHidden() {
-            let tsz = self
-                .toast_label
-                .sizeThatFits(NSSize::new((w - 64.0).max(120.0), 40.0));
-            let tw = (tsz.width.ceil() + 36.0).clamp(110.0, (w - 32.0).max(110.0));
-            let th = 36.0;
-            self.toast_view.setFrame(NSRect::new(
-                NSPoint::new(((w - tw) * 0.5).round(), (h - th - 16.0).max(8.0)),
-                NSSize::new(tw, th),
-            ));
-            self.toast_label.setFrame(NSRect::new(
-                NSPoint::new(14.0, ((th - 17.0) * 0.5).round()),
-                NSSize::new((tw - 28.0).max(40.0), 17.0),
-            ));
         }
     }
 

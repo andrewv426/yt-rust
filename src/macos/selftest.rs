@@ -465,7 +465,8 @@ impl SelfTestRunner {
             });
             let elapsed_nonzero = elapsed.is_some_and(|v| {
                 let txt = appkit::extract_text(&v);
-                !txt.is_empty() && txt != "0:00" && txt != "—"
+                let head = txt.split(" / ").next().unwrap_or(&txt);
+                !head.is_empty() && head != "0:00" && head != "—"
             });
             is_playing && elapsed_nonzero
         })?;
