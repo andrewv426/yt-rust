@@ -133,7 +133,6 @@ pub fn set_mock_player(active: bool) -> bool {
     std::mem::replace(&mut guard.mock_player, active)
 }
 
-#[allow(dead_code)]
 pub fn fixture_song() -> Song {
     Song {
         video_id: VideoId("FIXTURE_STRIP_01".to_string()),

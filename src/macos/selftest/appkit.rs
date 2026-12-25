@@ -6,9 +6,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{MainThreadMarker, Message as _, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBitmapImageRep, NSButton, NSColorSpace, NSControl, NSEvent,
-    NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate, NSAppearanceCustomization, NSResponder, NSScrollView,
-    NSSlider, NSTableView, NSText, NSTextField, NSView, NSWindow,
+    NSAccessibility, NSAppearanceCustomization, NSApplication, NSBitmapImageRep, NSButton,
+    NSColorSpace, NSControl, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
+    NSResponder, NSScreen, NSScrollView, NSSlider, NSTableView, NSText, NSTextField, NSView,
+    NSWindow,
 };
 use objc2_foundation::{
     NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
@@ -497,6 +498,183 @@ pub fn set_slider_fraction(view: &NSView, fraction: f64) -> Result<(), String> {
             let _ = slider.sendAction_to(Some(action), target.as_deref());
         }
     }
+    pump_run_loop(0.1);
+    Ok(())
+}
+
+pub fn slider_value(view: &NSView) -> Result<f64, String> {
+    let slider = view
+        .retain()
+        .downcast::<NSSlider>()
+        .map_err(|_| "view is not an NSSlider".to_string())?;
+    Ok(slider.doubleValue())
+}
+
+pub fn point_in_window_at_fraction(view: &NSView, fx: f64, fy: f64) -> NSPoint {
+    let rect = view_frame_in_window(view);
+    NSPoint::new(
+        rect.origin.x + rect.size.width * fx,
+        rect.origin.y + rect.size.height * fy,
+    )
+}
+
+/// Send a synthetic click at `(fx, fy)` inside `view`.
+/// Posts `LeftMouseUp` before `LeftMouseDown` so AppKit drag loops never block.
+pub fn click_view_at_fraction(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    view: &NSView,
+    fx: f64,
+    fy: f64,
+) -> Result<(), String> {
+    let pt = point_in_window_at_fraction(view, fx, fy);
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let win_num = window.windowNumber();
+    let up = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseUp,
+        pt,
+        NSEventModifierFlags::empty(),
+        uptime + 0.01,
+        win_num,
+        None,
+        1,
+        1,
+        0.0,
+    )
+    .ok_or("failed to create LeftMouseUp NSEvent")?;
+    let down = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        pt,
+        NSEventModifierFlags::empty(),
+        uptime,
+        win_num,
+        None,
+        1,
+        1,
+        1.0,
+    )
+    .ok_or("failed to create LeftMouseDown NSEvent")?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.postEvent_atStart(&up, false);
+    window.sendEvent(&down);
+    pump_run_loop(0.15);
+    Ok(())
+}
+
+/// Deliver a synthetic `mouseMoved:` event to the hit-tested view at `(fx, fy)`.
+pub fn hover_view_at_fraction(window: &NSWindow, view: &NSView, fx: f64, fy: f64) -> Result<(), String> {
+    let pt = point_in_window_at_fraction(view, fx, fy);
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let ev = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::MouseMoved,
+        pt,
+        NSEventModifierFlags::empty(),
+        uptime,
+        window.windowNumber(),
+        None,
+        0,
+        0,
+        0.0,
+    )
+    .ok_or("failed to create MouseMoved NSEvent")?;
+    let content = window.contentView().ok_or("window has no contentView")?;
+    let target = content
+        .hitTest(pt)
+        .ok_or_else(|| format!("hitTest returned None at ({:.1}, {:.1})", pt.x, pt.y))?;
+    let _: () = unsafe { msg_send![&*target, mouseMoved: &*ev] };
+    pump_run_loop(0.08);
+    Ok(())
+}
+
+/// Deliver a synthetic `mouseExited:` event directly to `view`.
+pub fn exit_view(window: &NSWindow, view: &NSView) -> Result<(), String> {
+    let pt = point_in_window_at_fraction(view, -0.5, -0.5);
+    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let ev = unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            NSEventType::MouseExited,
+            pt,
+            NSEventModifierFlags::empty(),
+            uptime,
+            window.windowNumber(),
+            None,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok_or("failed to create MouseExited NSEvent")?;
+    let _: () = unsafe { msg_send![view, mouseExited: &*ev] };
+    pump_run_loop(0.08);
+    Ok(())
+}
+
+#[repr(C)]
+struct __CGEvent {
+    _private: [u8; 0],
+}
+
+unsafe impl objc2::encode::RefEncode for __CGEvent {
+    const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct(
+        "__CGEvent",
+        &[],
+    ));
+}
+
+unsafe extern "C" {
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const std::ffi::c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> *mut __CGEvent;
+    fn CGEventSetLocation(event: *mut __CGEvent, location: NSPoint);
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+fn make_scroll_event(mtm: MainThreadMarker, win_pt: NSPoint, lines_y: i32) -> Result<Retained<NSEvent>, String> {
+    let primary_h = NSScreen::screens(mtm)
+        .firstObject()
+        .map(|s| s.frame().size.height)
+        .unwrap_or(900.0);
+    let build = |cg_pt: NSPoint| -> Result<Retained<NSEvent>, String> {
+        let cg = unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 1, lines_y, 0, 0) };
+        if cg.is_null() {
+            return Err("CGEventCreateScrollWheelEvent2 returned null".to_string());
+        }
+        unsafe { CGEventSetLocation(cg, cg_pt) };
+        let ev: Option<Retained<NSEvent>> =
+            unsafe { msg_send![objc2::class!(NSEvent), eventWithCGEvent: cg] };
+        unsafe { CFRelease(cg.cast()) };
+        ev.ok_or_else(|| "NSEvent eventWithCGEvent: returned nil".to_string())
+    };
+    let ev = build(NSPoint::new(win_pt.x, primary_h - win_pt.y))?;
+    let loc = ev.locationInWindow();
+    if (loc.x - win_pt.x).abs() <= 1.0 && (loc.y - win_pt.y).abs() <= 1.0 {
+        return Ok(ev);
+    }
+    let dx = win_pt.x - loc.x;
+    let dy = loc.y - win_pt.y;
+    build(NSPoint::new(win_pt.x + dx, primary_h - win_pt.y + dy))
+}
+
+/// Deliver a synthetic line-unit scroll wheel event at the center of `view`.
+pub fn scroll_wheel_at_view(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    view: &NSView,
+    lines_y: i32,
+) -> Result<(), String> {
+    let pt = point_in_window_at_fraction(view, 0.5, 0.5);
+    let ev = make_scroll_event(mtm, pt, lines_y)?;
+    let content = window.contentView().ok_or("window has no contentView")?;
+    let target = content
+        .hitTest(pt)
+        .ok_or_else(|| format!("hitTest returned None at ({:.1}, {:.1})", pt.x, pt.y))?;
+    let _: () = unsafe { msg_send![&*target, scrollWheel: &*ev] };
     pump_run_loop(0.1);
     Ok(())
 }

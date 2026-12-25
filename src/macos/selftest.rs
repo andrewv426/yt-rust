@@ -12,10 +12,13 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow};
-use objc2_foundation::{NSSize, NSTimer};
+use objc2_foundation::{NSSize, NSTimer, ns_string};
+use objc2_quartz_core::CALayer;
 
 use crate::app::{LoadGeneration, Message};
-use crate::model::Song;
+use crate::audio::PlayerError;
+use crate::model::{Credit, PlaylistId, Song, VideoId};
+use crate::queue::RepeatMode;
 
 
 struct SelfTestRunner {
@@ -49,7 +52,6 @@ impl SelfTestRunner {
         }
     }
 
-    #[allow(dead_code)]
     fn set_player_state(
         &self,
         song: Song,
@@ -69,7 +71,9 @@ impl SelfTestRunner {
 
     fn run_step(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<String, String>) {
         println!("[selftest] running: {name}");
-        match f(self) {
+        let result = f(self);
+        fixtures::set_mock_player(false);
+        match result {
             Ok(detail) => {
                 let line = if detail.is_empty() {
                     format!("pass {name}")
@@ -131,8 +135,10 @@ impl SelfTestRunner {
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
         self.run_step("search suggestions, keyboard navigation, and slash shortcut", Self::check_search_suggestions);
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
-        self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
+        self.run_step("player strip states", Self::check_player_strip_states);
         self.run_step("listening room, queue column, and keyboard reorder", Self::check_room_and_queue_ui);
+        // ends with an expired account, so nothing that edits playlists can follow it
+        self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
 
         self.write_report();
         app.terminate(None);
@@ -929,6 +935,7 @@ impl SelfTestRunner {
 
     fn check_add_to_playlist_pickers(&mut self) -> Result<String, String> {
         let _ = appkit::resize_window(&self.window, 1024.0, 680.0);
+        self.set_player_state(fixture_song(), FixturePlayback::Playing, 74.0, 243.0);
         let add_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add")
             .ok_or("missing bar.add")?;
         appkit::click_control(&add_btn)?;
@@ -1470,6 +1477,10 @@ impl SelfTestRunner {
     }
 
     fn check_resize_and_accessibility(&mut self) -> Result<String, String> {
+        // only the playback step needs the network, an unplayable song would lock the room
+        (self.dispatch)(Message::ClearQueue);
+        fixtures::set_mock_player(true);
+
         // Double-click Drive's first song; neither room nor queue opens automatically.
         let playlist_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
             .and_then(|v| appkit::resolve_table_view(&v))
@@ -1642,7 +1653,6 @@ impl SelfTestRunner {
         if appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel").is_some()
             || appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field").is_some()
         {
-            fixtures::set_mock_player(false);
             return Err("sidebar or main view still visible under room".into());
         }
         let room_shot = appkit::capture_and_verify_screenshot(
@@ -1670,7 +1680,6 @@ impl SelfTestRunner {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
         })?;
         if !appkit::is_view_focused(&self.window, &search_field) {
-            fixtures::set_mock_player(false);
             return Err("Esc from room did not restore focus to search.field".into());
         }
 
@@ -1794,9 +1803,240 @@ impl SelfTestRunner {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane").is_none()
         })?;
         let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
-        fixtures::set_mock_player(false);
 
         Ok(format!("{room_shot}, {room_q_shot}, {queue_shot}, {min_q_shot}, {min_room_q_shot}"))
+    }
+
+    fn seam_layers(&self) -> Result<(Retained<CALayer>, Retained<CALayer>), String> {
+        let seam = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+            .ok_or("missing transport.seek")?;
+        let root = seam.layer().ok_or("transport.seek has no CALayer")?;
+        let subs = unsafe { root.sublayers() }.ok_or("transport.seek layer has no sublayers")?;
+        let fill = subs.iter().nth(1).ok_or("missing seam fill layer")?;
+        let sweep_clip = subs.iter().nth(2).ok_or("missing seam sweep clip layer")?;
+        let sweep = unsafe { sweep_clip.sublayers() }
+            .and_then(|s| s.firstObject())
+            .ok_or("missing seam sweep layer")?;
+        Ok((fill, sweep))
+    }
+
+    fn seam_fill_width(&self) -> Result<f64, String> {
+        let (fill, _) = self.seam_layers()?;
+        let shown = unsafe { fill.presentationLayer() }
+            .map(|p| p.bounds().size.width)
+            .unwrap_or_else(|| fill.bounds().size.width);
+        Ok(shown)
+    }
+
+    fn check_player_strip_states(&mut self) -> Result<String, String> {
+        appkit::invoke_menu_item_by_title(self.mtm, &["Home"]).ok();
+        let _ = self.window.makeFirstResponder(None);
+        (self.dispatch)(Message::SetQueueOpen(false));
+        (self.dispatch)(Message::SetShuffle(false));
+        (self.dispatch)(Message::SetRepeat(RepeatMode::Off));
+        (self.dispatch)(Message::SetVolume(1.0));
+        let _ = appkit::resize_window(&self.window, 860.0, 640.0);
+
+        let song = fixture_song();
+        let set_state = |s: &Self, item: Song, st: FixturePlayback, pos: f64, dur: f64| {
+            s.set_player_state(item, st, pos, dur);
+            (s.dispatch)(Message::SetQueueOpen(false));
+        };
+        let elapsed_text = |mtm, win: &NSWindow| {
+            appkit::find_visible_view_by_id(mtm, win, "transport.elapsed")
+                .map(|v| appkit::extract_text(&v))
+                .unwrap_or_default()
+        };
+
+        // 1. Playing at 1:14 / 4:03, seam fill moves over time
+        set_state(self, song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        appkit::pump_run_loop(0.2);
+        let clk = elapsed_text(self.mtm, &self.window);
+        if clk != "1:14 / 4:03" {
+            return Err(format!("expected clock '1:14 / 4:03' while playing, got '{clk}'"));
+        }
+        let (fill, sweep) = self.seam_layers()?;
+        if unsafe { fill.animationForKey(ns_string!("fill")) }.is_none() {
+            return Err("seam fill has no running animation while playing".to_string());
+        }
+        if unsafe { sweep.animationForKey(ns_string!("sweep")) }.is_some() || !sweep.isHidden() {
+            return Err("seam sweep should be stopped and hidden while playing".to_string());
+        }
+        let w0 = self.seam_fill_width()?;
+        appkit::pump_run_loop(1.0);
+        let w1 = self.seam_fill_width()?;
+        if w1 <= w0 + 1.0 {
+            return Err(format!("seam fill did not move while playing: {w0:.2} -> {w1:.2}"));
+        }
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-playing.png")?;
+
+        // 2. Paused, seam fill stands still
+        set_state(self, song.clone(), FixturePlayback::Paused, 74.0, 243.0);
+        appkit::pump_run_loop(0.2);
+        let (fill, _) = self.seam_layers()?;
+        if unsafe { fill.animationForKey(ns_string!("fill")) }.is_some() {
+            return Err("seam fill animation should stop when paused".to_string());
+        }
+        let p0 = self.seam_fill_width()?;
+        appkit::pump_run_loop(0.8);
+        let p1 = self.seam_fill_width()?;
+        if (p1 - p0).abs() > 0.1 {
+            return Err(format!("seam fill moved while paused: {p0:.2} -> {p1:.2}"));
+        }
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-paused.png")?;
+
+        // 3. Buffering, sweep runs
+        set_state(self, song.clone(), FixturePlayback::Buffering, 0.0, 243.0);
+        appkit::pump_run_loop(0.2);
+        let (fill, sweep) = self.seam_layers()?;
+        if unsafe { fill.animationForKey(ns_string!("fill")) }.is_some() {
+            return Err("seam fill should not animate while buffering".to_string());
+        }
+        if unsafe { sweep.animationForKey(ns_string!("sweep")) }.is_none() || sweep.isHidden() {
+            return Err("seam sweep should animate while buffering".to_string());
+        }
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-buffering.png")?;
+
+        // 4. Pointer on the seam with its time showing
+        set_state(self, song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        let seam = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+            .ok_or("missing transport.seek")?;
+        appkit::hover_view_at_fraction(&self.window, &seam, 74.0 / 243.0, 0.5)?;
+        appkit::pump_run_loop(0.25);
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-seeking.png")?;
+        appkit::exit_view(&self.window, &seam)?;
+
+        // Click at half of the seam seeks to half of the song (121.5 s -> 2:01)
+        appkit::click_view_at_fraction(self.mtm, &self.window, &seam, 0.5, 0.5)?;
+        appkit::pump_run_loop(0.2);
+        let after_seek = elapsed_text(self.mtm, &self.window);
+        if after_seek != "2:01 / 4:03" && after_seek != "2:02 / 4:03" {
+            return Err(format!("half-seam click sought to '{after_seek}', expected '2:01 / 4:03'"));
+        }
+
+        // Left and right arrows on focused seam move 5 s
+        set_state(self, song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        appkit::focus_view(&self.window, &seam);
+        appkit::send_key_event(&self.window, "\u{F703}", 124, NSEventModifierFlags::empty())?;
+        let right = elapsed_text(self.mtm, &self.window);
+        if right != "1:19 / 4:03" {
+            return Err(format!("Right Arrow on seam moved to '{right}', expected '1:19 / 4:03'"));
+        }
+        appkit::send_key_event(&self.window, "\u{F702}", 123, NSEventModifierFlags::empty())?;
+        let left = elapsed_text(self.mtm, &self.window);
+        if left != "1:14 / 4:03" {
+            return Err(format!("Left Arrow on seam moved to '{left}', expected '1:14 / 4:03'"));
+        }
+
+        // Tab reaches the seam and the volume slider
+        let repeat_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.repeat")
+            .ok_or("missing transport.repeat")?;
+        let vol_slider = appkit::find_view_by_id(self.mtm, &self.window, "transport.volume")
+            .ok_or("missing transport.volume")?;
+        appkit::focus_view(&self.window, &repeat_btn);
+        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &seam) {
+            return Err("Tab from repeat did not focus transport.seek".to_string());
+        }
+        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &vol_slider) {
+            return Err("Tab from transport.seek did not focus transport.volume".to_string());
+        }
+
+        // 5. Volume open via hover over speaker, and scroll wheel changes volume
+        let _ = self.window.makeFirstResponder(None);
+        let vol_area = unsafe { vol_slider.superview() }.ok_or("volume slider has no superview")?;
+        let mute_btn = vol_area
+            .subviews()
+            .iter()
+            .find(|v| v.retain().downcast::<objc2_app_kit::NSButton>().is_ok())
+            .ok_or("missing mute button inside volume area")?;
+        appkit::hover_view_at_fraction(&self.window, &mute_btn, 0.5, 0.5)?;
+        appkit::pump_run_loop(0.15);
+        if vol_slider.alphaValue() < 0.99 {
+            return Err("volume slider did not open on speaker hover".to_string());
+        }
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-volume.png")?;
+
+        let vol_before = appkit::slider_value(&vol_slider)?;
+        appkit::scroll_wheel_at_view(self.mtm, &self.window, &mute_btn, -4)?;
+        let vol_after = appkit::slider_value(&vol_slider)?;
+        if vol_after >= vol_before - 1.0 {
+            return Err(format!("scroll wheel over speaker did not lower volume: {vol_before:.1} -> {vol_after:.1}"));
+        }
+        appkit::exit_view(&self.window, &vol_area)?;
+        (self.dispatch)(Message::SetVolume(1.0));
+
+        // 6. Message replaces artist line, then returns to artist
+        set_state(self, song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        (self.dispatch)(Message::AddSongsToPlaylist {
+            playlist_id: PlaylistId("PL_FOCUS_002".to_string()),
+            songs: vec![song.clone()],
+        });
+        appkit::wait_until("toast Added to Focus", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "toast")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Added to Focus"))
+        })?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-message.png")?;
+        appkit::wait_until("artist returned after toast", Duration::from_secs(4), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "toast").is_none()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.subtitle")
+                    .is_some_and(|v| appkit::extract_text(&v) == "M83")
+        })?;
+
+        // 7. Shuffle and repeat on
+        (self.dispatch)(Message::SetShuffle(true));
+        (self.dispatch)(Message::SetRepeat(RepeatMode::All));
+        appkit::pump_run_loop(0.15);
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "strip-shuffle-repeat.png",
+        )?;
+
+        // 8. Song that cannot play
+        (self.dispatch)(Message::SetShuffle(false));
+        (self.dispatch)(Message::SetRepeat(RepeatMode::Off));
+        set_state(
+            self,
+            song.clone(),
+            FixturePlayback::Error(PlayerError::Unplayable {
+                reason: "fixture".to_string(),
+            }),
+            0.0,
+            243.0,
+        );
+        (self.dispatch)(Message::AddToQueue(vec![song.clone()]));
+        appkit::wait_until("cant play notice", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.notice.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Can't play this song"))
+        })?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-cant-play.png")?;
+
+        // 9. Very long title and artist
+        let long_song = Song {
+            video_id: VideoId("FIXTURE_STRIP_LONG".to_string()),
+            title: "A Very Long Song Title That Should Truncate Cleanly Before Reaching The Transport Controls".to_string(),
+            thumbnail_url: None,
+            artists: vec![Credit::unlinked(
+                "An Equally Long Artist Name Featuring Several Other Musicians And Collaborators",
+            )],
+            album: Some(Credit::unlinked("Long Album")),
+            duration_secs: Some(243),
+        };
+        set_state(self, long_song, FixturePlayback::Playing, 74.0, 243.0);
+        appkit::pump_run_loop(0.15);
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-long.png")?;
+
+        // 10. Nothing playing
+        (self.dispatch)(Message::ClearQueue);
+        appkit::pump_run_loop(0.15);
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "strip-empty.png")?;
+
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        Ok(format!(
+            "fill {w0:.1}->{w1:.1} playing, {p0:.1}->{p1:.1} paused, seek='{after_seek}', arrows='{right}'/'{left}', vol {vol_before:.0}->{vol_after:.0}, 10 shots"
+        ))
     }
 }
 
