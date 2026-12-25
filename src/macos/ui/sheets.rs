@@ -2111,6 +2111,7 @@ mod tests {
 
         // Finish the initial add mutation before testing duplicate-occurrence removal.
         app.update(Message::PlaylistMutationSucceeded {
+            added_entries: vec![],
             account_gen: acct_gen,
             mutation_id: add_mutation_id,
             playlist_id: PlaylistId("PL_ROAD".to_string()),
@@ -2174,12 +2175,13 @@ mod tests {
         assert!(!app.is_playlist_item_removing(&PlaylistId("PL_ROAD".to_string()), &occ_1));
 
         app.update(Message::PlaylistMutationSucceeded {
+            added_entries: vec![],
             account_gen: acct_gen,
             mutation_id,
             playlist_id: PlaylistId("PL_ROAD".to_string()),
         });
 
-        match &app.playlist_content {
+        match app.playlist_content() {
             Some(PlaylistContentState::Loaded { entries, .. }) => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].item_id, occ_1);
