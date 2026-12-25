@@ -1,3 +1,4 @@
+pub mod accent;
 pub mod art;
 pub mod home;
 pub mod library;
