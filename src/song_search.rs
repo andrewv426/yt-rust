@@ -3,9 +3,10 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{BrowseId, Credit, Page, Song, VideoId};
+use crate::model::{BrowseId, Credit, HomeFeed, Page, Song, VideoId};
 
 const INNERTUBE_BASE_URL: &str = "https://music.youtube.com/youtubei/v1";
+const EXPLORE_BROWSE_ID: &str = "FEmusic_explore";
 const SONGS_FILTER_PARAMS: &str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D";
 const CLIENT_NAME: &str = "WEB_REMIX";
 const CLIENT_VERSION: &str = "1.20241201.01.00";
@@ -99,6 +100,10 @@ impl SongSearchClient {
             browse_id,
         };
         self.post_json("browse", &payload).await
+    }
+
+    pub async fn explore(&self) -> Result<HomeFeed, SearchError> {
+        crate::explore::parse_explore(&self.browse(EXPLORE_BROWSE_ID).await?)
     }
 
     async fn post_json<T: Serialize>(&self, path: &str, payload: &T) -> Result<String, SearchError> {
@@ -456,6 +461,17 @@ pub(crate) fn parse_song_item(renderer: &Value, index: usize) -> Result<Song, Se
     })
 }
 
+/// browse id of a text run that links to the given kind of page
+pub(crate) fn run_browse_id(run: &Value, page_type: &str) -> Option<BrowseId> {
+    let endpoint = run.pointer("/navigationEndpoint/browseEndpoint")?;
+    let actual = endpoint
+        .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")?
+        .as_str()?;
+    (actual == page_type)
+        .then(|| endpoint.get("browseId")?.as_str().map(|id| BrowseId(id.to_owned())))
+        .flatten()
+}
+
 /// largest https thumbnail under a `musicThumbnailRenderer`
 pub(crate) fn best_thumbnail(thumbnail: Option<&Value>) -> Option<String> {
     thumbnail?
@@ -468,7 +484,7 @@ pub(crate) fn best_thumbnail(thumbnail: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn extract_video_id(renderer: &Value) -> Option<String> {
+pub(crate) fn extract_video_id(renderer: &Value) -> Option<String> {
     let from_playlist_item = renderer
         .get("playlistItemData")
         .and_then(|p| p.get("videoId"))
@@ -736,7 +752,7 @@ fn join_segment_text(segment: &[RunPiece<'_>]) -> String {
     out.trim().to_string()
 }
 
-fn parse_duration_secs(text: &str) -> Option<u64> {
+pub(crate) fn parse_duration_secs(text: &str) -> Option<u64> {
     let trimmed = text.trim();
     let mut parts = trimmed.split(':');
     let first = parts.next()?;
@@ -1194,6 +1210,33 @@ mod tests {
 
         let token_err = client.more_songs("  ").await.expect_err("blank token");
         assert_eq!(token_err, SearchError::InvalidContinuationToken);
+    }
+
+    #[tokio::test]
+    async fn client_sends_signed_out_explore_browse_request() {
+        const EXPLORE_FIXTURE: &str = include_str!("../fixtures/explore/explore.json");
+        let (endpoint, handle) = serve_once("200 OK", EXPLORE_FIXTURE).await;
+        let client = SongSearchClient::with_base_url(endpoint).expect("client");
+        let feed = client.explore().await.expect("explore");
+        assert_eq!(feed.shelves.len(), 1);
+
+        let raw_req = handle.await.expect("server join");
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(!lower_req.contains("\ncookie:"));
+        assert!(!lower_req.contains("\nauthorization:"));
+        assert!(raw_req.contains(r#""browseId":"FEmusic_explore""#));
+        assert!(raw_req.contains(r#""clientName":"WEB_REMIX""#));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check against public music.youtube.com"]
+    async fn live_signed_out_explore() {
+        let feed = SongSearchClient::new()
+            .expect("client")
+            .explore()
+            .await
+            .expect("live explore should parse");
+        assert!(feed.shelves.iter().any(|shelf| !shelf.songs().is_empty()));
     }
 
     #[tokio::test]

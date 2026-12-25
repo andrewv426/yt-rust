@@ -41,16 +41,16 @@ impl AudioAuth {
         }
     }
 
-    /// Replaces the stored session and returns `true` if a new active session was installed.
+    /// Replaces the stored session and returns `true` when the account changes.
     pub fn sync_session(&self, next: Option<Arc<Session>>) -> bool {
         let mut guard = self.session.lock().expect("audio auth lock poisoned");
-        let newly_connected = match (guard.as_ref(), next.as_ref()) {
+        let changed = match (guard.as_ref(), next.as_ref()) {
             (Some(prev), Some(curr)) => !Arc::ptr_eq(prev, curr),
-            (None, Some(_)) => true,
-            (_, None) => false,
+            (None, None) => false,
+            _ => true,
         };
         *guard = next;
-        newly_connected
+        changed
     }
 
     pub fn session(&self) -> Option<Arc<Session>> {
@@ -613,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_auth_sync_reports_only_new_sessions() {
+    fn audio_auth_sync_reports_account_changes_including_disconnect() {
         use crate::auth::{MemoryCredentialStore, OAuthClientConfig};
 
         let auth = AudioAuth::new();
@@ -633,6 +633,7 @@ mod tests {
             Arc::new(MemoryCredentialStore::new()),
         ));
         assert!(auth.sync_session(Some(s2)));
+        assert!(auth.sync_session(None));
         assert!(!auth.sync_session(None));
         assert!(!auth.has_session());
     }

@@ -51,6 +51,7 @@ pub struct Queue {
     shuffle: bool,
     shuffle_played: HashSet<EntryId>,
     requested_next: VecDeque<EntryId>,
+    reserved_shuffle: Option<EntryId>,
     repeat: RepeatMode,
 }
 
@@ -70,6 +71,7 @@ impl Queue {
             shuffle: false,
             shuffle_played: HashSet::new(),
             requested_next: VecDeque::new(),
+            reserved_shuffle: None,
             repeat: RepeatMode::Off,
         }
     }
@@ -162,6 +164,7 @@ impl Queue {
             return;
         }
         self.shuffle = enabled;
+        self.reserved_shuffle = None;
         self.shuffle_played.clear();
         if enabled {
             if let Some(cur) = self.current {
@@ -201,6 +204,30 @@ impl Queue {
             self.shuffle_played.insert(first_id);
         }
         Some(first_id)
+    }
+
+    /// Replaces the whole queue with `songs` and makes `songs[start]` current.
+    /// History and shuffle bookkeeping reset; shuffle and repeat flags stay as they are.
+    pub fn replace_all(
+        &mut self,
+        songs: impl IntoIterator<Item = Song>,
+        start: usize,
+    ) -> Option<EntryId> {
+        let new_entries = self.allocate_entries(songs);
+        if new_entries.is_empty() {
+            return None;
+        }
+        let start_id = new_entries[start.min(new_entries.len() - 1)].id;
+
+        self.entries = new_entries;
+        self.current = Some(start_id);
+        self.history.clear();
+        self.requested_next.clear();
+        self.shuffle_played.clear();
+        if self.shuffle {
+            self.shuffle_played.insert(start_id);
+        }
+        Some(start_id)
     }
 
     /// Inserts new entries right after the current entry without interrupting playback.
@@ -273,64 +300,56 @@ impl Queue {
         Some(id)
     }
 
+    /// Reserve the natural successor without advancing history or marking it played.
+    pub fn upcoming(&mut self) -> Option<&QueueEntry> {
+        let (id, _) = self.next_choice(AdvanceCause::NaturalEnd, &mut rand::thread_rng())?;
+        if self.shuffle && self.repeat != RepeatMode::One && self.requested_next.is_empty() {
+            self.reserved_shuffle = Some(id);
+        }
+        self.entry(id)
+    }
+
+    // The flag marks a new shuffle round. Peeking must leave the current round intact.
+    fn next_choice<R: Rng>(&self, cause: AdvanceCause, rng: &mut R) -> Option<(EntryId, bool)> {
+        if cause == AdvanceCause::NaturalEnd && self.repeat == RepeatMode::One {
+            return self.current.map(|id| (id, false));
+        }
+        if !self.shuffle {
+            let idx = self.current_index().map_or(0, |idx| idx + 1);
+            let idx = if idx == self.len() && self.repeat == RepeatMode::All { 0 } else { idx };
+            return self.entries.get(idx).map(|entry| (entry.id, false));
+        }
+        if let Some(&id) = self.requested_next.front() {
+            return Some((id, false));
+        }
+        let mut candidates: Vec<_> = self.entries.iter()
+            .filter(|entry| !self.shuffle_played.contains(&entry.id))
+            .map(|entry| entry.id)
+            .collect();
+        let new_round = candidates.is_empty();
+        if new_round && self.repeat == RepeatMode::All {
+            candidates.extend(self.entries.iter()
+                .filter(|entry| self.entries.len() == 1 || Some(entry.id) != self.current)
+                .map(|entry| entry.id));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let id = self.reserved_shuffle.filter(|id| candidates.contains(id))
+            .unwrap_or_else(|| candidates[rng.gen_range(0..candidates.len())]);
+        Some((id, new_round))
+    }
+
     pub fn advance(&mut self, cause: AdvanceCause) -> Option<EntryId> {
-        let mut rng = rand::thread_rng();
-        self.advance_with_rng(cause, &mut rng)
+        self.advance_with_rng(cause, &mut rand::thread_rng())
     }
 
     pub fn advance_with_rng<R: Rng>(&mut self, cause: AdvanceCause, rng: &mut R) -> Option<EntryId> {
-        if self.entries.is_empty() {
-            self.current = None;
-            return None;
+        let (next_id, new_round) = self.next_choice(cause, rng)?;
+        self.reserved_shuffle = None;
+        if new_round {
+            self.shuffle_played.clear();
         }
-
-        if cause == AdvanceCause::NaturalEnd && self.repeat == RepeatMode::One {
-            if let Some(cur) = self.current {
-                if self.shuffle {
-                    self.shuffle_played.insert(cur);
-                }
-                return Some(cur);
-            }
-        }
-
-        let next_id = if self.shuffle && !self.requested_next.is_empty() {
-            self.requested_next[0]
-        } else if self.shuffle {
-            let unplayed: Vec<EntryId> = self
-                .entries
-                .iter()
-                .filter(|entry| !self.shuffle_played.contains(&entry.id))
-                .map(|entry| entry.id)
-                .collect();
-
-            if !unplayed.is_empty() {
-                let pick = rng.gen_range(0..unplayed.len());
-                unplayed[pick]
-            } else if self.repeat == RepeatMode::All {
-                self.shuffle_played.clear();
-                let candidates: Vec<EntryId> = if self.entries.len() > 1 {
-                    self.entries
-                        .iter()
-                        .filter(|entry| Some(entry.id) != self.current)
-                        .map(|entry| entry.id)
-                        .collect()
-                } else {
-                    self.entries.iter().map(|entry| entry.id).collect()
-                };
-                let pick = rng.gen_range(0..candidates.len());
-                candidates[pick]
-            } else {
-                return None;
-            }
-        } else {
-            match self.current_index() {
-                Some(idx) if idx + 1 < self.entries.len() => self.entries[idx + 1].id,
-                Some(_) if self.repeat == RepeatMode::All => self.entries[0].id,
-                Some(_) => return None,
-                None => self.entries[0].id,
-            }
-        };
-
         if let Some(prev) = self.current {
             if prev != next_id {
                 self.history.push(prev);
@@ -434,6 +453,7 @@ impl Queue {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.reserved_shuffle = None;
         self.requested_next.clear();
         self.current = None;
         self.history.clear();
@@ -517,6 +537,45 @@ mod tests {
             album: None,
             thumbnail_url: None,
             duration_secs: Some(180),
+        }
+    }
+
+    #[test]
+    fn upcoming_tracks_queue_edits_and_repeat_modes() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "First"), song("b", "Second")]);
+        assert_eq!(queue.upcoming().unwrap().id, ids[1]);
+        let requested = queue.play_next([song("c", "Request")])[0];
+        assert_eq!(queue.upcoming().unwrap().id, requested);
+        queue.remove(&[requested]);
+        assert_eq!(queue.upcoming().unwrap().id, ids[1]);
+        queue.select(ids[1]);
+        assert!(queue.upcoming().is_none());
+        queue.set_repeat(RepeatMode::All);
+        assert_eq!(queue.upcoming().unwrap().id, ids[0]);
+        queue.set_repeat(RepeatMode::One);
+        assert_eq!(queue.upcoming().unwrap().id, ids[1]);
+        queue.clear();
+        assert!(queue.upcoming().is_none());
+    }
+
+    #[test]
+    fn shuffle_preload_matches_advance_including_requests_and_new_rounds() {
+        let mut queue = Queue::new();
+        let ids = queue.add([song("a", "A"), song("b", "B"), song("c", "C")]);
+        queue.set_shuffle(true);
+        queue.set_repeat(RepeatMode::All);
+        let reserved = queue.upcoming().unwrap().id;
+        assert_eq!(queue.upcoming().unwrap().id, reserved);
+        assert_eq!(queue.current_id(), Some(ids[0]));
+        assert!(queue.history().is_empty());
+        let request = queue.play_next([song("d", "D")])[0];
+        assert_eq!(queue.upcoming().unwrap().id, request);
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(request));
+        for _ in 0..6 {
+            let next = queue.upcoming().unwrap().id;
+            assert_ne!(queue.current_id(), Some(next));
+            assert_eq!(queue.advance(AdvanceCause::NaturalEnd), Some(next));
         }
     }
 
@@ -688,5 +747,80 @@ mod tests {
         assert_ne!(new_ids[0], ids[1]);
         assert_ne!(new_ids[0], ids[2]);
         assert_eq!(queue.current_id(), Some(new_ids[0]));
+    }
+
+    #[test]
+    fn replace_all_starts_at_index_and_drops_history_but_keeps_flags() {
+        let mut queue = Queue::new();
+        let old = queue.add([song("v1", "One"), song("v2", "Two")]);
+        queue.select(old[1]);
+        queue.set_repeat(RepeatMode::All);
+        assert!(queue.can_previous());
+
+        let start = queue
+            .replace_all([song("a", "A"), song("b", "B"), song("c", "C")], 1)
+            .unwrap();
+        assert_eq!(queue.current_id(), Some(start));
+        assert_eq!(queue.current_entry().unwrap().song.title, "B");
+        assert_eq!(queue.entries().len(), 3);
+        assert!(queue.history().is_empty());
+        assert!(!queue.can_previous());
+        assert!(queue.entries().iter().all(|e| !old.contains(&e.id)));
+        assert_eq!(queue.repeat(), RepeatMode::All);
+        assert!(!queue.shuffle());
+    }
+
+    #[test]
+    fn replace_all_rejects_empty_and_clamps_start() {
+        let mut queue = Queue::new();
+        queue.add([song("v1", "One"), song("v2", "Two")]);
+        let before = queue.clone();
+        assert_eq!(queue.replace_all(Vec::new(), 0), None);
+        assert_eq!(queue, before);
+
+        queue.replace_all([song("a", "A"), song("b", "B")], 99).unwrap();
+        assert_eq!(queue.current_entry().unwrap().song.title, "B");
+    }
+
+    #[test]
+    fn replace_all_then_next_walks_forward_from_the_start_row() {
+        let mut queue = Queue::new();
+        queue
+            .replace_all(
+                [song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")],
+                1,
+            )
+            .unwrap();
+        let ids: Vec<EntryId> = queue.entries().iter().map(|e| e.id).collect();
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(ids[2]));
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), Some(ids[3]));
+        assert_eq!(queue.advance(AdvanceCause::ExplicitNext), None);
+        assert_eq!(queue.previous(), Some(ids[2]));
+    }
+
+    #[test]
+    fn replace_all_in_shuffle_marks_start_played_and_never_picks_it_again() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut queue = Queue::new();
+        queue.set_shuffle(true);
+        let start = queue
+            .replace_all(
+                [song("a", "A"), song("b", "B"), song("c", "C"), song("d", "D")],
+                2,
+            )
+            .unwrap();
+        assert_eq!(queue.current_id(), Some(start));
+        let ids: Vec<EntryId> = queue.entries().iter().map(|e| e.id).collect();
+
+        let mut visited = Vec::new();
+        while let Some(next) = queue.advance_with_rng(AdvanceCause::ExplicitNext, &mut rng) {
+            visited.push(next);
+        }
+        assert_eq!(visited.len(), 3);
+        assert!(!visited.contains(&start));
+        assert_eq!(
+            visited.iter().copied().collect::<HashSet<_>>(),
+            [ids[0], ids[1], ids[3]].into_iter().collect()
+        );
     }
 }

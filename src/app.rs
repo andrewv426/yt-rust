@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::model::{
-    CatalogPage, CatalogRequest, CatalogTarget, EntryId, Page, PlaylistId, PlaylistItemId, Song,
-    VideoId,
+    CatalogPage, CatalogRequest, CatalogTarget, EntryId, HomeFeed, HomeShelf, Page, PlaylistId,
+    PlaylistItemId, ShelfSong, Song, VideoId,
 };
 use crate::queue::{AdvanceCause, Queue, QueueEntry, RepeatMode};
 
@@ -24,8 +25,12 @@ pub struct MutationId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CatalogGeneration(pub u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HomeGeneration(pub u64);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarSelection {
+    Home,
     Search,
     Playlist(PlaylistId),
 }
@@ -101,6 +106,22 @@ impl CatalogView {
             _ => false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeState {
+    Idle,
+    Loading,
+    Loaded(HomeFeed),
+    Error(SearchErrorKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForYouState {
+    SignedOut,
+    Loading,
+    Loaded(Vec<ShelfSong>),
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +370,28 @@ pub enum Message {
     RetrySearchContinuation,
     Reload,
 
+    // Home
+    LoadHome,
+    HomeLoaded {
+        generation: HomeGeneration,
+        feed: HomeFeed,
+    },
+    HomeFailed {
+        generation: HomeGeneration,
+        kind: SearchErrorKind,
+    },
+    SetHomeShelfExpanded {
+        index: usize,
+        expanded: bool,
+    },
+    ForYouLoaded {
+        generation: AccountGeneration,
+        songs: Vec<ShelfSong>,
+    },
+    ForYouUnavailable {
+        generation: AccountGeneration,
+    },
+
     // Search worker replies
     SearchFirstPageLoaded {
         generation: SearchGeneration,
@@ -471,6 +514,7 @@ pub enum Message {
         item_ids: Vec<PlaylistItemId>,
     },
     PlaylistMutationSucceeded {
+        added_entries: Vec<PlaylistEntry>,
         account_gen: AccountGeneration,
         mutation_id: MutationId,
         playlist_id: PlaylistId,
@@ -481,6 +525,10 @@ pub enum Message {
         playlist_id: PlaylistId,
         error: PlaylistMutationError,
     },
+    PlaylistChanged {
+        account_gen: AccountGeneration,
+        playlist_id: PlaylistId,
+    },
     RetryTimedOutPlaylistMutation {
         playlist_id: PlaylistId,
     },
@@ -488,6 +536,8 @@ pub enum Message {
     // Queue & song actions
     PlayPlaylist,
     PlayNow(Vec<Song>),
+    /// Row index in the visible catalog page, Search results or Playlist entries.
+    PlayFromRow(usize),
     PlayNext(Vec<Song>),
     AddToQueue(Vec<Song>),
     PlayQueueEntry(EntryId),
@@ -558,6 +608,14 @@ pub enum Effect {
         request: CatalogRequest,
     },
 
+    // Home
+    FetchHome {
+        generation: HomeGeneration,
+    },
+    FetchForYou {
+        generation: AccountGeneration,
+    },
+
     // Account & playlists
     StartBrowserSignIn {
         generation: AccountGeneration,
@@ -571,6 +629,7 @@ pub enum Effect {
         page_token: Option<String>,
     },
     FetchPlaylistEntries {
+        min_items: usize,
         account_gen: AccountGeneration,
         view_gen: PlaylistViewGeneration,
         playlist_id: PlaylistId,
@@ -624,6 +683,18 @@ struct PlaylistPlayback {
     requested: HashSet<String>,
 }
 
+const CACHED_PLAYLISTS: usize = 16;
+const PLAYLIST_FRESHNESS: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Clone, PartialEq)]
+struct CachedPlaylist {
+    id: PlaylistId,
+    generation: PlaylistViewGeneration,
+    content: PlaylistContentState,
+    last_read: Option<Instant>,
+    fetching: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub write_enabled: bool,
@@ -635,10 +706,15 @@ pub struct App {
     /// catalog pages opened over the sidebar view, last one on screen
     pub catalog: Vec<CatalogView>,
     pub catalog_gen: CatalogGeneration,
+    pub home: HomeState,
+    pub home_gen: HomeGeneration,
+    pub home_expanded: HashSet<usize>,
+    pub for_you: ForYouState,
     pub account: AccountState,
     pub account_gen: AccountGeneration,
     pub playlist_view_gen: PlaylistViewGeneration,
-    pub playlist_content: Option<PlaylistContentState>,
+    playlist_cache: VecDeque<CachedPlaylist>,
+    next_playlist_generation: u64,
     pub new_playlist_sheet: Option<NewPlaylistSheetState>,
     pub queue: Queue,
     pub player: PlayerState,
@@ -661,17 +737,22 @@ impl App {
     pub fn new(write_enabled: bool) -> Self {
         Self {
             write_enabled,
-            sidebar_selection: SidebarSelection::Search,
+            sidebar_selection: SidebarSelection::Home,
             search_input: String::new(),
             search: SearchState::Idle,
             search_gen: SearchGeneration(0),
             search_matches: Vec::new(),
             catalog: Vec::new(),
             catalog_gen: CatalogGeneration(0),
+            home: HomeState::Idle,
+            home_gen: HomeGeneration(0),
+            home_expanded: HashSet::new(),
+            for_you: ForYouState::SignedOut,
             account: AccountState::SignedOut,
             account_gen: AccountGeneration(0),
             playlist_view_gen: PlaylistViewGeneration(0),
-            playlist_content: None,
+            playlist_cache: VecDeque::new(),
+            next_playlist_generation: 0,
             new_playlist_sheet: None,
             queue: Queue::new(),
             player: PlayerState::default(),
@@ -682,6 +763,22 @@ impl App {
             timed_out_reloads: HashMap::new(),
             retryable_mutations: HashMap::new(),
         }
+    }
+
+    /// Home's shelves: the listener's Quick picks when signed in, then the public Explore shelves.
+    pub fn home_feed(&self) -> Option<HomeFeed> {
+        let HomeState::Loaded(explore) = &self.home else {
+            return None;
+        };
+        let mut shelves = Vec::with_capacity(explore.shelves.len() + 1);
+        if let ForYouState::Loaded(songs) = &self.for_you {
+            shelves.push(HomeShelf::Picks {
+                title: "Quick picks".to_string(),
+                songs: songs.clone(),
+            });
+        }
+        shelves.extend(explore.shelves.iter().cloned());
+        Some(HomeFeed { shelves })
     }
 
     pub fn can_write_playlists(&self) -> bool {
@@ -730,7 +827,7 @@ impl App {
     }
 
     pub fn can_previous(&self) -> bool {
-        self.queue.can_previous()
+        self.queue.current_id().is_some()
     }
 
     pub fn can_next(&self) -> bool {
@@ -742,6 +839,7 @@ impl App {
             return (view.title().to_string(), Some(view.request.kind().label().to_string()));
         }
         match &self.sidebar_selection {
+            SidebarSelection::Home => ("Home".to_string(), None),
             SidebarSelection::Search => match &self.search {
                 SearchState::Idle => ("Search".to_string(), None),
                 SearchState::Loading { query }
@@ -752,7 +850,7 @@ impl App {
             },
             SidebarSelection::Playlist(playlist_id) => {
                 if let Some(summary) = self.playlists().iter().find(|p| &p.id == playlist_id) {
-                    let count = match &self.playlist_content {
+                    let count = match self.playlist_content() {
                         Some(PlaylistContentState::Loaded {
                             entries,
                             next_page_token: None,
@@ -780,17 +878,25 @@ impl App {
         let mut effects = Vec::new();
         match message {
             Message::SelectSidebar(selection) => {
+                // before the first search the search view has nothing to show, so Home stands in
+                let selection = match selection {
+                    SidebarSelection::Search if matches!(self.search, SearchState::Idle) => {
+                        SidebarSelection::Home
+                    }
+                    other => other,
+                };
                 if self.sidebar_selection == selection {
                     self.catalog.clear();
                     return effects;
                 }
                 self.catalog.clear();
                 self.sidebar_selection = selection.clone();
-                if let SidebarSelection::Playlist(playlist_id) = selection {
-                    self.start_playlist_load(playlist_id, &mut effects);
-                } else {
-                    self.playlist_view_gen.0 += 1;
-                    self.playlist_content = None;
+                if let SidebarSelection::Playlist(id) = selection {
+                    self.open_playlist(id, &mut effects);
+                } else if self.sidebar_selection == SidebarSelection::Home
+                    && matches!(self.home, HomeState::Idle | HomeState::Error(_))
+                {
+                    self.start_home_load(&mut effects);
                 }
             }
 
@@ -809,8 +915,6 @@ impl App {
                     return effects;
                 }
                 self.sidebar_selection = SidebarSelection::Search;
-                self.playlist_view_gen.0 += 1;
-                self.playlist_content = None;
                 self.catalog.clear();
                 self.start_search(query, &mut effects);
             }
@@ -834,6 +938,12 @@ impl App {
             }
 
             Message::Reload => match self.sidebar_selection.clone() {
+                SidebarSelection::Home => {
+                    self.start_home_load(&mut effects);
+                    if matches!(self.account, AccountState::Connected { .. }) {
+                        self.start_for_you(&mut effects);
+                    }
+                }
                 SidebarSelection::Search => {
                     let query = match &self.search {
                         SearchState::Loading { query }
@@ -851,6 +961,48 @@ impl App {
                     }
                 }
             },
+
+            Message::LoadHome => self.start_home_load(&mut effects),
+
+            Message::HomeLoaded { generation, feed } => {
+                if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
+                    self.home_expanded.clear();
+                    self.home = HomeState::Loaded(feed);
+                }
+            }
+
+            Message::HomeFailed { generation, kind } => {
+                if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
+                    self.home = HomeState::Error(kind);
+                    let title = match kind {
+                        SearchErrorKind::Network => "Can’t reach YouTube Music",
+                        SearchErrorKind::UnreadableResponse => "Home isn’t working right now",
+                    };
+                    effects.push(Effect::Announce(title.to_string()));
+                }
+            }
+
+            Message::SetHomeShelfExpanded { index, expanded } => {
+                if expanded {
+                    self.home_expanded.insert(index);
+                } else {
+                    self.home_expanded.remove(&index);
+                }
+            }
+
+            Message::ForYouLoaded { generation, songs } => {
+                if generation == self.account_gen && self.for_you == ForYouState::Loading {
+                    // Quick picks takes the first slot, so expanded shelf indices no longer line up
+                    self.home_expanded.clear();
+                    self.for_you = ForYouState::Loaded(songs);
+                }
+            }
+
+            Message::ForYouUnavailable { generation } => {
+                if generation == self.account_gen && self.for_you == ForYouState::Loading {
+                    self.for_you = ForYouState::Unavailable;
+                }
+            }
 
             Message::RequestSearchContinuation | Message::RetrySearchContinuation => {
                 let is_retry = matches!(message, Message::RetrySearchContinuation);
@@ -1019,7 +1171,7 @@ impl App {
                 if matches!(self.account, AccountState::SigningIn) {
                     return effects;
                 }
-                self.account_gen.0 += 1;
+                self.clear_account_state();
                 self.account = AccountState::SigningIn;
                 effects.push(Effect::StartBrowserSignIn {
                     generation: self.account_gen,
@@ -1149,11 +1301,21 @@ impl App {
                 let SidebarSelection::Playlist(playlist_id) = &self.sidebar_selection else {
                     return effects;
                 };
-                if let Some(PlaylistContentState::Loaded {
+                let Some(cached) = self
+                    .playlist_cache
+                    .iter_mut()
+                    .find(|p| &p.id == playlist_id)
+                else {
+                    return effects;
+                };
+                if cached.fetching {
+                    return effects;
+                }
+                if let PlaylistContentState::Loaded {
                     next_page_token: Some(token),
                     continuation,
                     ..
-                }) = &mut self.playlist_content
+                } = &mut cached.content
                 {
                     let can_start = if is_retry {
                         matches!(continuation, ContinuationState::Failed)
@@ -1170,6 +1332,7 @@ impl App {
                             view_gen: self.playlist_view_gen,
                             playlist_id: playlist_id.clone(),
                             page_token: Some(token),
+                            min_items: 0,
                         });
                     }
                 }
@@ -1206,14 +1369,23 @@ impl App {
                     }
                 }
 
-                if self.sidebar_selection == SidebarSelection::Playlist(playlist_id)
-                    && view_gen == self.playlist_view_gen
+                if let Some(cached) = self
+                    .playlist_cache
+                    .iter_mut()
+                    .find(|p| p.id == playlist_id && p.generation == view_gen)
                 {
-                    self.playlist_content = Some(PlaylistContentState::Loaded {
+                    let complete = page.next_page_token.is_none();
+                    let count = page.items.len();
+                    cached.content = PlaylistContentState::Loaded {
                         entries: page.items,
                         next_page_token: page.next_page_token,
                         continuation: ContinuationState::Idle,
-                    });
+                    };
+                    cached.last_read = Some(Instant::now());
+                    cached.fetching = false;
+                    if complete {
+                        self.set_playlist_count(&playlist_id, count);
+                    }
                 }
             }
 
@@ -1233,11 +1405,33 @@ impl App {
                 if error == PlaylistLoadError::QuotaExceeded {
                     self.handle_quota_exceeded(&mut effects);
                 }
-                self.timed_out_reloads.remove(&playlist_id);
-                if self.sidebar_selection == SidebarSelection::Playlist(playlist_id)
-                    && view_gen == self.playlist_view_gen
+                if self
+                    .timed_out_reloads
+                    .get(&playlist_id)
+                    .is_some_and(|r| r.view_gen == view_gen)
                 {
-                    self.playlist_content = Some(PlaylistContentState::Error(error));
+                    self.timed_out_reloads.remove(&playlist_id);
+                }
+                if let Some(cached) = self
+                    .playlist_cache
+                    .iter_mut()
+                    .find(|p| p.id == playlist_id && p.generation == view_gen)
+                {
+                    cached.fetching = false;
+                    cached.last_read = None;
+                    if !matches!(cached.content, PlaylistContentState::Loaded { .. })
+                        || error == PlaylistLoadError::NotFound
+                    {
+                        cached.content = PlaylistContentState::Error(error);
+                    } else if error != PlaylistLoadError::QuotaExceeded
+                        && self.sidebar_selection == SidebarSelection::Playlist(playlist_id)
+                    {
+                        self.set_banner(
+                            BannerKind::Warning,
+                            "Couldn’t refresh this playlist. Showing the last loaded songs.".into(),
+                            None,
+                        );
+                    }
                 }
             }
 
@@ -1267,13 +1461,25 @@ impl App {
                         }
                     }
                 }
-                if view_gen == self.playlist_view_gen && self.sidebar_selection == SidebarSelection::Playlist(playlist_id)
-                    && let Some(PlaylistContentState::Loaded { entries, next_page_token, continuation }) = &mut self.playlist_content
+                if let Some(cached) = self
+                    .playlist_cache
+                    .iter_mut()
+                    .find(|p| p.id == playlist_id && p.generation == view_gen)
+                    && let PlaylistContentState::Loaded {
+                        entries,
+                        next_page_token,
+                        continuation,
+                    } = &mut cached.content
+                    && next_page_token.as_ref() == Some(&requested_token)
                     && matches!(continuation, ContinuationState::Loading { token } if token == &requested_token)
                 {
                     entries.extend(page.items);
                     *next_page_token = page.next_page_token;
                     *continuation = ContinuationState::Idle;
+                    if next_page_token.is_none() {
+                        let count = entries.len();
+                        self.set_playlist_count(&playlist_id, count);
+                    }
                 }
                 if batch_page {
                     self.fetch_next_playback_page(&mut effects);
@@ -1292,14 +1498,12 @@ impl App {
                     self.playlist_playback = None;
                     self.set_banner(BannerKind::Warning, "Couldn’t queue the rest of this playlist.".into(), None);
                 }
-                if account_gen != self.account_gen
-                    || view_gen != self.playlist_view_gen
-                    || self.sidebar_selection != SidebarSelection::Playlist(playlist_id)
-                {
-                    return effects;
-                }
-                if let Some(PlaylistContentState::Loaded { continuation, .. }) =
-                    &mut self.playlist_content
+                if account_gen == self.account_gen
+                    && let Some(cached) = self
+                        .playlist_cache
+                        .iter_mut()
+                        .find(|p| p.id == playlist_id && p.generation == view_gen)
+                    && let PlaylistContentState::Loaded { continuation, .. } = &mut cached.content
                 {
                     if matches!(continuation, ContinuationState::Loading { token } if token == &requested_token)
                     {
@@ -1393,7 +1597,7 @@ impl App {
                 match source {
                     NewPlaylistSource::Standalone => {
                         self.sidebar_selection = SidebarSelection::Playlist(playlist.id.clone());
-                        self.start_playlist_load(playlist.id, &mut effects);
+                        self.open_playlist(playlist.id, &mut effects);
                     }
                     NewPlaylistSource::AddSongs(songs) => {
                         if !songs.is_empty() {
@@ -1463,6 +1667,7 @@ impl App {
             }
 
             Message::PlaylistMutationSucceeded {
+                added_entries,
                 account_gen,
                 mutation_id,
                 playlist_id,
@@ -1484,32 +1689,35 @@ impl App {
                         effects.push(Effect::Announce(format!(
                             "Added {count} {unit} to “{title}”"
                         )));
-                        self.adjust_playlist_count(&playlist_id, count as i64);
-                        if self.sidebar_selection == SidebarSelection::Playlist(playlist_id.clone())
+                        if let Some(entries) = self.complete_entries_mut(&playlist_id)
+                            && added_entries.len() == count
+                            && added_entries
+                                .iter()
+                                .enumerate()
+                                .all(|(i, entry)| entry.position == entries.len() + i + 1)
                         {
-                            self.start_playlist_load(playlist_id, &mut effects);
+                            entries.extend(added_entries);
+                            let total = entries.len();
+                            self.set_playlist_count(&playlist_id, total);
+                        } else {
+                            self.adjust_playlist_count(&playlist_id, count as i64);
+                            self.invalidate_playlist(&playlist_id, &mut effects);
                         }
                     }
                     PlaylistMutationKind::RemoveItems { item_ids } => {
                         let removed_set: HashSet<PlaylistItemId> = item_ids.into_iter().collect();
                         let title = self.playlist_title(&playlist_id);
-                        let mut removed_count = 0usize;
-                        if self.sidebar_selection == SidebarSelection::Playlist(playlist_id.clone())
-                        {
-                            if let Some(PlaylistContentState::Loaded { entries, .. }) =
-                                &mut self.playlist_content
-                            {
-                                let before = entries.len();
-                                entries.retain(|entry| !removed_set.contains(&entry.item_id));
-                                removed_count = before.saturating_sub(entries.len());
-                                for (idx, entry) in entries.iter_mut().enumerate() {
-                                    entry.position = idx + 1;
-                                }
+                        if let Some(entries) = self.complete_entries_mut(&playlist_id) {
+                            entries.retain(|entry| !removed_set.contains(&entry.item_id));
+                            for (idx, entry) in entries.iter_mut().enumerate() {
+                                entry.position = idx + 1;
                             }
+                            let total = entries.len();
+                            self.set_playlist_count(&playlist_id, total);
                         } else {
-                            removed_count = removed_set.len();
+                            self.adjust_playlist_count(&playlist_id, -(removed_set.len() as i64));
+                            self.invalidate_playlist(&playlist_id, &mut effects);
                         }
-                        self.adjust_playlist_count(&playlist_id, -(removed_count as i64));
                         let unit = if removed_set.len() == 1 {
                             "song"
                         } else {
@@ -1549,16 +1757,7 @@ impl App {
                         let title = self.playlist_title(&playlist_id);
                         self.set_banner(BannerKind::Warning, format!("Checking “{title}”…"), None);
 
-                        let view_gen =
-                            if self.sidebar_selection == SidebarSelection::Playlist(playlist_id.clone())
-                            {
-                                self.playlist_view_gen.0 += 1;
-                                self.playlist_content = Some(PlaylistContentState::Loading);
-                                self.playlist_view_gen
-                            } else {
-                                PlaylistViewGeneration(self.playlist_view_gen.0 + 10_000 + mutation_id.0)
-                            };
-
+                        let view_gen = self.start_playlist_load(playlist_id.clone(), &mut effects);
                         self.timed_out_reloads.insert(
                             playlist_id.clone(),
                             TimedOutReload {
@@ -1566,12 +1765,6 @@ impl App {
                                 mutation: failed.kind,
                             },
                         );
-                        effects.push(Effect::FetchPlaylistEntries {
-                            account_gen: self.account_gen,
-                            view_gen,
-                            playlist_id,
-                            page_token: None,
-                        });
                     }
                     PlaylistMutationError::Network | PlaylistMutationError::Other(_) => {
                         self.start_next_playlist_mutation(&playlist_id, &mut effects);
@@ -1585,6 +1778,15 @@ impl App {
                         };
                         self.set_banner(BannerKind::Error, msg, None);
                     }
+                }
+            }
+
+            Message::PlaylistChanged {
+                account_gen,
+                playlist_id,
+            } => {
+                if account_gen == self.account_gen {
+                    self.invalidate_playlist(&playlist_id, &mut effects);
                 }
             }
 
@@ -1603,7 +1805,7 @@ impl App {
                     return effects;
                 };
                 let Some(PlaylistContentState::Loaded { entries, next_page_token, continuation }) =
-                    &self.playlist_content else {
+                    self.playlist_content() else {
                     return effects;
                 };
                 let id = id.clone();
@@ -1626,6 +1828,54 @@ impl App {
             Message::PlayNow(songs) => {
                 self.playlist_playback = None;
                 let Some(entry_id) = self.queue.play_now(songs) else {
+                    return effects;
+                };
+                self.ensure_player_column_visible(&mut effects);
+                self.load_and_play_entry(entry_id, &mut effects);
+            }
+
+            Message::PlayFromRow(row) => {
+                self.playlist_playback = None;
+                let (songs, start) = match (self.catalog.last(), &self.sidebar_selection) {
+                    // an open artist or album page covers the sidebar view, so its rows win
+                    (Some(view), _) => {
+                        let CatalogContent::Loaded(page) = &view.content else {
+                            return effects;
+                        };
+                        if row >= page.songs.len() {
+                            return effects;
+                        }
+                        (page.songs.clone(), row)
+                    }
+                    (None, SidebarSelection::Home) => return effects,
+                    (None, SidebarSelection::Search) => {
+                        let SearchState::Loaded { results, .. } = &self.search else {
+                            return effects;
+                        };
+                        if row >= results.len() {
+                            return effects;
+                        }
+                        (results.clone(), row)
+                    }
+                    (None, SidebarSelection::Playlist(_)) => {
+                        let Some(PlaylistContentState::Loaded { entries, .. }) = self.playlist_content()
+                        else {
+                            return effects;
+                        };
+                        let Some(entry) = entries.get(row) else {
+                            return effects;
+                        };
+                        if !matches!(entry.kind, PlaylistItemKind::Playable(_)) {
+                            return effects;
+                        }
+                        let start = entries[..row]
+                            .iter()
+                            .filter(|e| matches!(e.kind, PlaylistItemKind::Playable(_)))
+                            .count();
+                        (playable_songs(entries), start)
+                    }
+                };
+                let Some(entry_id) = self.queue.replace_all(songs, start) else {
                     return effects;
                 };
                 self.ensure_player_column_visible(&mut effects);
@@ -1765,6 +2015,11 @@ impl App {
             }
 
             Message::Previous => {
+                // Like Spotify: a few seconds in, Previous restarts the track instead of going back.
+                let restart = self.player.position_secs > 3.0 || self.queue.history().is_empty();
+                if restart && self.queue.current_id().is_some() {
+                    return self.update(Message::SeekTo(0.0));
+                }
                 if let Some(prev_id) = self.queue.previous() {
                     self.ensure_player_column_visible(&mut effects);
                     self.load_and_play_entry(prev_id, &mut effects);
@@ -1926,17 +2181,40 @@ impl App {
 
     fn fetch_next_playback_page(&mut self, effects: &mut Vec<Effect>) {
         let Some(batch) = &self.playlist_playback else { return };
-        if batch.view_gen == self.playlist_view_gen {
-            if let Some(PlaylistContentState::Loaded { continuation, .. }) = &mut self.playlist_content {
-                if matches!(continuation, ContinuationState::Loading { .. }) {
-                    return;
-                }
-                *continuation = ContinuationState::Loading { token: batch.token.clone() };
+        if let Some(cached) = self.playlist_cache.iter_mut().find(|p| p.id == batch.playlist_id && p.generation == batch.view_gen)
+            && !cached.fetching
+            && let PlaylistContentState::Loaded {
+                continuation,
+                next_page_token,
+                ..
+            } = &mut cached.content
+            && next_page_token.as_ref() == Some(&batch.token)
+        {
+            if matches!(continuation, ContinuationState::Loading { .. }) {
+                return;
             }
+            *continuation = ContinuationState::Loading {
+                token: batch.token.clone(),
+            };
         }
         effects.push(Effect::FetchPlaylistEntries {
             account_gen: self.account_gen, view_gen: batch.view_gen,
-            playlist_id: batch.playlist_id.clone(), page_token: Some(batch.token.clone()),
+            min_items: 0, playlist_id: batch.playlist_id.clone(), page_token: Some(batch.token.clone()),
+        });
+    }
+
+    fn start_home_load(&mut self, effects: &mut Vec<Effect>) {
+        self.home_gen.0 += 1;
+        self.home = HomeState::Loading;
+        effects.push(Effect::FetchHome {
+            generation: self.home_gen,
+        });
+    }
+
+    fn start_for_you(&mut self, effects: &mut Vec<Effect>) {
+        self.for_you = ForYouState::Loading;
+        effects.push(Effect::FetchForYou {
+            generation: self.account_gen,
         });
     }
 
@@ -1994,26 +2272,118 @@ impl App {
             generation: self.account_gen,
             page_token: None,
         });
+        self.start_for_you(effects);
     }
 
-    fn start_playlist_load(&mut self, playlist_id: PlaylistId, effects: &mut Vec<Effect>) {
-        self.playlist_view_gen.0 += 1;
-        self.playlist_content = Some(PlaylistContentState::Loading);
+    pub fn playlist_content(&self) -> Option<&PlaylistContentState> {
+        let SidebarSelection::Playlist(id) = &self.sidebar_selection else {
+            return None;
+        };
+        self.playlist_cache
+            .iter()
+            .find(|p| &p.id == id)
+            .map(|p| &p.content)
+    }
+
+    fn complete_entries_mut(&mut self, id: &PlaylistId) -> Option<&mut Vec<PlaylistEntry>> {
+        // a partial list still has a page token issued before the edit
+        let cached = self
+            .playlist_cache
+            .iter_mut()
+            .find(|p| &p.id == id && !p.fetching)?;
+        match &mut cached.content {
+            PlaylistContentState::Loaded {
+                entries,
+                next_page_token: None,
+                ..
+            } => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn open_playlist(&mut self, id: PlaylistId, effects: &mut Vec<Effect>) {
+        if let Some(index) = self.playlist_cache.iter().position(|p| p.id == id) {
+            let cached = self.playlist_cache.remove(index).unwrap();
+            let fresh = cached.fetching
+                || cached
+                    .last_read
+                    .is_some_and(|t| t.elapsed() < PLAYLIST_FRESHNESS);
+            self.playlist_view_gen = cached.generation;
+            self.playlist_cache.push_front(cached);
+            if fresh {
+                return;
+            }
+        }
+        self.start_playlist_load(id, effects);
+    }
+
+    fn invalidate_playlist(&mut self, id: &PlaylistId, effects: &mut Vec<Effect>) {
+        if self.sidebar_selection == SidebarSelection::Playlist(id.clone()) {
+            self.start_playlist_load(id.clone(), effects);
+        } else {
+            self.playlist_cache.retain(|p| &p.id != id);
+        }
+    }
+
+    fn start_playlist_load(
+        &mut self,
+        id: PlaylistId,
+        effects: &mut Vec<Effect>,
+    ) -> PlaylistViewGeneration {
+        self.next_playlist_generation += 1;
+        let generation = PlaylistViewGeneration(self.next_playlist_generation);
+        let mut min_items = 0;
+        if let Some(cached) = self.playlist_cache.iter_mut().find(|p| p.id == id) {
+            if let PlaylistContentState::Loaded {
+                entries,
+                continuation,
+                ..
+            } = &mut cached.content
+            {
+                min_items = entries.len();
+                *continuation = ContinuationState::Idle;
+            } else {
+                cached.content = PlaylistContentState::Loading;
+            }
+            cached.generation = generation;
+            cached.fetching = true;
+        } else {
+            if self.playlist_cache.len() == CACHED_PLAYLISTS {
+                let oldest = self.playlist_cache.iter().rposition(|p| {
+                    !matches!(&self.sidebar_selection, SidebarSelection::Playlist(id) if id == &p.id)
+                }).expect("only one playlist can be selected");
+                self.playlist_cache.remove(oldest);
+            }
+            self.playlist_cache.push_front(CachedPlaylist {
+                id: id.clone(),
+                generation,
+                content: PlaylistContentState::Loading,
+                last_read: None,
+                fetching: true,
+            });
+        }
+        if self.sidebar_selection == SidebarSelection::Playlist(id.clone()) {
+            self.playlist_view_gen = generation;
+        }
         effects.push(Effect::FetchPlaylistEntries {
             account_gen: self.account_gen,
-            view_gen: self.playlist_view_gen,
-            playlist_id,
+            view_gen: generation,
+            playlist_id: id,
             page_token: None,
+            min_items,
         });
+        generation
     }
 
     fn clear_account_state(&mut self) {
         self.playlist_playback = None;
         self.account_gen.0 += 1;
-        self.playlist_view_gen.0 += 1;
-        self.sidebar_selection = SidebarSelection::Search;
-        self.playlist_content = None;
+        if matches!(self.sidebar_selection, SidebarSelection::Playlist(_)) {
+            self.sidebar_selection = SidebarSelection::Home;
+        }
+        self.playlist_cache.clear();
         self.new_playlist_sheet = None;
+        self.for_you = ForYouState::SignedOut;
         self.playlist_queues.clear();
         self.timed_out_reloads.clear();
         self.retryable_mutations.clear();
@@ -2052,24 +2422,30 @@ impl App {
             .unwrap_or_else(|| "Playlist".to_string())
     }
 
-    fn adjust_playlist_count(&mut self, playlist_id: &PlaylistId, delta: i64) {
-        let update_list = |list: &mut Vec<PlaylistSummary>| {
-            if let Some(summary) = list.iter_mut().find(|p| &p.id == playlist_id) {
-                if let Some(count) = &mut summary.item_count {
-                    if delta >= 0 {
-                        *count = count.saturating_add(delta as u64);
-                    } else {
-                        *count = count.saturating_sub(delta.unsigned_abs());
-                    }
-                }
-            }
+    fn playlist_summary_mut(&mut self, id: &PlaylistId) -> Option<&mut PlaylistSummary> {
+        let AccountState::Connected { playlists, .. } = &mut self.account else {
+            return None;
         };
-        if let AccountState::Connected { playlists, .. } = &mut self.account {
-            match playlists {
-                PlaylistsLoadState::Loaded(list) => update_list(list),
-                PlaylistsLoadState::Loading { items, .. } => update_list(items),
-                PlaylistsLoadState::Failed => {}
+        match playlists {
+            PlaylistsLoadState::Loaded(items) | PlaylistsLoadState::Loading { items, .. } => {
+                items.iter_mut().find(|p| &p.id == id)
             }
+            PlaylistsLoadState::Failed => None,
+        }
+    }
+
+    fn set_playlist_count(&mut self, id: &PlaylistId, total: usize) {
+        if let Some(summary) = self.playlist_summary_mut(id) {
+            summary.item_count = Some(total as u64);
+        }
+    }
+
+    fn adjust_playlist_count(&mut self, id: &PlaylistId, delta: i64) {
+        if let Some(count) = self
+            .playlist_summary_mut(id)
+            .and_then(|p| p.item_count.as_mut())
+        {
+            *count = count.saturating_add_signed(delta);
         }
     }
 
@@ -2256,6 +2632,151 @@ mod tests {
     }
 
     #[test]
+    fn home_load_drops_stale_replies_and_resets_expanded_shelves() {
+        let mut app = App::new(true);
+        assert_eq!(
+            app.update(Message::LoadHome),
+            vec![Effect::FetchHome { generation: HomeGeneration(1) }]
+        );
+        assert_eq!(app.home, HomeState::Loading);
+
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Old") });
+        assert_eq!(app.home, HomeState::Loading);
+
+        app.update(Message::HomeLoaded { generation: HomeGeneration(2), feed: home_feed("Trending") });
+        assert_eq!(app.home, HomeState::Loaded(home_feed("Trending")));
+
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: true });
+        assert!(app.home_expanded.contains(&0));
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: false });
+        assert!(app.home_expanded.is_empty());
+
+        app.update(Message::SetHomeShelfExpanded { index: 1, expanded: true });
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(3), feed: home_feed("Trending") });
+        assert!(app.home_expanded.is_empty());
+    }
+
+    #[test]
+    fn home_failure_sets_error_once_and_ignores_late_replies() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        let effects = app.update(Message::HomeFailed {
+            generation: HomeGeneration(1),
+            kind: SearchErrorKind::Network,
+        });
+        assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
+        assert_eq!(effects, vec![Effect::Announce("Can’t reach YouTube Music".into())]);
+
+        let late = app.update(Message::HomeFailed {
+            generation: HomeGeneration(1),
+            kind: SearchErrorKind::UnreadableResponse,
+        });
+        assert!(late.is_empty());
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Late") });
+        assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
+    }
+
+    #[test]
+    fn launch_opens_home_and_an_idle_search_resolves_to_home() {
+        let mut app = App::new(true);
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
+        assert_eq!(app.window_title_and_subtitle(), ("Home".to_string(), None));
+
+        assert!(app.update(Message::SelectSidebar(SidebarSelection::Search)).is_empty());
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
+
+        app.update(Message::SubmitSearch("daft punk".into()));
+        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+        assert_eq!(
+            app.update(Message::SelectSidebar(SidebarSelection::Home)),
+            vec![Effect::FetchHome { generation: HomeGeneration(1) }]
+        );
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+    }
+
+    #[test]
+    fn home_reloads_and_refetches_after_an_error_when_selected_again() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Trending") });
+        assert_eq!(
+            app.update(Message::Reload),
+            vec![Effect::FetchHome { generation: HomeGeneration(2) }]
+        );
+        app.update(Message::HomeFailed {
+            generation: HomeGeneration(2),
+            kind: SearchErrorKind::Network,
+        });
+        app.update(Message::SubmitSearch("daft punk".into()));
+        assert_eq!(
+            app.update(Message::SelectSidebar(SidebarSelection::Home)),
+            vec![Effect::FetchHome { generation: HomeGeneration(3) }]
+        );
+    }
+
+    #[test]
+    fn quick_picks_load_with_the_account_and_lead_the_home_feed() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Trending") });
+        assert_eq!(app.for_you, ForYouState::SignedOut);
+
+        let effects = app.update(Message::RestoreSession { channel_name: None });
+        let generation = app.account_gen;
+        assert!(effects.contains(&Effect::FetchForYou { generation }));
+        assert_eq!(app.for_you, ForYouState::Loading);
+
+        let picks = vec![ShelfSong { song: song("mix1", "Mix One"), detail: None }];
+        app.update(Message::ForYouLoaded {
+            generation: AccountGeneration(generation.0 + 1),
+            songs: picks.clone(),
+        });
+        assert_eq!(app.for_you, ForYouState::Loading);
+
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: true });
+        app.update(Message::ForYouLoaded { generation, songs: picks.clone() });
+        assert!(app.home_expanded.is_empty());
+        let feed = app.home_feed().expect("home is loaded");
+        assert_eq!(
+            feed.shelves[0],
+            HomeShelf::Picks { title: "Quick picks".into(), songs: picks }
+        );
+        assert_eq!(feed.shelves[1].title(), "Trending");
+
+        app.update(Message::Disconnect);
+        assert_eq!(app.for_you, ForYouState::SignedOut);
+        assert_eq!(app.home_feed().expect("home is loaded").shelves.len(), 1);
+    }
+
+    #[test]
+    fn quick_picks_failure_leaves_explore_alone_and_reload_retries_it() {
+        let mut app = App::new(true);
+        app.update(Message::RestoreSession { channel_name: None });
+        let generation = app.account_gen;
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Trending") });
+        assert!(app.update(Message::ForYouUnavailable { generation }).is_empty());
+        assert_eq!(app.for_you, ForYouState::Unavailable);
+        assert_eq!(app.home_feed().expect("home is loaded").shelves.len(), 1);
+
+        let effects = app.update(Message::Reload);
+        assert!(effects.contains(&Effect::FetchHome { generation: HomeGeneration(2) }));
+        assert!(effects.contains(&Effect::FetchForYou { generation }));
+    }
+
+    fn home_feed(title: &str) -> HomeFeed {
+        HomeFeed {
+            shelves: vec![crate::model::HomeShelf::Ranked {
+                title: title.to_string(),
+                songs: vec![crate::model::ShelfSong { song: song("a", "A"), detail: None }],
+            }],
+        }
+    }
+
+    #[test]
     fn stream_label_tracks_the_current_load_only() {
         let mut app = App::new(true);
         app.update(Message::PlayNow(vec![song("one", "First"), song("two", "Second")]));
@@ -2289,6 +2810,102 @@ mod tests {
             item_count: Some(1),
             writable,
         }
+    }
+
+    #[test]
+    fn play_from_search_row_queues_all_results_and_starts_at_the_row() {
+        let mut app = App::default();
+        app.update(Message::SubmitSearch("q".into()));
+        app.search = SearchState::Loaded {
+            query: "q".into(),
+            results: vec![song("v1", "One"), song("v2", "Two"), song("v3", "Three")],
+            next_page_token: None,
+            continuation: ContinuationState::Idle,
+        };
+
+        let eff = app.update(Message::PlayFromRow(1));
+        assert_eq!(app.queue.entries().len(), 3);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "Two");
+        assert!(matches!(eff[0], Effect::SetPlayerColumnVisible(true)));
+        assert!(eff.iter().any(|e| matches!(e, Effect::LoadVideo { autoplay: true, .. })));
+        assert!(app.queue.can_next());
+        assert!(app.can_previous());
+
+        assert!(app.update(Message::PlayFromRow(9)).is_empty());
+        assert_eq!(app.queue.entries().len(), 3);
+    }
+
+    #[test]
+    fn play_from_playlist_row_skips_unavailable_entries_when_picking_the_start() {
+        let mut app = App::default();
+        let playlist_id = PlaylistId("pl".into());
+        app.update(Message::SelectSidebar(SidebarSelection::Playlist(
+            playlist_id.clone(),
+        )));
+        app.update(Message::PlaylistEntriesLoaded {
+            account_gen: app.account_gen,
+            view_gen: app.playlist_view_gen,
+            playlist_id,
+            page: Page {
+                items: vec![
+                    playlist_entry("i1", "a", 1),
+                    PlaylistEntry {
+                        item_id: PlaylistItemId("i2".into()),
+                        position: 2,
+                        kind: PlaylistItemKind::Unavailable {
+                            title: "Gone".into(),
+                            reason: UnavailableReason::Deleted,
+                            video_id: None,
+                        },
+                    },
+                    playlist_entry("i3", "c", 3),
+                    playlist_entry("i4", "d", 4),
+                ],
+                next_page_token: None,
+            },
+        });
+
+        // Unavailable row is not playable, so nothing changes.
+        assert!(app.update(Message::PlayFromRow(1)).is_empty());
+        assert!(app.queue.is_empty());
+
+        app.update(Message::PlayFromRow(2));
+        assert_eq!(
+            app.queue.entries().iter().map(|e| e.song.video_id.0.as_str()).collect::<Vec<_>>(),
+            ["a", "c", "d"],
+        );
+        assert_eq!(app.queue.current_entry().unwrap().song.video_id.0, "c");
+    }
+
+    #[test]
+    fn previous_restarts_past_three_seconds_and_seeks_without_reloading() {
+        let mut app = App::default();
+        app.update(Message::PlayNow(vec![song("v1", "One"), song("v2", "Two")]));
+        app.update(Message::Next);
+        app.player.position_secs = 10.0;
+
+        let eff = app.update(Message::Previous);
+        assert_eq!(eff, vec![Effect::SeekPlayer { secs: 0.0 }]);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "Two");
+        assert_eq!(app.player.position_secs, 0.0);
+    }
+
+    #[test]
+    fn previous_within_three_seconds_goes_back_and_restarts_with_no_history() {
+        let mut app = App::default();
+        app.update(Message::PlayNow(vec![song("v1", "One"), song("v2", "Two")]));
+        app.update(Message::Next);
+        app.player.position_secs = 1.0;
+
+        let eff = app.update(Message::Previous);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "One");
+        assert!(eff.iter().any(|e| matches!(e, Effect::LoadVideo { .. })));
+
+        // Nothing to go back to, so Previous just restarts the first track.
+        app.player.position_secs = 0.5;
+        let eff = app.update(Message::Previous);
+        assert_eq!(app.queue.current_entry().unwrap().song.title, "One");
+        assert_eq!(eff, vec![Effect::SeekPlayer { secs: 0.0 }]);
     }
 
     fn playlist_entry(item_id: &str, video_id: &str, position: usize) -> PlaylistEntry {
@@ -2456,6 +3073,32 @@ mod tests {
     }
 
     #[test]
+    fn playing_a_row_on_a_catalog_page_ignores_the_list_behind_it() {
+        let mut app = App::default();
+        app.update(Message::SubmitSearch("daft punk".to_string()));
+        app.update(Message::SearchFirstPageLoaded {
+            generation: app.search_gen,
+            page: Page { items: vec![song("v1", "Search One"), song("v2", "Search Two")], next_page_token: None },
+        });
+        let album = catalog_target(CatalogKind::Album, "MPREb_discovery", "Discovery");
+        app.update(Message::OpenCatalog(CatalogRequest::Browse(album.clone())));
+        assert!(app.update(Message::PlayFromRow(1)).is_empty());
+        assert!(app.queue.is_empty());
+
+        let songs = vec![song("a1", "One More Time"), song("a2", "Aerodynamic"), song("a3", "Digital Love")];
+        app.update(Message::CatalogLoaded { generation: app.catalog_gen, page: CatalogPage { target: album, songs } });
+        app.update(Message::PlayFromRow(1));
+        let queued: Vec<&str> = app.queue.entries().iter().map(|e| e.song.video_id.0.as_str()).collect();
+        assert_eq!(queued, ["a1", "a2", "a3"]);
+        assert_eq!(app.queue.current_entry().unwrap().song.video_id.0, "a2");
+        assert!(app.update(Message::PlayFromRow(3)).is_empty());
+
+        app.update(Message::CatalogBack);
+        app.update(Message::PlayFromRow(1));
+        assert_eq!(app.queue.current_entry().unwrap().song.video_id.0, "v2");
+    }
+
+    #[test]
     fn new_search_or_sidebar_pick_closes_catalog_pages() {
         let mut app = App::default();
         let artist = CatalogRequest::Browse(catalog_target(CatalogKind::Artist, "UC_daft", "Daft Punk"));
@@ -2594,6 +3237,146 @@ mod tests {
     }
 
     #[test]
+    fn playlist_navigation_shares_inflight_pages_and_refreshes_the_visible_prefix() {
+        let mut app = App::default();
+        app.update(Message::RestoreSession { channel_name: None });
+        let account_gen = app.account_gen;
+        let id = PlaylistId("drive".into());
+        let select = Message::SelectSidebar(SidebarSelection::Playlist(id.clone()));
+        let first = playlist_entry("first", "duplicate", 1);
+        let second = playlist_entry("second", "duplicate", 2);
+        assert!(matches!(
+            app.update(select.clone()).as_slice(),
+            [Effect::FetchPlaylistEntries { .. }]
+        ));
+        let cold = app.playlist_view_gen;
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        assert!(app.update(select.clone()).is_empty());
+        app.update(Message::PlaylistEntriesLoaded {
+            account_gen,
+            view_gen: cold,
+            playlist_id: id.clone(),
+            page: Page {
+                items: vec![first.clone()],
+                next_page_token: Some("next".into()),
+            },
+        });
+        assert_eq!(app.update(Message::RequestPlaylistContinuation).len(), 1);
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        app.update(Message::PlaylistContinuationLoaded {
+            account_gen,
+            view_gen: cold,
+            playlist_id: id.clone(),
+            requested_token: "next".into(),
+            page: Page {
+                items: vec![second.clone()],
+                next_page_token: None,
+            },
+        });
+        assert!(app.update(select.clone()).is_empty());
+        let loaded = app.playlist_content().cloned();
+        assert!(
+            matches!(&loaded, Some(PlaylistContentState::Loaded { entries, .. }) if entries == &[first.clone(), second.clone()])
+        );
+
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        app.playlist_cache.front_mut().unwrap().last_read =
+            Some(Instant::now() - PLAYLIST_FRESHNESS);
+        assert!(matches!(
+            app.update(select).as_slice(),
+            [Effect::FetchPlaylistEntries { min_items: 2, .. }]
+        ));
+        assert_eq!(app.playlist_content(), loaded.as_ref());
+        let refresh = app.playlist_view_gen;
+        app.update(Message::PlaylistEntriesFailed {
+            account_gen,
+            view_gen: refresh,
+            playlist_id: id.clone(),
+            error: PlaylistLoadError::Network,
+        });
+        assert_eq!(app.playlist_content(), loaded.as_ref());
+        app.update(Message::Reload);
+        let reordered = vec![
+            playlist_entry("second", "duplicate", 1),
+            playlist_entry("first", "duplicate", 2),
+        ];
+        app.update(Message::PlaylistEntriesLoaded {
+            account_gen,
+            view_gen: app.playlist_view_gen,
+            playlist_id: id.clone(),
+            page: Page {
+                items: reordered.clone(),
+                next_page_token: None,
+            },
+        });
+        app.update(Message::PlaylistEntriesLoaded {
+            account_gen,
+            view_gen: refresh,
+            playlist_id: id,
+            page: Page {
+                items: vec![],
+                next_page_token: None,
+            },
+        });
+        assert!(
+            matches!(app.playlist_content(), Some(PlaylistContentState::Loaded { entries, .. }) if entries == &reordered)
+        );
+    }
+
+    #[test]
+    fn confirmed_edit_patches_an_inactive_playlist_and_disconnect_forgets_it() {
+        let mut app = App::default();
+        app.update(Message::RestoreSession { channel_name: None });
+        let account_gen = app.account_gen;
+        let id = PlaylistId("drive".into());
+        app.update(Message::PlaylistsPageLoaded {
+            generation: account_gen,
+            page: Page {
+                items: vec![playlist("drive", "Drive", true)],
+                next_page_token: None,
+            },
+        });
+        let select = Message::SelectSidebar(SidebarSelection::Playlist(id.clone()));
+        app.update(select.clone());
+        let first = playlist_entry("one", "dup", 1);
+        let second = playlist_entry("two", "dup", 2);
+        app.update(Message::PlaylistEntriesLoaded {
+            account_gen,
+            view_gen: app.playlist_view_gen,
+            playlist_id: id.clone(),
+            page: Page {
+                items: vec![first],
+                next_page_token: None,
+            },
+        });
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        let effects = app.update(Message::AddSongsToPlaylist {
+            playlist_id: id.clone(),
+            songs: vec![song("dup", "Duplicate")],
+        });
+        let [Effect::AddVideosToPlaylist { mutation_id, .. }] = effects.as_slice() else {
+            panic!("missing add")
+        };
+        let effects = app.update(Message::PlaylistMutationSucceeded {
+            account_gen,
+            mutation_id: *mutation_id,
+            playlist_id: id.clone(),
+            added_entries: vec![second.clone()],
+        });
+        assert!(matches!(effects.as_slice(), [Effect::Announce(_)]));
+        assert!(app.update(select.clone()).is_empty());
+        assert!(
+            matches!(app.playlist_content(), Some(PlaylistContentState::Loaded { entries, .. }) if entries.len() == 2 && entries[1] == second)
+        );
+        app.update(Message::Disconnect);
+        assert!(app.playlist_cache.is_empty());
+        assert!(matches!(
+            app.update(select).as_slice(),
+            [Effect::FetchPlaylistEntries { .. }]
+        ));
+    }
+
+    #[test]
     fn playlist_play_continues_after_navigation_and_keeps_the_existing_queue_tail() {
         let mut app = App::default();
         let playlist_id = PlaylistId("drive".into());
@@ -2621,7 +3404,7 @@ mod tests {
             app.queue.entries().iter().map(|entry| entry.song.video_id.0.as_str()).collect::<Vec<_>>(),
             ["one", "duplicate", "duplicate", "tail"],
         );
-        assert!(app.playlist_content.is_none());
+        assert!(app.playlist_content().is_none());
     }
 
     #[test]
@@ -2676,11 +3459,11 @@ mod tests {
         )));
         let view_gen = app.playlist_view_gen;
 
-        // Disconnect invalidates account_gen, switches to Search, and preserves queue.
+        // Disconnect invalidates account_gen, leaves the playlist for Home, and preserves queue.
         let disc_eff = app.update(Message::Disconnect);
         assert_eq!(disc_eff, vec![Effect::RevokeAndClearAccount]);
         assert_eq!(app.account, AccountState::SignedOut);
-        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
         assert_eq!(app.queue.len(), 1);
 
         // Stale playlist load from gen1 is ignored.
@@ -2694,7 +3477,7 @@ mod tests {
             },
         });
         assert!(stale.is_empty());
-        assert!(app.playlist_content.is_none());
+        assert!(app.playlist_content().is_none());
     }
 
     #[test]
@@ -2772,6 +3555,7 @@ mod tests {
 
         // Second edit finishes cleanly.
         app.update(Message::PlaylistMutationSucceeded {
+            added_entries: vec![],
             account_gen,
             mutation_id: m2,
             playlist_id: pl_id.clone(),
@@ -2902,8 +3686,8 @@ mod tests {
         app.update(Message::AuthExpired {
             generation: account_gen,
         });
-        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
-        assert!(app.playlist_content.is_none());
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
+        assert!(app.playlist_content().is_none());
         assert_eq!(app.account, AccountState::ReconnectRequired);
         assert!(matches!(
             &app.banner,

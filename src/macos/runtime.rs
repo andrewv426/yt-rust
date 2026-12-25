@@ -29,7 +29,6 @@ use url::Url;
 
 use crate::app::{
     AccountGeneration, AccountState, App, Effect, LoadGeneration, Message, PlaybackStatus,
-    SidebarSelection,
 };
 use crate::audio::engine::AudioPlayer;
 use crate::audio::jsc::JsChallengeSolver;
@@ -188,13 +187,6 @@ impl RuntimeController {
                     self.dispatch(Message::RestoreSession { channel_name });
                 }
             }
-            RuntimeEvent::PlaylistEditedElsewhere { playlist_id } => {
-                let showing = self.app.borrow().sidebar_selection
-                    == SidebarSelection::Playlist(playlist_id);
-                if showing {
-                    self.dispatch(Message::Reload);
-                }
-            }
             RuntimeEvent::StartupRestoreAuthExpired => {
                 let can_expire = {
                     let app = self.app.borrow();
@@ -230,13 +222,17 @@ impl RuntimeController {
                 let msg = self.pending_messages.borrow_mut().pop_front();
                 let Some(msg) = msg else { break };
                 processed_any = true;
-                progress_only &= matches!(msg, Message::PlayerProgress { .. });
+                let progress = matches!(msg, Message::PlayerProgress { .. });
+                progress_only &= progress;
                 let (effects, search_gen, account_gen) = {
                     let mut app = self.app.borrow_mut();
                     let effects = app.update(msg);
                     (effects, app.search_gen, app.account_gen)
                 };
                 self.workers.sync_generations(search_gen, account_gen);
+                if !progress {
+                    self.sync_audio_session();
+                }
                 for effect in effects {
                     self.execute_effect(effect);
                 }
@@ -253,21 +249,37 @@ impl RuntimeController {
                     .control_snapshot
                     .lock()
                     .expect("control snapshot lock poisoned") = Snapshot::of(&app);
-                let connected = matches!(app.account, AccountState::Connected { .. });
                 drop(app);
-                let session = if connected {
-                    self.workers.clone_session()
-                } else {
-                    None
-                };
-                if self.audio_auth.sync_session(session) {
-                    self.player.warm_up();
-                }
+                self.sync_upcoming_audio();
             }
             if self.pending_messages.borrow().is_empty() {
                 break;
             }
         }
+    }
+
+    fn sync_audio_session(&self) {
+        let connected = matches!(self.app.borrow().account, AccountState::Connected { .. });
+        let session = if connected { self.workers.clone_session() } else { None };
+        if self.audio_auth.sync_session(session) {
+            // Invalidate before submitting a load from this update.
+            self.player.preload(None);
+            if connected {
+                self.player.warm_up();
+            }
+        }
+    }
+
+    fn sync_upcoming_audio(&self) {
+        let mut app = self.app.borrow_mut();
+        let next = if app.player.stream_label.is_some()
+            && app.player.status != PlaybackStatus::Stopped
+        {
+            app.queue.upcoming().map(|entry| entry.song.video_id.clone())
+        } else {
+            None
+        };
+        self.player.preload(next);
     }
 
     fn execute_effect(&self, effect: Effect) {
@@ -294,6 +306,12 @@ impl RuntimeController {
             Effect::FetchCatalog { generation, request } => {
                 self.workers.fetch_catalog(generation, request);
             }
+            Effect::FetchHome { generation } => {
+                self.workers.fetch_home(generation);
+            }
+            Effect::FetchForYou { generation } => {
+                self.workers.fetch_for_you(generation);
+            }
             Effect::StartBrowserSignIn { generation } => {
                 self.handle_start_browser_sign_in(generation);
             }
@@ -314,9 +332,10 @@ impl RuntimeController {
                 view_gen,
                 playlist_id,
                 page_token,
+                min_items,
             } => {
                 self.workers
-                    .fetch_playlist_entries(account_gen, view_gen, playlist_id, page_token);
+                    .fetch_playlist_entries(account_gen, view_gen, playlist_id, page_token, min_items);
             }
             Effect::CreatePlaylist { account_gen, title } => {
                 self.workers.create_playlist(account_gen, title);
@@ -673,6 +692,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     controller.ui.render(&controller.app.borrow());
     controller.ui.show();
+    controller.dispatch(Message::LoadHome);
 
     #[cfg(debug_assertions)]
     if selftest_active {

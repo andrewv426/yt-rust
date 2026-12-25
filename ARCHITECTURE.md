@@ -34,13 +34,25 @@ Two separate Google sign-ins exist. The OAuth grant reads and edits playlists th
 | `app.rs` | Main-thread application state, active query and page, library selection, and queue. Serializes input from views, workers, and player callbacks. | `App::update(&mut self, message: Message) -> Vec<Effect>` |
 | `queue.rs` | Queue order, selected entry, shuffle history, and repeat mode. One instance lives in `App`. | `Queue::advance(&mut self, cause: AdvanceCause) -> Option<EntryId>` |
 | `auth.rs` | Pending browser sign-in, Keychain refresh credential, access-token expiry, and one refresh operation shared by concurrent callers. | `Session::access_token(&self) -> Result<AccessToken, AuthError>` (async) |
-| `song_search.rs` | Signed-out YouTube Music requests, the Songs filter, response parsing, and search continuation tokens. | Async `search_songs(query: &str) -> Result<Page<Song>, SearchError>` and `more_songs(token: &str) -> Result<Page<Song>, SearchError>` |
+| `song_search.rs` | Signed-out YouTube Music requests, the Songs filter, response parsing, and search continuation tokens. | Async `search_songs(query: &str) -> Result<Page<Song>, SearchError>`, `more_songs(token: &str) -> Result<Page<Song>, SearchError>` and `explore() -> Result<HomeFeed, SearchError>` |
 | `catalog.rs` | Artist and album pages from the public catalog: top matches from unfiltered signed-out search, artist song lists, album tracks in order, and name lookups for songs without browse IDs. | Async `search_matches(client, query)` and `load_page(client, &CatalogRequest) -> CatalogPage` |
+| `explore.rs` | Parsing the signed-out Explore page into Home shelves. A shelf's kind comes from its item renderer, not its title, and shelves the app cannot play are skipped. | `parse_explore(body: &str) -> Result<HomeFeed, SearchError>` |
+| `my_mix.rs` | The signed-in listener's My Mix for Home's Quick picks. YouTube Music's web client rejects the app's OAuth token, so this uses the TV client's `next` endpoint, which accepts it. | Async `MixClient::my_mix(access_token: &str) -> Result<Vec<ShelfSong>, SearchError>` |
 | `youtube.rs` | One reusable YouTube Data API client, playlist requests, pagination, and conversion of responses into domain types. | Async `my_playlists`, `playlist_entries`, `create_playlist`, `add_video`, `remove_entry` |
 | `audio/` | Stream resolution (reusing the Google OAuth session on `TVHTML5` for Premium audio, with anonymous fallbacks), the JavaScriptCore challenge solver, range-buffered HTTP reads, WebM/Opus and MP4/AAC decoding, and the rodio output engine. Owns media time and observed transport state. | `AudioPlayer::send(PlayerCommand)` and a `PlayerEvent` callback tagged with the load generation |
 | `macos/` | Window, menus, and row views. | Render from `App`, execute effects, and forward player events as messages. |
 
 Give `VideoId`, `PlaylistId`, `PlaylistItemId`, and local queue `EntryId` distinct Rust types. Two entries can reference the same video. Removing a playlist row uses its server-issued playlist-item ID, while skipping a queued occurrence uses its local entry ID. Preserve playlist order and represent unavailable rows explicitly. Each collection read returns `Page<T> { items, next_page_token }`.
+
+## Playlist cache
+
+Opening a playlist for the first time loads one page. The app keeps the rows, their server order, and the next page token in memory for the 16 most recently visited playlists. A request can finish while another playlist is on screen. Returning to the first playlist reuses that result or the request already in progress. Disconnecting clears the playlist state.
+
+After five minutes, reopening a playlist shows its saved rows while the app checks the pages you previously loaded. **Reload** runs the same check immediately. Each page has its own URL and can have its own ETag, a version identifier supplied by YouTube. The client sends the ETag with its request. A 304 response reuses the saved page body. Changed pages supply new rows and page tokens. The client retains up to 64 tagged page bodies of at most 256 KiB each. [YouTube conditional retrieval](https://developers.google.com/youtube/data/getting-started#etags)
+
+A confirmed append supplies the new playlist-item ID. A confirmed delete identifies the occurrence to remove. The app applies both to complete cached playlists, even when another playlist is visible. If a write changes a partially loaded list, its old continuation token can skip a song. The app refreshes the visible list or discards the inactive copy so the next visit reads the new order.
+
+AppKit retains the title, artist labels, and artwork view for up to 96 recently displayed playlist occurrences. Returning to a playlist reattaches those views to table cells. When the current playlist changes, the table compares playlist-item IDs to find inserted, deleted, and moved rows. Selection and the top visible row follow their item IDs when those items still exist.
 
 ## Three paths through the app
 
@@ -52,7 +64,11 @@ Load the sidebar with `playlists.list(mine=true)` and the selected playlist with
 
 **Play a selection.** Double-clicking a row selects its queue entry and opens the Now Playing panel. The engine thread resolves a stream, opens a `BufferedHttpStream` that fetches 256 KB ranges with three workers (prioritizing the block the decoder is waiting on), and starts a decoder thread. The decoder demuxes with symphonia (MKV for WebM, ISO-MP4 for M4A), decodes Opus with `rusty-opus` and AAC with symphonia, and fills a 4-second PCM buffer. The rodio source never blocks the output callback. An empty buffer plays silence and reports Buffering. Loud masters are attenuated toward YouTube's `loudnessDb` target, and quiet ones are never boosted. Seeks clear the buffer and reposition the demuxer. Tag each load with a generation and accept its end event only once. Repeat-one applies on natural end, while explicit Next advances. Previous follows actual play history in shuffle mode. If no client can play a song, or the stream or output device fails, keep the row selected and offer Skip or Open on YouTube.
 
+**Publish to macOS Now Playing.** `macos/now_playing_center.rs` sets `MPNowPlayingInfoCenter` for the current entry (title, artists, album, duration, elapsed time, playback rate, and artwork once the thumbnail is cached) and registers `MPRemoteCommandCenter` handlers. Media keys, Control Center and MediaRemote apps such as Notched can then see the track and drive play, pause, next, previous, seek and stop. The center republishes on track, state, artwork or seek changes, not on every progress tick. System consumers only see the app from the bundled `.app`, whose bundle ID (`app.ytrust.YtRust`) identifies it; a bare `cargo run` has no identity. This path is implemented but not yet verified against a live packaged app.
+
 **Unlock Premium audio.** Connecting a Google Account via the single system-browser OAuth flow (`com.yt-rust.oauth`) also authenticates `StreamResolver` against YouTube's `TVHTML5` InnerTube clients with `Authorization: Bearer`. For YouTube Premium accounts this unlocks 256 kbps streams (`774` Opus / `141` AAC) using the 8-digit `*tcl` player script preprocessed once per YouTube player version (about 1.5 s in JavaScriptCore) and cached under `~/Library/Application Support/yt-rust/ejs`. Disconnecting drops back to anonymous playback.
+
+The active song downloads ahead in three workers. They retain compressed blocks in memory for seeking. The decoder keeps about four seconds of PCM ready for the output device. Once the current stream resolves, the engine can resolve the next queue entry and fetch its first 64 KiB. Playback takes over that work even if the request is still running. A different queue choice cancels the speculative request. The engine uses a fresh resolution if the preload failed or is more than five minutes old.
 
 ## First build and performance checks
 
@@ -107,9 +123,13 @@ The source-test archive includes build inputs and fixtures. It excludes the deve
 
 ### Release decision
 
-**Accepted for personal use on Apple silicon.** The release targets macOS 14 or later. Open the disk image, drag the app into Applications, and launch it. Public Songs search and playback work while signed out. Run `Scripts/dmg.sh` to rebuild the ad-hoc-signed disk image. [Release image](dist/yt-rust.dmg)
+**Accepted for personal use on Apple silicon.** The release targets macOS 14 or later. Open the disk image, drag the app into Applications, and launch it. Public Songs search and playback work while signed out. Run `Scripts/dmg.sh` to rebuild the disk image. [Release image](dist/yt-rust.dmg)
+
+`Scripts/bundle.sh` signs with the first Apple Development certificate in the login keychain, so Keychain access carries over between builds. Without a certificate it falls back to ad-hoc signing, and macOS asks for the keychain password again after each rebuild. The certificate name, which includes the Apple ID email, is readable in the signed app. Set `YTRUST_CODESIGN_IDENTITY=-` to sign ad hoc before sharing a build.
 
 **Connect Google Account** opens the system browser. A configured installation goes directly to Google consent. On a fresh installation without a registered client, the browser opens Google Cloud's client setup. Enable YouTube Data API v3 in the project, configure its OAuth audience (add your Google account as a test user for an external app in testing), and create a **Desktop app** client. Download its JSON, return to yt-rust, and choose **Import Downloaded JSON…**. The app saves this registration and opens the browser for consent. To ship future builds with that one-time setup already complete, place the app's own desktop client file at `resources/google-client.json` before packaging. [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+Google expires the sign-in after 7 days while an external project's publishing status is **Testing**. To stay signed in, choose **Publish app** on the project's Audience page, then connect once more. [Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 | Check on the macOS 26.6.2 Tart guest | Observed result |
 |---|---|
@@ -120,4 +140,4 @@ The source-test archive includes build inputs and fixtures. It excludes the deve
 
 During review, playback progress updates moved the transport over the search field, and the video host painted over the Now Playing header. The transport now preserves its origin and the video host clips painting to its own bounds. The guest screenshot shows both controls during playback. [Now Playing](.build/vm-selftest/yt-rust.WQUE2Va1/03-now-playing.png)
 
-Production Google consent and playlist writes still need a configured account. The guest ran without audio output. Listening on hardware, release latency and power measurements, and runtime compatibility on macOS 14 remain unverified. This personal build uses ad-hoc signing and has no Apple notarization ticket.
+Production Google consent and playlist writes still need a configured account. The guest ran without audio output. Listening on hardware, release latency and power measurements, and runtime compatibility on macOS 14 remain unverified. This personal build has no Apple notarization ticket.
