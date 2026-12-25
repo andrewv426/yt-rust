@@ -206,13 +206,6 @@ impl SelfTestRunner {
                 .is_some_and(|t| appkit::table_row_count(&t) > 0)
         })?;
 
-        let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-            .ok_or("missing content.header")?;
-        let header_txt = appkit::extract_text(&header);
-        if !header_txt.contains("Songs") || !header_txt.contains("daft punk") {
-            return Err(format!("unexpected search header: '{header_txt}'"));
-        }
-
         let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
             .ok_or("missing content.table")?;
         let table = appkit::resolve_table_view(&table_view)
@@ -289,12 +282,9 @@ impl SelfTestRunner {
             .ok_or("missing content.back")?;
         appkit::click_control(&back)?;
         appkit::wait_until("search results back with matches", Duration::from_secs(5), || {
-            let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-                .map(|h| appkit::extract_text(&h))
-                .unwrap_or_default();
-            header.contains("Songs")
-                && header.contains("daft punk")
-                && appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0").is_some()
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+                .is_some_and(|b| appkit::extract_text(&b).contains("Daft Punk"))
+                && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) > 0)
         })?;
 
         let table = self.content_table()?;
@@ -329,10 +319,10 @@ impl SelfTestRunner {
         appkit::pump_run_loop(0.08);
         appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "02c-album-page.png")?;
 
-        let title_col = table.columnWithIdentifier(objc2_foundation::ns_string!("title"));
+        let artist_col = table.columnWithIdentifier(objc2_foundation::ns_string!("artist"));
         let cell = table
-            .viewAtColumn_row_makeIfNecessary(title_col, 0, true)
-            .ok_or("missing title cell")?;
+            .viewAtColumn_row_makeIfNecessary(artist_col, 0, true)
+            .ok_or("missing artist cell")?;
         let artist_link = find_descendant_by_id(&cell, "track.artist").ok_or("missing track.artist link")?;
         appkit::click_control(&artist_link)?;
         self.wait_for_catalog("Artist", "Daft Punk", 8)?;
@@ -341,8 +331,8 @@ impl SelfTestRunner {
         appkit::invoke_menu_item_by_title(self.mtm, &["Back"])?;
         appkit::wait_until("search results after two Backs", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "content.back").is_none()
-                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-                    .is_some_and(|h| appkit::extract_text(&h).contains("Songs"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0").is_some()
+                && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) > 0)
         })?;
         appkit::submit_search_field(&self.window, &search_field, "discovery daft punk")?;
         appkit::wait_until("album match without song results", Duration::from_secs(5), || {
@@ -365,11 +355,16 @@ impl SelfTestRunner {
     }
 
     fn wait_for_catalog(&self, kind: &str, title: &str, rows: usize) -> Result<usize, String> {
+        let expected_play = format!("Play {}", kind.to_lowercase());
         appkit::wait_until(&format!("{kind} page for {title}"), Duration::from_secs(5), || {
             let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
                 .map(|h| appkit::extract_text(&h))
                 .unwrap_or_default();
-            header.contains(kind)
+            let play_label = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.play")
+                .and_then(|v| objc2_app_kit::NSAccessibility::accessibilityLabel(&*v))
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            play_label == expected_play
                 && header.contains(title)
                 && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) == rows)
         })?;
@@ -693,8 +688,11 @@ impl SelfTestRunner {
             .ok_or("missing search.field")?;
         appkit::focus_view(&self.window, &search_field);
         appkit::wait_until("returned to search view", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-                .is_some_and(|v| appkit::extract_text(&v).contains("Songs"))
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header").is_none()
+                && self.content_table().is_ok_and(|t| {
+                    appkit::table_row_count(&t) > 0
+                        && appkit::table_row_text(&t, 0).contains("YouTube Developers Live")
+                })
         })?;
 
         let reads = fixtures::first_page_reads();
