@@ -13,13 +13,14 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use crate::app::Message;
-use crate::model::{HomeFeed, ShelfSong, Song, VideoId};
+use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_row_hover,
     color_subdued, color_text, font_medium, font_mono_digits, font_regular, font_semibold,
-    install_tracking_area, is_pointer_in_view, make_label, symbol_with_color,
+    format_accessible_duration, format_duration, hex_color, install_tracking_area,
+    is_pointer_in_view, make_label, symbol_with_color,
 };
 
 const PAD_X: f64 = 20.0;
@@ -32,7 +33,15 @@ const ROW_H: f64 = 56.0;
 const ROW_COL_GAP: f64 = 24.0;
 const TWO_COLUMN_MIN_W: f64 = 640.0;
 
+// Trending rows lead with a rank; Quick picks rows lead with the thumbnail and end with a duration
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemShape {
+    Ranked,
+    Pick,
+}
+
 pub struct HomeItemIvars {
+    shape: ItemShape,
     hovered: Cell<bool>,
     pressed: Cell<bool>,
     current: Cell<bool>,
@@ -42,6 +51,8 @@ pub struct HomeItemIvars {
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
     rank: Retained<NSTextField>,
+    duration: Retained<NSTextField>,
+    art_overlay: Retained<SurfaceView>,
     play_glyph: Retained<NSImageView>,
     eq: Retained<EqualizerView>,
     more: Retained<ActionButton>,
@@ -160,12 +171,17 @@ define_class!(
 );
 
 impl HomeItemView {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, shape: ItemShape) -> Retained<Self> {
         let art = ArtView::new(mtm, 4.0);
         let title = make_label(mtm, "", &font_medium(14.0), &color_text());
         let subtitle = make_label(mtm, "", &font_regular(13.0), &color_subdued());
         let rank = make_label(mtm, "", &font_mono_digits(14.0), &color_subdued());
         rank.setAlignment(NSTextAlignment::Right);
+        let duration = make_label(mtm, "", &font_mono_digits(13.0), &color_subdued());
+        duration.setAlignment(NSTextAlignment::Right);
+        let art_overlay = SurfaceView::new(mtm);
+        art_overlay.set_background(Some(hex_color(0x0C0B0A, 0.55)));
+        art_overlay.set_corner_radius(4.0);
         let play_glyph = NSImageView::new(mtm);
         if let Some(img) =
             symbol_with_color("play.fill", 12.0, unsafe { NSFontWeightSemibold }, &color_text())
@@ -175,12 +191,13 @@ impl HomeItemView {
         let eq = EqualizerView::new(mtm);
         let more = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         more.set_symbol("ellipsis", 14.0, "More actions");
-        for label in [&title, &subtitle, &rank] {
+        for label in [&title, &subtitle, &rank, &duration] {
             label.setAccessibilityElement(false);
         }
         play_glyph.setAccessibilityElement(false);
 
         let this = Self::alloc(mtm).set_ivars(HomeItemIvars {
+            shape,
             hovered: Cell::new(false),
             pressed: Cell::new(false),
             current: Cell::new(false),
@@ -190,6 +207,8 @@ impl HomeItemView {
             title,
             subtitle,
             rank,
+            duration,
+            art_overlay,
             play_glyph,
             eq,
             more,
@@ -201,7 +220,13 @@ impl HomeItemView {
         view.addSubview(&iv.art);
         view.addSubview(&iv.title);
         view.addSubview(&iv.subtitle);
-        view.addSubview(&iv.rank);
+        match shape {
+            ItemShape::Ranked => view.addSubview(&iv.rank),
+            ItemShape::Pick => {
+                view.addSubview(&iv.art_overlay);
+                view.addSubview(&iv.duration);
+            }
+        }
         view.addSubview(&iv.play_glyph);
         view.addSubview(&iv.eq);
         view.addSubview(&iv.more);
@@ -218,15 +243,23 @@ impl HomeItemView {
         iv.title.setStringValue(&NSString::from_str(&song.title));
         iv.subtitle.setStringValue(&NSString::from_str(&byline));
         iv.rank.setStringValue(&NSString::from_str(&(index + 1).to_string()));
+        iv.duration.setStringValue(&NSString::from_str(&format_duration(song.duration_secs)));
         art_cache.bind_art_sized(&iv.art, song.thumbnail_url.as_deref(), 80, ArtFallbackKind::Song);
         self.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
             "home.song.{}",
             song.video_id.0
         ))));
-        let mut ax = format!("{}. {}", index + 1, song.title);
+        let mut ax = match iv.shape {
+            ItemShape::Ranked => format!("{}. {}", index + 1, song.title),
+            ItemShape::Pick => song.title.clone(),
+        };
         if !byline.is_empty() {
             ax.push_str(", ");
             ax.push_str(&byline);
+        }
+        if let (ItemShape::Pick, Some(secs)) = (iv.shape, song.duration_secs) {
+            ax.push_str(", ");
+            ax.push_str(&format_accessible_duration(secs));
         }
         *iv.ax_base.borrow_mut() = ax;
         self.sync_ax_label();
@@ -257,6 +290,7 @@ impl HomeItemView {
         // the hover-only button stays in the AX tree, so fade it instead of hiding
         iv.more.setAlphaValue(if hovered { 1.0 } else { 0.0 });
         iv.rank.setHidden(hovered || current);
+        iv.art_overlay.setHidden(!(hovered || current));
         iv.play_glyph.setHidden(!hovered || current);
         iv.eq.setHidden(!current);
     }
@@ -281,14 +315,29 @@ impl HomeItemView {
     fn layout_contents(&self) {
         let iv = self.ivars();
         let w = self.bounds().size.width;
-        iv.rank.setFrame(NSRect::new(NSPoint::new(0.0, 18.0), NSSize::new(32.0, 20.0)));
-        iv.play_glyph.setFrame(NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(16.0, 16.0)));
-        iv.eq.setFrame(NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(16.0, 16.0)));
-        iv.art.setFrame(NSRect::new(NSPoint::new(44.0, 8.0), NSSize::new(40.0, 40.0)));
-        let text_w = (w - 96.0 - 36.0).max(40.0);
-        iv.title.setFrame(NSRect::new(NSPoint::new(96.0, 9.0), NSSize::new(text_w, 18.0)));
-        iv.subtitle.setFrame(NSRect::new(NSPoint::new(96.0, 29.0), NSSize::new(text_w, 17.0)));
         iv.more.setFrame(NSRect::new(NSPoint::new(w - 32.0, 14.0), NSSize::new(28.0, 28.0)));
+        match iv.shape {
+            ItemShape::Ranked => {
+                iv.rank.setFrame(NSRect::new(NSPoint::new(0.0, 18.0), NSSize::new(32.0, 20.0)));
+                iv.play_glyph.setFrame(NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(16.0, 16.0)));
+                iv.eq.setFrame(NSRect::new(NSPoint::new(16.0, 20.0), NSSize::new(16.0, 16.0)));
+                iv.art.setFrame(NSRect::new(NSPoint::new(44.0, 8.0), NSSize::new(40.0, 40.0)));
+                let text_w = (w - 96.0 - 36.0).max(40.0);
+                iv.title.setFrame(NSRect::new(NSPoint::new(96.0, 9.0), NSSize::new(text_w, 18.0)));
+                iv.subtitle.setFrame(NSRect::new(NSPoint::new(96.0, 29.0), NSSize::new(text_w, 17.0)));
+            }
+            ItemShape::Pick => {
+                let art = NSRect::new(NSPoint::new(8.0, 8.0), NSSize::new(40.0, 40.0));
+                iv.art.setFrame(art);
+                iv.art_overlay.setFrame(art);
+                iv.play_glyph.setFrame(NSRect::new(NSPoint::new(20.0, 20.0), NSSize::new(16.0, 16.0)));
+                iv.eq.setFrame(NSRect::new(NSPoint::new(20.0, 20.0), NSSize::new(16.0, 16.0)));
+                let text_w = (w - 60.0 - 36.0 - 52.0).max(40.0);
+                iv.title.setFrame(NSRect::new(NSPoint::new(60.0, 9.0), NSSize::new(text_w, 18.0)));
+                iv.subtitle.setFrame(NSRect::new(NSPoint::new(60.0, 29.0), NSSize::new(text_w, 17.0)));
+                iv.duration.setFrame(NSRect::new(NSPoint::new(w - 84.0, 18.0), NSSize::new(48.0, 20.0)));
+            }
+        }
     }
 }
 
@@ -400,6 +449,10 @@ impl HomeView {
         }
         let mut sections = Vec::new();
         for (index, shelf) in feed.shelves.iter().enumerate() {
+            let shape = match shelf {
+                HomeShelf::Ranked { .. } => ItemShape::Ranked,
+                HomeShelf::Picks { .. } => ItemShape::Pick,
+            };
             let title = make_label(self.mtm, shelf.title(), &font_semibold(22.0), &color_text());
             title.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("home.shelf.{index}"))));
             let toggle = ActionButton::new(self.mtm, ButtonStyle::Text);
@@ -412,15 +465,15 @@ impl HomeView {
                 .songs()
                 .iter()
                 .enumerate()
-                .map(|(i, entry)| self.make_item(entry, i))
+                .map(|(i, entry)| self.make_item(shape, entry, i))
                 .collect();
             sections.push(Section { title, toggle, items });
         }
         *self.sections.borrow_mut() = sections;
     }
 
-    fn make_item(&self, entry: &ShelfSong, index: usize) -> Retained<HomeItemView> {
-        let item = HomeItemView::new(self.mtm);
+    fn make_item(&self, shape: ItemShape, entry: &ShelfSong, index: usize) -> Retained<HomeItemView> {
+        let item = HomeItemView::new(self.mtm, shape);
         item.set_song(entry, index, &self.art_cache);
 
         let send = self.send.clone();

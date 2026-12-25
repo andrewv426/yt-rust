@@ -1,0 +1,318 @@
+{
+ "contents": {
+  "singleColumnWatchNextResults": {
+   "playlist": {
+    "playlist": {
+     "title": "Mix",
+     "playlistId": "RDMM",
+     "contents": [
+      {
+       "playlistPanelVideoRenderer": {
+        "title": {
+         "runs": [
+          {
+           "text": "UWAIE - KAPO (Video Oficial)"
+          }
+         ]
+        },
+        "longBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        },
+        "thumbnail": {
+         "thumbnails": [
+          {
+           "url": "https://i.ytimg.com/vi/spbagny8OjM/hqdefault.jpg",
+           "width": 480,
+           "height": 360
+          }
+         ]
+        },
+        "lengthText": {
+         "runs": [
+          {
+           "text": "2:52"
+          }
+         ]
+        },
+        "selected": false,
+        "videoId": "spbagny8OjM",
+        "shortBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        }
+       }
+      },
+      {
+       "playlistPanelVideoRenderer": {
+        "title": {
+         "runs": [
+          {
+           "text": "PLAYA FRÍA - KAPO (Video Oficial)"
+          }
+         ]
+        },
+        "longBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        },
+        "thumbnail": {
+         "thumbnails": [
+          {
+           "url": "https://i.ytimg.com/vi/FUD1_oDIK4w/hqdefault.jpg",
+           "width": 480,
+           "height": 360
+          }
+         ]
+        },
+        "lengthText": {
+         "runs": [
+          {
+           "text": "2:50"
+          }
+         ]
+        },
+        "selected": false,
+        "videoId": "FUD1_oDIK4w",
+        "shortBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        }
+       }
+      },
+      {
+       "playlistPanelVideoWrapperRenderer": {
+        "primaryRenderer": {
+         "playlistPanelVideoRenderer": {
+          "title": {
+           "runs": [
+            {
+             "text": "NO CRY - KAPO (Visualizer)"
+            }
+           ]
+          },
+          "longBylineText": {
+           "runs": [
+            {
+             "text": "Kapo"
+            }
+           ]
+          },
+          "thumbnail": {
+           "thumbnails": [
+            {
+             "url": "https://i.ytimg.com/vi/rcW-QwI7nAc/hqdefault.jpg",
+             "width": 480,
+             "height": 360
+            }
+           ]
+          },
+          "lengthText": {
+           "runs": [
+            {
+             "text": "2:51"
+            }
+           ]
+          },
+          "selected": false,
+          "videoId": "rcW-QwI7nAc",
+          "shortBylineText": {
+           "runs": [
+            {
+             "text": "Kapo"
+            }
+           ]
+          }
+         }
+        },
+        "counterpart": [
+         {
+          "counterpartRenderer": {
+           "title": {
+            "simpleText": "Video counterpart"
+           },
+           "longBylineText": {
+            "runs": [
+             {
+              "text": "Kapo"
+             }
+            ]
+           },
+           "thumbnail": {
+            "thumbnails": [
+             {
+              "url": "https://i.ytimg.com/vi/rcW-QwI7nAc/hqdefault.jpg",
+              "width": 480,
+              "height": 360
+             }
+            ]
+           },
+           "lengthText": {
+            "runs": [
+             {
+              "text": "2:51"
+             }
+            ]
+           },
+           "selected": false,
+           "videoId": "counterpart0",
+           "shortBylineText": {
+            "runs": [
+             {
+              "text": "Kapo"
+             }
+            ]
+           }
+          },
+          "segmentMap": {}
+         }
+        ]
+       }
+      },
+      {
+       "playlistPanelVideoRenderer": {
+        "title": {
+         "runs": [
+          {
+           "text": "OHNANA - KAPO (Video Oficial)"
+          }
+         ]
+        },
+        "longBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        },
+        "thumbnail": {
+         "thumbnails": [
+          {
+           "url": "https://i.ytimg.com/vi/lmDfmilZ4Xo/hqdefault.jpg",
+           "width": 480,
+           "height": 360
+          }
+         ]
+        },
+        "lengthText": {
+         "runs": [
+          {
+           "text": "2:37"
+          }
+         ]
+        },
+        "selected": false,
+        "videoId": "lmDfmilZ4Xo",
+        "shortBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        }
+       }
+      },
+      {
+       "playlistPanelVideoRenderer": {
+        "title": {
+         "runs": [
+          {
+           "text": "KORAZONG - KAPO  (Video Oficial)"
+          }
+         ]
+        },
+        "longBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        },
+        "thumbnail": {
+         "thumbnails": [
+          {
+           "url": "https://i.ytimg.com/vi/h8Vvhba2vJ0/hqdefault.jpg",
+           "width": 480,
+           "height": 360
+          }
+         ]
+        },
+        "lengthText": {
+         "runs": [
+          {
+           "text": "2:55"
+          }
+         ]
+        },
+        "selected": false,
+        "videoId": "h8Vvhba2vJ0",
+        "shortBylineText": {
+         "runs": [
+          {
+           "text": "Kapo"
+          }
+         ]
+        }
+       }
+      },
+      {
+       "playlistPanelVideoRenderer": {
+        "title": {
+         "runs": [
+          {
+           "text": "Nanpa Básico, Beéle - Hasta Aquí Llegué (Official Video)"
+          }
+         ]
+        },
+        "longBylineText": {
+         "runs": [
+          {
+           "text": "Nanpa Basico Oficial"
+          }
+         ]
+        },
+        "thumbnail": {
+         "thumbnails": [
+          {
+           "url": "https://i.ytimg.com/vi/kt1Edu0dbvY/hqdefault.jpg",
+           "width": 480,
+           "height": 360
+          }
+         ]
+        },
+        "lengthText": {
+         "runs": [
+          {
+           "text": "3:12"
+          }
+         ]
+        },
+        "selected": false,
+        "videoId": "kt1Edu0dbvY",
+        "shortBylineText": {
+         "runs": [
+          {
+           "text": "Nanpa Basico Oficial"
+          }
+         ]
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}

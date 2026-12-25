@@ -12,6 +12,7 @@ const SEARCH_FIRST_PAGE_JSON: &str = include_str!("../../../fixtures/search/firs
 const SEARCH_CONTINUATION_JSON: &str = include_str!("../../../fixtures/search/continuation.json");
 const SEARCH_EMPTY_JSON: &str = include_str!("../../../fixtures/search/empty.json");
 const EXPLORE_JSON: &str = include_str!("../../../fixtures/explore/explore.json");
+const MY_MIX_JSON: &str = include_str!("../../../fixtures/mix/my_mix.json");
 
 struct FixtureStore {
     error_once_failed: bool,
@@ -256,6 +257,11 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
         Effect::FetchHome { generation } => Some(vec![Message::HomeLoaded {
             generation: *generation,
             feed: crate::explore::parse_explore(EXPLORE_JSON).expect("explore fixture parses"),
+        }]),
+
+        Effect::FetchForYou { generation } => Some(vec![Message::ForYouLoaded {
+            generation: *generation,
+            songs: crate::my_mix::parse_mix(MY_MIX_JSON).expect("mix fixture parses"),
         }]),
 
         Effect::StartBrowserSignIn { .. } if super::oauth_browser_test() => None,
