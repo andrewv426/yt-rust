@@ -3,9 +3,11 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::model::{Page, Song, VideoId};
+use crate::model::{HomeFeed, Page, Song, VideoId};
 
 const INNERTUBE_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+const INNERTUBE_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const EXPLORE_BROWSE_ID: &str = "FEmusic_explore";
 const SONGS_FILTER_PARAMS: &str = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D";
 const CLIENT_NAME: &str = "WEB_REMIX";
 const CLIENT_VERSION: &str = "1.20241201.01.00";
@@ -33,6 +35,7 @@ pub enum SearchError {
 pub struct SongSearchClient {
     http: reqwest::Client,
     endpoint: String,
+    browse_endpoint: String,
 }
 
 impl SongSearchClient {
@@ -48,7 +51,13 @@ impl SongSearchClient {
         Ok(Self {
             http,
             endpoint: endpoint.into(),
+            browse_endpoint: INNERTUBE_BROWSE_URL.to_owned(),
         })
+    }
+
+    pub fn with_browse_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.browse_endpoint = endpoint.into();
+        self
     }
 
     pub async fn search_songs(&self, query: &str) -> Result<Page<Song>, SearchError> {
@@ -65,7 +74,7 @@ impl SongSearchClient {
             query: trimmed,
             params: SONGS_FILTER_PARAMS,
         };
-        let body = self.post_json(&payload).await?;
+        let body = self.post_json(&self.endpoint, &payload).await?;
         parse_first_page(&body)
     }
 
@@ -79,14 +88,23 @@ impl SongSearchClient {
             context: InnertubeContext::web_remix(),
             continuation: trimmed,
         };
-        let body = self.post_json(&payload).await?;
+        let body = self.post_json(&self.endpoint, &payload).await?;
         parse_continuation_page(&body)
     }
 
-    async fn post_json<T: Serialize>(&self, payload: &T) -> Result<String, SearchError> {
+    pub async fn explore(&self) -> Result<HomeFeed, SearchError> {
+        let payload = BrowseRequest {
+            context: InnertubeContext::web_remix(),
+            browse_id: EXPLORE_BROWSE_ID,
+        };
+        let body = self.post_json(&self.browse_endpoint, &payload).await?;
+        crate::explore::parse_explore(&body)
+    }
+
+    async fn post_json<T: Serialize>(&self, url: &str, payload: &T) -> Result<String, SearchError> {
         let response = self
             .http
-            .post(&self.endpoint)
+            .post(url)
             .header(reqwest::header::ORIGIN, ORIGIN)
             .header(reqwest::header::REFERER, REFERER)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -202,6 +220,13 @@ struct ContinuationRequest<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseRequest<'a> {
+    context: InnertubeContext<'a>,
+    browse_id: &'a str,
+}
+
+#[derive(Serialize)]
 struct InnertubeContext<'a> {
     client: InnertubeClient<'a>,
 }
@@ -228,7 +253,7 @@ struct InnertubeClient<'a> {
     gl: &'a str,
 }
 
-fn reject_top_level_error(root: &Value) -> Result<(), SearchError> {
+pub(crate) fn reject_top_level_error(root: &Value) -> Result<(), SearchError> {
     if !root.is_object() {
         return Err(SearchError::IncompatibleResponse(
             "response root is not a JSON object".to_string(),
@@ -411,7 +436,7 @@ fn parse_song_item(renderer: &Value, index: usize) -> Result<Song, SearchError> 
     })
 }
 
-fn extract_video_id(renderer: &Value) -> Option<String> {
+pub(crate) fn extract_video_id(renderer: &Value) -> Option<String> {
     let from_playlist_item = renderer
         .get("playlistItemData")
         .and_then(|p| p.get("videoId"))
@@ -475,7 +500,7 @@ fn extract_fixed_column_duration(renderer: &Value) -> Option<u64> {
     None
 }
 
-fn extract_plain_text(text_obj: &Value) -> String {
+pub(crate) fn extract_plain_text(text_obj: &Value) -> String {
     if let Some(runs) = text_obj.get("runs").and_then(Value::as_array) {
         let mut combined = String::new();
         for run in runs {
@@ -1128,6 +1153,35 @@ mod tests {
 
         let token_err = client.more_songs("  ").await.expect_err("blank token");
         assert_eq!(token_err, SearchError::InvalidContinuationToken);
+    }
+
+    #[tokio::test]
+    async fn client_sends_signed_out_explore_browse_request() {
+        const EXPLORE_FIXTURE: &str = include_str!("../fixtures/explore/explore.json");
+        let (endpoint, handle) = serve_once("200 OK", EXPLORE_FIXTURE).await;
+        let client = SongSearchClient::with_endpoint("http://127.0.0.1:9/unused")
+            .expect("client")
+            .with_browse_endpoint(endpoint);
+        let feed = client.explore().await.expect("explore");
+        assert_eq!(feed.shelves.len(), 1);
+
+        let raw_req = handle.await.expect("server join");
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(!lower_req.contains("\ncookie:"));
+        assert!(!lower_req.contains("\nauthorization:"));
+        assert!(raw_req.contains(r#""browseId":"FEmusic_explore""#));
+        assert!(raw_req.contains(r#""clientName":"WEB_REMIX""#));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check against public music.youtube.com"]
+    async fn live_signed_out_explore() {
+        let feed = SongSearchClient::new()
+            .expect("client")
+            .explore()
+            .await
+            .expect("live explore should parse");
+        assert!(feed.shelves.iter().any(|shelf| !shelf.songs().is_empty()));
     }
 
     #[tokio::test]

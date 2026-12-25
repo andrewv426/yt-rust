@@ -25,3 +25,33 @@ pub struct Page<T> {
     pub items: Vec<T>,
     pub next_page_token: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfSong {
+    pub song: Song,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeShelf {
+    Ranked { title: String, songs: Vec<ShelfSong> },
+}
+
+impl HomeShelf {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Ranked { title, .. } => title,
+        }
+    }
+
+    pub fn songs(&self) -> &[ShelfSong] {
+        match self {
+            Self::Ranked { songs, .. } => songs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeFeed {
+    pub shelves: Vec<HomeShelf>,
+}

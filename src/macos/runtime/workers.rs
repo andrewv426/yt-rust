@@ -6,8 +6,9 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::app::{
-    self, AccountGeneration, CreatePlaylistError, Message, MutationId, PlaylistLoadError,
-    PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind, SearchGeneration,
+    self, AccountGeneration, CreatePlaylistError, HomeGeneration, Message, MutationId,
+    PlaylistLoadError, PlaylistMutationError, PlaylistViewGeneration, SearchErrorKind,
+    SearchGeneration,
 };
 use crate::auth::{AuthError, OAuthClientConfig, Session};
 use crate::control::{self, AddError, AddFn};
@@ -221,6 +222,21 @@ impl WorkerPool {
         });
 
         self.replace_search_task(handle.abort_handle());
+    }
+
+    pub fn fetch_home(&self, generation: HomeGeneration) {
+        let client = self.search_client.clone();
+        let dispatch = Arc::clone(&self.dispatch);
+        self.rt.spawn(async move {
+            let msg = match client.explore().await {
+                Ok(feed) => Message::HomeLoaded { generation, feed },
+                Err(err) => Message::HomeFailed {
+                    generation,
+                    kind: map_search_error(&err),
+                },
+            };
+            dispatch(RuntimeEvent::AppMessage(msg));
+        });
     }
 
     pub fn start_browser_sign_in(&self, generation: AccountGeneration) {

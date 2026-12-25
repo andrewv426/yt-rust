@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::model::{EntryId, Page, PlaylistId, PlaylistItemId, Song, VideoId};
+use crate::model::{EntryId, HomeFeed, Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::queue::{AdvanceCause, Queue, QueueEntry, RepeatMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,8 +18,12 @@ pub struct LoadGeneration(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MutationId(pub u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HomeGeneration(pub u64);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarSelection {
+    Home,
     Search,
     Playlist(PlaylistId),
 }
@@ -53,6 +57,14 @@ pub enum SearchState {
         query: String,
         kind: SearchErrorKind,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeState {
+    Idle,
+    Loading,
+    Loaded(HomeFeed),
+    Error(SearchErrorKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +313,21 @@ pub enum Message {
     RetrySearchContinuation,
     Reload,
 
+    // Home
+    LoadHome,
+    HomeLoaded {
+        generation: HomeGeneration,
+        feed: HomeFeed,
+    },
+    HomeFailed {
+        generation: HomeGeneration,
+        kind: SearchErrorKind,
+    },
+    SetHomeShelfExpanded {
+        index: usize,
+        expanded: bool,
+    },
+
     // Search worker replies
     SearchFirstPageLoaded {
         generation: SearchGeneration,
@@ -487,6 +514,11 @@ pub enum Effect {
         token: String,
     },
 
+    // Home
+    FetchHome {
+        generation: HomeGeneration,
+    },
+
     // Account & playlists
     StartBrowserSignIn {
         generation: AccountGeneration,
@@ -560,6 +592,9 @@ pub struct App {
     pub search_input: String,
     pub search: SearchState,
     pub search_gen: SearchGeneration,
+    pub home: HomeState,
+    pub home_gen: HomeGeneration,
+    pub home_expanded: HashSet<usize>,
     pub account: AccountState,
     pub account_gen: AccountGeneration,
     pub playlist_view_gen: PlaylistViewGeneration,
@@ -586,10 +621,13 @@ impl App {
     pub fn new(write_enabled: bool) -> Self {
         Self {
             write_enabled,
-            sidebar_selection: SidebarSelection::Search,
+            sidebar_selection: SidebarSelection::Home,
             search_input: String::new(),
             search: SearchState::Idle,
             search_gen: SearchGeneration(0),
+            home: HomeState::Idle,
+            home_gen: HomeGeneration(0),
+            home_expanded: HashSet::new(),
             account: AccountState::SignedOut,
             account_gen: AccountGeneration(0),
             playlist_view_gen: PlaylistViewGeneration(0),
@@ -661,6 +699,7 @@ impl App {
 
     pub fn window_title_and_subtitle(&self) -> (String, Option<String>) {
         match &self.sidebar_selection {
+            SidebarSelection::Home => ("Home".to_string(), None),
             SidebarSelection::Search => match &self.search {
                 SearchState::Idle => ("Search".to_string(), None),
                 SearchState::Loading { query }
@@ -699,6 +738,13 @@ impl App {
         let mut effects = Vec::new();
         match message {
             Message::SelectSidebar(selection) => {
+                // before the first search the search view has nothing to show, so Home stands in
+                let selection = match selection {
+                    SidebarSelection::Search if matches!(self.search, SearchState::Idle) => {
+                        SidebarSelection::Home
+                    }
+                    other => other,
+                };
                 if self.sidebar_selection == selection {
                     return effects;
                 }
@@ -708,6 +754,11 @@ impl App {
                 } else {
                     self.playlist_view_gen.0 += 1;
                     self.playlist_content = None;
+                    if self.sidebar_selection == SidebarSelection::Home
+                        && matches!(self.home, HomeState::Idle | HomeState::Error(_))
+                    {
+                        self.start_home_load(&mut effects);
+                    }
                 }
             }
 
@@ -745,6 +796,7 @@ impl App {
             }
 
             Message::Reload => match self.sidebar_selection.clone() {
+                SidebarSelection::Home => self.start_home_load(&mut effects),
                 SidebarSelection::Search => {
                     let query = match &self.search {
                         SearchState::Loading { query }
@@ -762,6 +814,34 @@ impl App {
                     }
                 }
             },
+
+            Message::LoadHome => self.start_home_load(&mut effects),
+
+            Message::HomeLoaded { generation, feed } => {
+                if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
+                    self.home_expanded.clear();
+                    self.home = HomeState::Loaded(feed);
+                }
+            }
+
+            Message::HomeFailed { generation, kind } => {
+                if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
+                    self.home = HomeState::Error(kind);
+                    let title = match kind {
+                        SearchErrorKind::Network => "Can’t reach YouTube Music",
+                        SearchErrorKind::UnreadableResponse => "Home isn’t working right now",
+                    };
+                    effects.push(Effect::Announce(title.to_string()));
+                }
+            }
+
+            Message::SetHomeShelfExpanded { index, expanded } => {
+                if expanded {
+                    self.home_expanded.insert(index);
+                } else {
+                    self.home_expanded.remove(&index);
+                }
+            }
 
             Message::RequestSearchContinuation | Message::RetrySearchContinuation => {
                 let is_retry = matches!(message, Message::RetrySearchContinuation);
@@ -1484,6 +1564,7 @@ impl App {
             Message::PlayFromRow(row) => {
                 self.playlist_playback = None;
                 let (songs, start) = match &self.sidebar_selection {
+                    SidebarSelection::Home => return effects,
                     SidebarSelection::Search => {
                         let SearchState::Loaded { results, .. } = &self.search else {
                             return effects;
@@ -1831,6 +1912,14 @@ impl App {
         });
     }
 
+    fn start_home_load(&mut self, effects: &mut Vec<Effect>) {
+        self.home_gen.0 += 1;
+        self.home = HomeState::Loading;
+        effects.push(Effect::FetchHome {
+            generation: self.home_gen,
+        });
+    }
+
     fn start_search(&mut self, query: String, effects: &mut Vec<Effect>) {
         self.search_gen.0 += 1;
         self.search = SearchState::Loading {
@@ -1884,7 +1973,9 @@ impl App {
         self.playlist_playback = None;
         self.account_gen.0 += 1;
         self.playlist_view_gen.0 += 1;
-        self.sidebar_selection = SidebarSelection::Search;
+        if matches!(self.sidebar_selection, SidebarSelection::Playlist(_)) {
+            self.sidebar_selection = SidebarSelection::Home;
+        }
         self.playlist_content = None;
         self.new_playlist_sheet = None;
         self.playlist_queues.clear();
@@ -2128,6 +2219,101 @@ mod tests {
     }
 
     #[test]
+    fn home_load_drops_stale_replies_and_resets_expanded_shelves() {
+        let mut app = App::new(true);
+        assert_eq!(
+            app.update(Message::LoadHome),
+            vec![Effect::FetchHome { generation: HomeGeneration(1) }]
+        );
+        assert_eq!(app.home, HomeState::Loading);
+
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Old") });
+        assert_eq!(app.home, HomeState::Loading);
+
+        app.update(Message::HomeLoaded { generation: HomeGeneration(2), feed: home_feed("Trending") });
+        assert_eq!(app.home, HomeState::Loaded(home_feed("Trending")));
+
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: true });
+        assert!(app.home_expanded.contains(&0));
+        app.update(Message::SetHomeShelfExpanded { index: 0, expanded: false });
+        assert!(app.home_expanded.is_empty());
+
+        app.update(Message::SetHomeShelfExpanded { index: 1, expanded: true });
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(3), feed: home_feed("Trending") });
+        assert!(app.home_expanded.is_empty());
+    }
+
+    #[test]
+    fn home_failure_sets_error_once_and_ignores_late_replies() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        let effects = app.update(Message::HomeFailed {
+            generation: HomeGeneration(1),
+            kind: SearchErrorKind::Network,
+        });
+        assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
+        assert_eq!(effects, vec![Effect::Announce("Can’t reach YouTube Music".into())]);
+
+        let late = app.update(Message::HomeFailed {
+            generation: HomeGeneration(1),
+            kind: SearchErrorKind::UnreadableResponse,
+        });
+        assert!(late.is_empty());
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Late") });
+        assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
+    }
+
+    #[test]
+    fn launch_opens_home_and_an_idle_search_resolves_to_home() {
+        let mut app = App::new(true);
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
+        assert_eq!(app.window_title_and_subtitle(), ("Home".to_string(), None));
+
+        assert!(app.update(Message::SelectSidebar(SidebarSelection::Search)).is_empty());
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
+
+        app.update(Message::SubmitSearch("daft punk".into()));
+        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+        assert_eq!(
+            app.update(Message::SelectSidebar(SidebarSelection::Home)),
+            vec![Effect::FetchHome { generation: HomeGeneration(1) }]
+        );
+        app.update(Message::SelectSidebar(SidebarSelection::Search));
+        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+    }
+
+    #[test]
+    fn home_reloads_and_refetches_after_an_error_when_selected_again() {
+        let mut app = App::new(true);
+        app.update(Message::LoadHome);
+        app.update(Message::HomeLoaded { generation: HomeGeneration(1), feed: home_feed("Trending") });
+        assert_eq!(
+            app.update(Message::Reload),
+            vec![Effect::FetchHome { generation: HomeGeneration(2) }]
+        );
+        app.update(Message::HomeFailed {
+            generation: HomeGeneration(2),
+            kind: SearchErrorKind::Network,
+        });
+        app.update(Message::SubmitSearch("daft punk".into()));
+        assert_eq!(
+            app.update(Message::SelectSidebar(SidebarSelection::Home)),
+            vec![Effect::FetchHome { generation: HomeGeneration(3) }]
+        );
+    }
+
+    fn home_feed(title: &str) -> HomeFeed {
+        HomeFeed {
+            shelves: vec![crate::model::HomeShelf::Ranked {
+                title: title.to_string(),
+                songs: vec![crate::model::ShelfSong { song: song("a", "A"), detail: None }],
+            }],
+        }
+    }
+
+    #[test]
     fn stream_label_tracks_the_current_load_only() {
         let mut app = App::new(true);
         app.update(Message::PlayNow(vec![song("one", "First"), song("two", "Second")]));
@@ -2166,6 +2352,7 @@ mod tests {
     #[test]
     fn play_from_search_row_queues_all_results_and_starts_at_the_row() {
         let mut app = App::default();
+        app.update(Message::SubmitSearch("q".into()));
         app.search = SearchState::Loaded {
             query: "q".into(),
             results: vec![song("v1", "One"), song("v2", "Two"), song("v3", "Three")],
@@ -2534,11 +2721,11 @@ mod tests {
         )));
         let view_gen = app.playlist_view_gen;
 
-        // Disconnect invalidates account_gen, switches to Search, and preserves queue.
+        // Disconnect invalidates account_gen, leaves the playlist for Home, and preserves queue.
         let disc_eff = app.update(Message::Disconnect);
         assert_eq!(disc_eff, vec![Effect::RevokeAndClearAccount]);
         assert_eq!(app.account, AccountState::SignedOut);
-        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
         assert_eq!(app.queue.len(), 1);
 
         // Stale playlist load from gen1 is ignored.
@@ -2760,7 +2947,7 @@ mod tests {
         app.update(Message::AuthExpired {
             generation: account_gen,
         });
-        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
         assert!(app.playlist_content.is_none());
         assert_eq!(app.account, AccountState::ReconnectRequired);
         assert!(matches!(

@@ -2091,7 +2091,7 @@ mod tests {
             playlist: sample_playlist("PL_ROAD", "Road Trip", true),
         });
         assert!(app.new_playlist_sheet.is_none());
-        assert_eq!(app.sidebar_selection, SidebarSelection::Search);
+        assert_eq!(app.sidebar_selection, SidebarSelection::Home);
         let add_mutation_id = add_eff
             .iter()
             .find_map(|e| match e {
