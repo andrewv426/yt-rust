@@ -4,8 +4,9 @@ pub mod highlight;
 pub mod home;
 pub mod library;
 pub mod main_panel;
-pub mod now_playing;
 pub mod player_bar;
+pub mod queue_column;
+pub mod room;
 pub mod sheets;
 pub mod suggestions;
 pub mod theme;
@@ -44,8 +45,9 @@ use art::ArtCache;
 use crate::macos::now_playing_center::NowPlayingCenter;
 use library::LibraryPanel;
 use main_panel::{ContinuationHookState, MainPanel};
-use now_playing::NowPlayingPanel;
 use player_bar::PlayerBar;
+use queue_column::{QUEUE_COL_W, QueueColumn};
+use room::RoomPanel;
 use sheets::{AddToPlaylistPopover, LocalModalState, MainPanelModalHost, RemoveConfirmState};
 use suggestions::SuggestionsOverlay;
 use theme::{SurfaceView, color_base, color_divider};
@@ -63,10 +65,6 @@ const RAIL_LIB_W: f64 = 76.0;
 
 const MIN_MAIN_W: f64 = 360.0;
 
-const DEFAULT_PLAYER_W: f64 = 420.0;
-const MIN_PLAYER_W: f64 = 392.0;
-const MAX_PLAYER_W: f64 = 560.0;
-
 const PLAYER_BAR_H: f64 = 64.0;
 const DIVIDER_W: f64 = 1.0;
 const DIVIDER_DRAG_W: f64 = 8.0;
@@ -75,10 +73,9 @@ pub(crate) fn compute_split_widths(
     split_w: f64,
     library_collapsed: bool,
     library_width: f64,
-    player_visible: bool,
-    player_width: f64,
+    queue_open: bool,
 ) -> (f64, f64, f64, bool) {
-    let dividers = if player_visible {
+    let dividers = if queue_open {
         DIVIDER_W * 2.0
     } else {
         DIVIDER_W
@@ -91,41 +88,23 @@ pub(crate) fn compute_split_widths(
     } else {
         library_width.clamp(MIN_LIB_W, MAX_LIB_W)
     };
-    let mut pw = if player_visible {
-        player_width.clamp(MIN_PLAYER_W, MAX_PLAYER_W)
-    } else {
-        0.0
-    };
+    let qw = if queue_open { QUEUE_COL_W } else { 0.0 };
 
-    if avail - lw - pw < MIN_MAIN_W {
-        if !rail {
-            rail = true;
-            lw = RAIL_LIB_W;
-        }
-        if player_visible && avail - lw - pw < MIN_MAIN_W {
-            pw = (avail - lw - MIN_MAIN_W).max(MIN_PLAYER_W);
-        }
+    if avail - lw - qw < MIN_MAIN_W && !rail {
+        rail = true;
+        lw = RAIL_LIB_W;
     }
-    let mw = (avail - lw - pw).max(0.0);
-    (lw, mw, pw, rail)
+    let mw = (avail - lw - qw).max(0.0);
+    (lw, mw, qw, rail)
 }
 
 fn constrain_split_min(split_view: &NSSplitView, proposed: f64, divider_index: isize) -> f64 {
     let total_w = split_view.bounds().size.width;
     let subs = split_view.subviews();
-    let player_vis = subs.count() >= 3 && !subs.objectAtIndex(2).isHidden();
+    let queue_vis = subs.count() >= 3 && !subs.objectAtIndex(2).isHidden();
     match divider_index {
         0 => proposed.max(RAIL_LIB_W),
-        1 if player_vis => {
-            let lib_w = if subs.count() >= 1 {
-                subs.objectAtIndex(0).frame().size.width
-            } else {
-                RAIL_LIB_W
-            };
-            let min_for_main = lib_w + DIVIDER_W + MIN_MAIN_W;
-            let min_for_max_player = total_w - DIVIDER_W - MAX_PLAYER_W;
-            proposed.max(min_for_main.max(min_for_max_player))
-        }
+        1 if queue_vis => (total_w - DIVIDER_W - QUEUE_COL_W).max(0.0),
         _ => proposed,
     }
 }
@@ -133,21 +112,18 @@ fn constrain_split_min(split_view: &NSSplitView, proposed: f64, divider_index: i
 fn constrain_split_max(split_view: &NSSplitView, proposed: f64, divider_index: isize) -> f64 {
     let total_w = split_view.bounds().size.width;
     let subs = split_view.subviews();
-    let player_vis = subs.count() >= 3 && !subs.objectAtIndex(2).isHidden();
+    let queue_vis = subs.count() >= 3 && !subs.objectAtIndex(2).isHidden();
     match divider_index {
         0 => {
-            let player_reserve = if player_vis {
-                DIVIDER_W + subs.objectAtIndex(2).frame().size.width
+            let queue_reserve = if queue_vis {
+                DIVIDER_W + QUEUE_COL_W
             } else {
                 0.0
             };
-            let max_by_main = total_w - player_reserve - DIVIDER_W - MIN_MAIN_W;
+            let max_by_main = total_w - queue_reserve - DIVIDER_W - MIN_MAIN_W;
             proposed.min(MAX_LIB_W.min(max_by_main).max(RAIL_LIB_W))
         }
-        1 if player_vis => {
-            let max_for_min_player = total_w - DIVIDER_W - MIN_PLAYER_W;
-            proposed.min(max_for_min_player)
-        }
+        1 if queue_vis => (total_w - DIVIDER_W - QUEUE_COL_W).max(0.0),
         _ => proposed,
     }
 }
@@ -171,7 +147,6 @@ fn progress_changed(
 
 const PREF_LIB_WIDTH: &str = "yt-rust.sidebarWidth";
 const PREF_LIB_COLLAPSED: &str = "yt-rust.libraryCollapsed";
-const PREF_PLAYER_WIDTH: &str = "yt-rust.playerWidth";
 
 fn sanitize_library_width(saved: f64) -> f64 {
     if (MIN_LIB_W..=MAX_LIB_W).contains(&saved) {
@@ -228,9 +203,9 @@ fn position_traffic_lights(window: &NSWindow, rail: bool) {
 struct LayoutPreferences {
     library_width: f64,
     library_collapsed: bool,
-    player_width: f64,
     effective_rail: bool,
-    player_visible: bool,
+    queue_open: bool,
+    room_open: bool,
     is_programmatic_layout: bool,
 }
 
@@ -238,18 +213,13 @@ impl LayoutPreferences {
     fn load() -> Self {
         let defaults = NSUserDefaults::standardUserDefaults();
         let lw = defaults.doubleForKey(ns_string!(PREF_LIB_WIDTH));
-        let pw = defaults.doubleForKey(ns_string!(PREF_PLAYER_WIDTH));
         let collapsed = defaults.boolForKey(ns_string!(PREF_LIB_COLLAPSED));
         Self {
             library_width: sanitize_library_width(lw),
             library_collapsed: collapsed,
-            player_width: if (MIN_PLAYER_W..=MAX_PLAYER_W).contains(&pw) {
-                pw
-            } else {
-                DEFAULT_PLAYER_W
-            },
             effective_rail: collapsed,
-            player_visible: false,
+            queue_open: false,
+            room_open: false,
             is_programmatic_layout: false,
         }
     }
@@ -258,7 +228,6 @@ impl LayoutPreferences {
         let defaults = NSUserDefaults::standardUserDefaults();
         defaults.setDouble_forKey(self.library_width, ns_string!(PREF_LIB_WIDTH));
         defaults.setBool_forKey(self.library_collapsed, ns_string!(PREF_LIB_COLLAPSED));
-        defaults.setDouble_forKey(self.player_width, ns_string!(PREF_PLAYER_WIDTH));
     }
 }
 
@@ -307,6 +276,7 @@ impl AppSplitView {
 
 pub struct MainWindowIvars {
     on_layout: RefCell<Option<Box<dyn Fn()>>>,
+    on_escape: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 define_class!(
@@ -323,6 +293,13 @@ define_class!(
                 cb();
             }
             ok
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&NSObject>) {
+            if let Some(cb) = self.ivars().on_escape.borrow().as_ref() {
+                cb();
+            }
         }
     }
 );
@@ -457,8 +434,12 @@ define_class!(
             _split_view: &NSSplitView,
             proposed_effective_rect: NSRect,
             drawn_rect: NSRect,
-            _divider_index: isize,
+            divider_index: isize,
         ) -> NSRect {
+            // queue column is fixed width so its divider is not draggable
+            if divider_index == 1 {
+                return NSRect::ZERO;
+            }
             let pad = (DIVIDER_DRAG_W - drawn_rect.size.width).max(0.0) * 0.5;
             let want_x = drawn_rect.origin.x - pad;
             let want_max = drawn_rect.origin.x + drawn_rect.size.width + pad;
@@ -535,9 +516,14 @@ define_class!(
             }
         }
 
-        #[unsafe(method(menuTogglePlayer:))]
-        fn menu_toggle_player(&self, _sender: Option<&NSObject>) {
-            (self.ivars().send)(Message::TogglePlayerColumn);
+        #[unsafe(method(menuToggleQueue:))]
+        fn menu_toggle_queue(&self, _sender: Option<&NSObject>) {
+            (self.ivars().send)(Message::ToggleQueue);
+        }
+
+        #[unsafe(method(menuToggleRoom:))]
+        fn menu_toggle_room(&self, _sender: Option<&NSObject>) {
+            (self.ivars().send)(Message::ToggleRoom);
         }
 
         #[unsafe(method(menuHome:))]
@@ -682,7 +668,9 @@ struct AppSnapshotForUi {
     shuffle: bool,
     repeat: RepeatMode,
     playing: bool,
-    player_visible: bool,
+    queue_open: bool,
+    room_open: bool,
+    can_open_room: bool,
     writable_playlists: Vec<(PlaylistId, String)>,
     pending_playlists: HashMap<PlaylistId, (String, bool)>, // title, was_removing
     last_account_gen: u64,
@@ -692,7 +680,8 @@ struct MenuHandles {
     connect_item: Retained<NSMenuItem>,
     new_playlist_item: Retained<NSMenuItem>,
     toggle_lib_item: Retained<NSMenuItem>,
-    toggle_player_item: Retained<NSMenuItem>,
+    toggle_queue_item: Retained<NSMenuItem>,
+    toggle_room_item: Retained<NSMenuItem>,
     add_to_playlist_item: Retained<NSMenuItem>,
     #[allow(dead_code)]
     add_to_playlist_submenu: Retained<NSMenu>,
@@ -713,7 +702,8 @@ pub struct Ui {
     topbar: Rc<TopBar>,
     library: Rc<LibraryPanel>,
     main_panel: Rc<MainPanel>,
-    now_playing: Rc<NowPlayingPanel>,
+    queue_column: Rc<QueueColumn>,
+    room: Rc<RoomPanel>,
     player_bar: Rc<PlayerBar>,
     now_playing_center: NowPlayingCenter,
     modal_host: Rc<MainPanelModalHost>,
@@ -726,6 +716,7 @@ pub struct Ui {
     remove_modal: Rc<RefCell<Option<RemoveConfirmState>>>,
     local_modal: Rc<RefCell<LocalModalState>>,
     snapshot: Rc<RefCell<AppSnapshotForUi>>,
+    room_return_focus: RefCell<Option<Weak<NSResponder>>>,
     last_progress: Cell<Option<(u64, Option<f64>)>>,
     menus: MenuHandles,
 }
@@ -752,6 +743,7 @@ impl Ui {
         );
         let alloc = MainWindow::alloc(mtm).set_ivars(MainWindowIvars {
             on_layout: RefCell::new(None),
+            on_escape: RefCell::new(None),
         });
         let window: Retained<MainWindow> = unsafe {
             msg_send![
@@ -829,10 +821,17 @@ impl Ui {
         let suggestions = Rc::new(SuggestionsOverlay::new(mtm, send.clone(), art_cache.clone()));
 
         let player_bar_holder: Rc<RefCell<Option<Rc<PlayerBar>>>> = Rc::new(RefCell::new(None));
+        let room_holder: Rc<RefCell<Option<Rc<RoomPanel>>>> = Rc::new(RefCell::new(None));
+        let snap_for_toast = snapshot.clone();
         let on_toast: Rc<dyn Fn(&str)> = {
             let holder = player_bar_holder.clone();
+            let r_holder = room_holder.clone();
             Rc::new(move |text: &str| {
-                if let Some(pb) = holder.borrow().as_ref() {
+                if snap_for_toast.borrow().room_open {
+                    if let Some(r) = r_holder.borrow().as_ref() {
+                        r.show_toast(text);
+                    }
+                } else if let Some(pb) = holder.borrow().as_ref() {
                     pb.show_toast(text);
                 }
                 announce_text(text);
@@ -953,15 +952,19 @@ impl Ui {
             });
         }
 
-        let now_playing = Rc::new(NowPlayingPanel::new(
+        let queue_column = Rc::new(QueueColumn::new(
+            mtm,
+            send.clone(),
+            art_cache.clone(),
+            Rc::new(|text: &str| announce_text(text)),
+        ));
+        let room = Rc::new(RoomPanel::new(
             mtm,
             send.clone(),
             art_cache.clone(),
             on_add_to_playlist.clone(),
-            on_toast.clone(),
         ));
-        now_playing.view.set_background(None);
-        now_playing.view.set_corner_radius(0.0);
+        *room_holder.borrow_mut() = Some(room.clone());
 
         let player_bar = Rc::new(PlayerBar::new(
             mtm,
@@ -1009,13 +1012,15 @@ impl Ui {
 
         split_view.addSubview(&library.view);
         split_view.addSubview(&main_col);
-        split_view.addSubview(&now_playing.view);
-        now_playing.view.setHidden(true);
+        split_view.addSubview(&queue_column.view);
+        queue_column.view.setHidden(true);
         let split_del: &ProtocolObject<dyn NSSplitViewDelegate> =
             ProtocolObject::from_ref(&*coordinator);
         split_view.setDelegate(Some(split_del));
 
         root_view.addSubview(&split_view);
+        root_view.addSubview(&room.view);
+        room.view.setHidden(true);
         root_view.addSubview(&player_bar.view);
         root_view.addSubview(&suggestions.view);
 
@@ -1031,7 +1036,8 @@ impl Ui {
             topbar,
             library,
             main_panel,
-            now_playing,
+            queue_column,
+            room,
             player_bar,
             now_playing_center,
             modal_host,
@@ -1043,6 +1049,7 @@ impl Ui {
             remove_modal,
             local_modal,
             snapshot,
+            room_return_focus: RefCell::new(None),
             last_progress: Cell::new(None),
             menus,
         };
@@ -1074,7 +1081,8 @@ impl Ui {
         let tb = self.topbar.clone();
         let lib = self.library.clone();
         let mp = self.main_panel.clone();
-        let np = self.now_playing.clone();
+        let qc = self.queue_column.clone();
+        let rm = self.room.clone();
         let pb = self.player_bar.clone();
         let mh = self.modal_host.clone();
         let sug = self.suggestions.clone();
@@ -1112,24 +1120,28 @@ impl Ui {
                     NSSize::new(split_w, split_h),
                 ));
 
-                let (lib_w, main_w, player_w, rail, p_vis) = {
+                let (lib_w, main_w, queue_w, rail, q_open, r_open) = {
                     let mut prefs = lp.borrow_mut();
                     prefs.is_programmatic_layout = true;
-                    let p_vis = prefs.player_visible;
-                    let (lw, mw, pw, rail) = compute_split_widths(
+                    let q_open = prefs.queue_open;
+                    let r_open = prefs.room_open;
+                    let (lw, mw, qw, rail) = compute_split_widths(
                         split_w,
                         prefs.library_collapsed,
                         prefs.library_width,
-                        p_vis,
-                        prefs.player_width,
+                        q_open,
                     );
                     prefs.effective_rail = rail;
-                    (lw, mw, pw, rail, p_vis)
+                    (lw, mw, qw, rail, q_open, r_open)
                 };
 
                 let prev_lib_w = lib.view.frame().size.width;
                 let prev_main_w = mc.frame().size.width;
-                let prev_player_hidden = np.view.isHidden();
+                let prev_queue_hidden = qc.view.isHidden();
+                // hide the sidebar and main column while the room covers them so nothing beneath takes clicks, focus, or VoiceOver
+                lib.view.setHidden(r_open);
+                mc.setHidden(r_open);
+
                 lib.set_rail_mode(rail);
                 lib.view.setFrame(NSRect::new(
                     NSPoint::ZERO,
@@ -1144,29 +1156,48 @@ impl Ui {
                     NSPoint::new(0.0, TOOLBAR_H),
                     NSSize::new(main_w, (split_h - TOOLBAR_H).max(0.0)),
                 ));
-                if p_vis {
-                    np.view.setHidden(false);
-                    np.view.setFrame(NSRect::new(
+                if q_open {
+                    qc.view.setHidden(false);
+                    qc.view.setFrame(NSRect::new(
                         NSPoint::new(lib_w + DIVIDER_W + main_w + DIVIDER_W, 0.0),
-                        NSSize::new(player_w, split_h),
+                        NSSize::new(queue_w, split_h),
                     ));
                 } else {
-                    np.view.setHidden(true);
+                    qc.view.setHidden(true);
                 }
                 if (prev_lib_w - lib_w).abs() > 0.5
                     || (prev_main_w - main_w).abs() > 0.5
-                    || prev_player_hidden == p_vis
+                    || prev_queue_hidden == q_open
                 {
                     sv.setNeedsDisplay(true);
                 }
 
-                lib.layout();
-                mp.layout();
-                if p_vis {
-                    np.layout();
+                if r_open {
+                    let room_w = if q_open {
+                        (split_w - queue_w - DIVIDER_W).max(0.0)
+                    } else {
+                        split_w
+                    };
+                    rm.view.setHidden(false);
+                    rm.view.set_right_hairline(q_open);
+                    rm.view.setFrame(NSRect::new(
+                        NSPoint::ZERO,
+                        NSSize::new(room_w, split_h),
+                    ));
+                    rm.layout();
+                } else {
+                    rm.view.setHidden(true);
                 }
-                mh.layout();
-                sug.layout_below(tb.search_box_view(), &root);
+
+                if !r_open {
+                    lib.layout();
+                    mp.layout();
+                    mh.layout();
+                    sug.layout_below(tb.search_box_view(), &root);
+                }
+                if q_open {
+                    qc.layout();
+                }
                 if let Some(win) = win_l.load() {
                     position_traffic_lights(&win, rail);
                 }
@@ -1292,13 +1323,16 @@ impl Ui {
             });
             let modal_b = self.modal_host.clone();
             let pop_b = self.popover.clone();
+            let snap_b = self.snapshot.clone();
             let sug_click = sug.clone();
             let app_click = app_ref.clone();
             let field_click = field_w.clone();
             self.suggestions.install_event_monitor(
                 &self.window,
                 self.topbar.search_box_view(),
-                Rc::new(move || modal_b.is_open() || pop_b.is_open()),
+                Rc::new(move || {
+                    modal_b.is_open() || pop_b.is_open() || snap_b.borrow().room_open
+                }),
                 Rc::new(move || {
                     if let Some(field) = field_click.load() {
                         let q = field.stringValue().to_string();
@@ -1309,12 +1343,26 @@ impl Ui {
             );
         }
         {
+            let snap_esc = self.snapshot.clone();
+            let modal_esc = self.modal_host.clone();
+            let pop_esc = self.popover.clone();
+            let send_esc = self.send.clone();
+            *self.window.ivars().on_escape.borrow_mut() = Some(Box::new(move || {
+                if modal_esc.is_open() || pop_esc.is_open() {
+                    return;
+                }
+                if snap_esc.borrow().room_open {
+                    send_esc(Message::SetRoomOpen(false));
+                }
+            }));
+        }
+        {
             let lp_d = self.layout_prefs.clone();
             let lib_d = self.library.clone();
             let mc_d = Weak::from_retained(&self.main_col);
             let tb_d = self.topbar.clone();
             let mp_d = self.main_panel.clone();
-            let np_d = self.now_playing.clone();
+            let qc_d = self.queue_column.clone();
             let mh_d = self.modal_host.clone();
             let sug_d = self.suggestions.clone();
             let root_d = Weak::from_retained(&self.root_view);
@@ -1327,7 +1375,7 @@ impl Ui {
                     return;
                 }
                 let mut prefs = lp_d.borrow_mut();
-                if prefs.is_programmatic_layout {
+                if prefs.is_programmatic_layout || prefs.room_open {
                     return;
                 }
                 let lw = lib_d.view.frame().size.width;
@@ -1338,12 +1386,6 @@ impl Ui {
                     prefs.library_collapsed = false;
                     prefs.effective_rail = false;
                     prefs.library_width = lw.clamp(MIN_LIB_W, MAX_LIB_W);
-                }
-                if prefs.player_visible {
-                    let pw = np_d.view.frame().size.width;
-                    if pw >= MIN_PLAYER_W {
-                        prefs.player_width = pw.clamp(MIN_PLAYER_W, MAX_PLAYER_W);
-                    }
                 }
                 prefs.save();
                 let rail = prefs.effective_rail;
@@ -1360,7 +1402,7 @@ impl Ui {
                     ));
                 }
                 mp_d.layout();
-                np_d.layout();
+                qc_d.layout();
                 mh_d.layout();
                 if let Some(root) = root_d.load() {
                     sug_d.layout_below(tb_d.search_box_view(), &root);
@@ -1378,7 +1420,8 @@ impl Ui {
             let tb_a = self.topbar.clone();
             let lib_a = self.library.clone();
             let mp_a = self.main_panel.clone();
-            let np_a = self.now_playing.clone();
+            let qc_a = self.queue_column.clone();
+            let rm_a = self.room.clone();
             let pb_a = self.player_bar.clone();
             let ch_a = self.cont_hook.clone();
             *self.coordinator.ivars().on_appearance_changed.borrow_mut() =
@@ -1390,7 +1433,8 @@ impl Ui {
                     tb_a.render(&app);
                     lib_a.render(&app);
                     mp_a.render(&app, &ch_a);
-                    np_a.render(&app);
+                    qc_a.render(&app);
+                    rm_a.render(&app);
                     pb_a.render(&app);
                 }));
             unsafe {
@@ -1435,7 +1479,7 @@ impl Ui {
         // Song menu callbacks
         {
             let mp_s = self.main_panel.clone();
-            let np_for_focus = self.now_playing.clone();
+            let np_for_focus = self.queue_column.clone();
             let win_s = win_w.clone();
             let send = self.send.clone();
             let is_queue_focused = move || {
@@ -1449,7 +1493,7 @@ impl Ui {
 
             let iqf = is_queue_focused.clone();
             let mp1 = mp_s.clone();
-            let np1 = self.now_playing.clone();
+            let np1 = self.queue_column.clone();
             let send1 = send.clone();
             *self.coordinator.ivars().on_song_play_now.borrow_mut() = Some(Box::new(move || {
                 if iqf() {
@@ -1469,7 +1513,7 @@ impl Ui {
 
             let iqf2 = is_queue_focused.clone();
             let mp2 = mp_s.clone();
-            let np2 = self.now_playing.clone();
+            let np2 = self.queue_column.clone();
             let send2 = send.clone();
             let toast2 = on_toast.clone();
             *self.coordinator.ivars().on_song_play_next.borrow_mut() = Some(Box::new(move || {
@@ -1486,7 +1530,7 @@ impl Ui {
 
             let iqf3 = is_queue_focused.clone();
             let mp3 = mp_s.clone();
-            let np3 = self.now_playing.clone();
+            let np3 = self.queue_column.clone();
             let send3 = send.clone();
             let toast3 = on_toast;
             *self.coordinator.ivars().on_song_add_queue.borrow_mut() = Some(Box::new(move || {
@@ -1522,7 +1566,7 @@ impl Ui {
                     }
                 }));
 
-            let np5 = self.now_playing.clone();
+            let np5 = self.queue_column.clone();
             let send5 = send.clone();
             *self.coordinator.ivars().on_song_remove_queue.borrow_mut() =
                 Some(Box::new(move || {
@@ -1534,7 +1578,7 @@ impl Ui {
 
             let iqf6 = is_queue_focused.clone();
             let mp6 = self.main_panel.clone();
-            let np6 = self.now_playing.clone();
+            let np6 = self.queue_column.clone();
             let send6 = send.clone();
             *self.coordinator.ivars().on_song_open_yt.borrow_mut() = Some(Box::new(move || {
                 let vid = if iqf6() {
@@ -1552,7 +1596,7 @@ impl Ui {
 
             let iqf7 = is_queue_focused.clone();
             let mp7 = self.main_panel.clone();
-            let np7 = self.now_playing.clone();
+            let np7 = self.queue_column.clone();
             let snap7 = self.snapshot.clone();
             let send7 = send.clone();
             *self
@@ -1578,7 +1622,7 @@ impl Ui {
 
             let iqf8 = is_queue_focused;
             let mp8 = self.main_panel.clone();
-            let np8 = self.now_playing.clone();
+            let np8 = self.queue_column.clone();
             let send8 = send;
             *self.coordinator.ivars().on_song_new_playlist.borrow_mut() =
                 Some(Box::new(move || {
@@ -1643,7 +1687,7 @@ impl Ui {
         {
             let snap = self.snapshot.clone();
             let mp_v = self.main_panel.clone();
-            let np_v = self.now_playing.clone();
+            let qc_v = self.queue_column.clone();
             let win_v = win_w;
             let mtm = self.mtm;
             let modal = self.modal_host.clone();
@@ -1673,10 +1717,23 @@ impl Ui {
                     let queue_focused = win_v.load().is_some_and(|w| {
                         w.firstResponder().is_some_and(|fr| {
                             Retained::as_ptr(&fr) as usize
-                                == Retained::as_ptr(&np_v.queue_table) as usize
+                                == Retained::as_ptr(&qc_v.queue_table) as usize
                         })
                     });
 
+                    if act == sel!(menuToggleRoom:) {
+                        return s.room_open || s.can_open_room;
+                    }
+                    if s.room_open
+                        && (act == sel!(menuFindSearch:)
+                            || act == sel!(menuHome:)
+                            || act == sel!(menuBack:)
+                            || act == sel!(menuToggleLibrary:)
+                            || act == sel!(menuReload:)
+                            || act == sel!(menuSongRemovePlaylist:))
+                    {
+                        return false;
+                    }
                     if act == sel!(menuPlayPause:) {
                         if is_key_event && text_focused {
                             return false;
@@ -1688,28 +1745,28 @@ impl Ui {
                             return false;
                         }
                         if queue_focused {
-                            return !np_v.selected_queue_entries().0.is_empty();
+                            return !qc_v.selected_queue_entries().0.is_empty();
                         }
-                        return !mp_v.selected_songs().is_empty();
+                        return !s.room_open && !mp_v.selected_songs().is_empty();
                     }
                     if act == sel!(menuSongPlayNext:) || act == sel!(menuSongAddQueue:) {
                         if queue_focused {
-                            return !np_v.selected_queue_entries().1.is_empty();
+                            return !qc_v.selected_queue_entries().1.is_empty();
                         }
-                        return !mp_v.selected_songs().is_empty();
+                        return !s.room_open && !mp_v.selected_songs().is_empty();
                     }
                     if act == sel!(menuSongAddToPlaylistIdx:) || act == sel!(menuSongNewPlaylistWithSel:) {
                         return s.can_write && if queue_focused {
-                            !np_v.selected_queue_entries().1.is_empty()
+                            !qc_v.selected_queue_entries().1.is_empty()
                         } else {
-                            !mp_v.selected_songs().is_empty()
+                            !s.room_open && !mp_v.selected_songs().is_empty()
                         };
                     }
                     if act == sel!(menuSongOpenYouTube:) {
                         if queue_focused {
-                            return !np_v.selected_queue_entries().1.is_empty();
+                            return !qc_v.selected_queue_entries().1.is_empty();
                         }
-                        return mp_v.selected_first_video().is_some();
+                        return !s.room_open && mp_v.selected_first_video().is_some();
                     }
                     if act == sel!(menuSongRemovePlaylist:) {
                         if is_key_event && !table_focused {
@@ -1724,7 +1781,7 @@ impl Ui {
                         if is_key_event && !queue_focused {
                             return false;
                         }
-                        return queue_focused && !np_v.selected_queue_entries().0.is_empty();
+                        return queue_focused && !qc_v.selected_queue_entries().0.is_empty();
                     }
                     if act == sel!(menuConnectOrDisconnect:) {
                         return !s.account_signing_in;
@@ -1783,8 +1840,13 @@ impl Ui {
             &self.main_panel.state_action_btn,
             &self.main_panel.table_view,
             &self.main_panel.footer_retry_btn,
-            &self.now_playing.close_btn,
-            &self.now_playing.queue_table,
+            &self.room.close_btn,
+            &self.room.artwork_btn,
+            &self.room.artist_btn,
+            &self.room.album_btn,
+            &self.room.add_btn,
+            &self.queue_column.queue_table,
+            &self.player_bar.artwork_button,
             &self.player_bar.add_button,
             &self.player_bar.shuffle_btn,
             &self.player_bar.prev_btn,
@@ -1793,13 +1855,14 @@ impl Ui {
             &self.player_bar.repeat_btn,
             &self.player_bar.seek_slider,
             &self.player_bar.volume_slider,
+            &self.player_bar.player_toggle_btn,
         ];
         for pair in chain.windows(2) {
             unsafe { pair[0].setNextKeyView(Some(pair[1])) };
         }
         unsafe {
             self.player_bar
-                .volume_slider
+                .player_toggle_btn
                 .setNextKeyView(Some(&self.library.toggle_btn));
         }
         self.window
@@ -1831,7 +1894,8 @@ impl Ui {
 
     pub fn render(&self, app: &App) {
         let mut toast_to_show: Option<String> = None;
-        let player_vis_changed;
+        let queue_open_changed;
+        let room_open_changed;
         {
             let mut s = self.snapshot.borrow_mut();
 
@@ -1898,8 +1962,12 @@ impl Ui {
                 app.player.status,
                 PlaybackStatus::Playing | PlaybackStatus::Buffering
             );
-            player_vis_changed = s.player_visible != app.player.column_visible;
-            s.player_visible = app.player.column_visible;
+            queue_open_changed = s.queue_open != app.player.queue_open;
+            s.queue_open = app.player.queue_open;
+            room_open_changed = s.room_open != app.player.room_open;
+            s.room_open = app.player.room_open;
+            s.can_open_room = app.queue.current_entry().is_some()
+                && app.player.status != PlaybackStatus::Stopped;
             s.writable_playlists = app
                 .writable_playlists()
                 .into_iter()
@@ -1907,8 +1975,26 @@ impl Ui {
                 .collect();
         }
 
-        if player_vis_changed {
-            self.layout_prefs.borrow_mut().player_visible = app.player.column_visible;
+        // save focus before hiding sidebar/main when entering the room
+        if room_open_changed && app.player.room_open {
+            let saved = self.window.firstResponder().map(|fr| {
+                if let Some(editor) = self.topbar.search_field.currentEditor()
+                    && std::ptr::eq(Retained::as_ptr(&fr).cast::<()>(), Retained::as_ptr(&editor).cast::<()>())
+                {
+                    let sf: &NSResponder = &self.topbar.search_field;
+                    Weak::new(sf)
+                } else {
+                    Weak::from_retained(&fr)
+                }
+            });
+            *self.room_return_focus.borrow_mut() = saved;
+            self.suggestions.close();
+        }
+
+        if queue_open_changed || room_open_changed {
+            let mut prefs = self.layout_prefs.borrow_mut();
+            prefs.queue_open = app.player.queue_open;
+            prefs.room_open = app.player.room_open;
         }
 
         // Update menus
@@ -1918,7 +2004,8 @@ impl Ui {
         self.topbar.render(app);
         self.library.render(app);
         self.main_panel.render(app, &self.cont_hook);
-        self.now_playing.render(app);
+        self.queue_column.render(app);
+        self.room.render(app);
         self.last_progress.set(Some(progress_key(
             app.player.position_secs,
             app.player.duration_secs,
@@ -1945,14 +2032,43 @@ impl Ui {
         );
 
         if let Some(toast) = toast_to_show {
-            self.player_bar.show_toast(&toast);
+            if app.player.room_open {
+                self.room.show_toast(&toast);
+            } else {
+                self.player_bar.show_toast(&toast);
+            }
             announce_text(&toast);
         }
 
         self.layout_all();
-        if player_vis_changed && app.player.column_visible {
-            self.now_playing.view.setNeedsDisplay(true);
-            for view in self.now_playing.view.subviews().iter() {
+        if room_open_changed {
+            if app.player.room_open {
+                let _ = self.window.makeFirstResponder(Some(&self.room.close_btn));
+            } else {
+                let target = self
+                    .room_return_focus
+                    .borrow_mut()
+                    .take()
+                    .and_then(|w| w.load());
+                let valid = target.as_ref().is_some_and(|r| {
+                    if let Ok(v) = r.clone().downcast::<NSView>() {
+                        v.window().is_some() && !v.isHiddenOrHasHiddenAncestor()
+                    } else {
+                        true
+                    }
+                });
+                if valid {
+                    let _ = self.window.makeFirstResponder(target.as_deref());
+                } else {
+                    let fallback: &NSResponder = &self.player_bar.artwork_button;
+                    let _ = self.window.makeFirstResponder(Some(fallback));
+                }
+                self.topbar.update_focus_ring();
+            }
+        }
+        if queue_open_changed && app.player.queue_open {
+            self.queue_column.view.setNeedsDisplay(true);
+            for view in self.queue_column.view.subviews().iter() {
                 view.setNeedsDisplay(true);
             }
         }
@@ -1984,10 +2100,15 @@ impl Ui {
         } else {
             ns_string!("Collapse Library")
         });
-        self.menus.toggle_player_item.setTitle(if app.player.column_visible {
-            ns_string!("Hide Now Playing")
+        self.menus.toggle_queue_item.setTitle(if app.player.queue_open {
+            ns_string!("Hide Queue")
         } else {
-            ns_string!("Show Now Playing")
+            ns_string!("Show Queue")
+        });
+        self.menus.toggle_room_item.setTitle(if app.player.room_open {
+            ns_string!("Close Listening Room")
+        } else {
+            ns_string!("Open Listening Room")
         });
 
         self.menus
@@ -2215,18 +2336,31 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
     unsafe { toggle_lib_item.setTarget(Some(coord)) };
     view_menu.addItem(&toggle_lib_item);
 
-    let toggle_player_item = unsafe {
+    let toggle_queue_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
-            ns_string!("Show Now Playing"),
-            Some(sel!(menuTogglePlayer:)),
+            ns_string!("Show Queue"),
+            Some(sel!(menuToggleQueue:)),
+            ns_string!("u"),
+        )
+    };
+    toggle_queue_item
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Option | NSEventModifierFlags::Command);
+    unsafe { toggle_queue_item.setTarget(Some(coord)) };
+    view_menu.addItem(&toggle_queue_item);
+
+    let toggle_room_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Open Listening Room"),
+            Some(sel!(menuToggleRoom:)),
             ns_string!("p"),
         )
     };
-    toggle_player_item
+    toggle_room_item
         .setKeyEquivalentModifierMask(NSEventModifierFlags::Option | NSEventModifierFlags::Command);
-    unsafe { toggle_player_item.setTarget(Some(coord)) };
-    view_menu.addItem(&toggle_player_item);
+    unsafe { toggle_room_item.setTarget(Some(coord)) };
+    view_menu.addItem(&toggle_room_item);
 
     let reload_item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -2494,7 +2628,8 @@ fn build_main_menu(mtm: MainThreadMarker, coord: &WindowCoordinator) -> MenuHand
         connect_item,
         new_playlist_item,
         toggle_lib_item,
-        toggle_player_item,
+        toggle_queue_item,
+        toggle_room_item,
         add_to_playlist_item,
         add_to_playlist_submenu,
         remove_playlist_item,
@@ -2510,43 +2645,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_widths_default_without_player_preserves_library_and_expands_main() {
+    fn split_widths_default_without_queue_preserves_library_and_expands_main() {
         let split_w = 1180.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 208.0, false, 420.0);
+        let (lw, mw, qw, rail) = compute_split_widths(split_w, false, 208.0, false);
         assert!(!rail);
         assert_eq!(lw, 208.0);
-        assert_eq!(pw, 0.0);
+        assert_eq!(qw, 0.0);
         assert_eq!(mw, split_w - DIVIDER_W - 208.0);
     }
 
     #[test]
-    fn split_widths_default_with_player_shows_all_three_panes() {
+    fn split_widths_default_with_queue_shows_all_three_panes() {
         let split_w = 1180.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 208.0, true, 420.0);
+        let (lw, mw, qw, rail) = compute_split_widths(split_w, false, 208.0, true);
         assert!(!rail);
         assert_eq!(lw, 208.0);
-        assert_eq!(pw, 420.0);
+        assert_eq!(qw, 296.0);
         assert!(mw >= MIN_MAIN_W);
-        assert_eq!(mw, split_w - DIVIDER_W * 2.0 - 208.0 - 420.0);
+        assert_eq!(mw, split_w - DIVIDER_W * 2.0 - 208.0 - 296.0);
     }
 
     #[test]
-    fn split_widths_min_window_with_player_auto_collapses_library_to_rail() {
+    fn split_widths_min_window_with_queue_auto_collapses_library_to_rail() {
         let split_w = 860.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 208.0, true, 420.0);
+        let (lw, mw, qw, rail) = compute_split_widths(split_w, false, 208.0, true);
         assert!(rail);
         assert_eq!(lw, 76.0);
         assert!(mw >= MIN_MAIN_W);
-        assert!(pw >= MIN_PLAYER_W);
+        assert_eq!(qw, 296.0);
     }
 
     #[test]
     fn split_widths_respects_user_collapsed_rail() {
         let split_w = 1180.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, true, 208.0, false, 420.0);
+        let (lw, mw, qw, rail) = compute_split_widths(split_w, true, 208.0, false);
         assert!(rail);
         assert_eq!(lw, 76.0);
-        assert_eq!(pw, 0.0);
+        assert_eq!(qw, 0.0);
         assert_eq!(mw, split_w - DIVIDER_W - 76.0);
     }
 

@@ -1,10 +1,11 @@
 mod appkit;
 mod fixtures;
 
-pub use fixtures::fixture;
+pub use fixtures::{FixturePlayback, fixture, fixture_song};
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -13,11 +14,16 @@ use objc2::{MainThreadMarker, Message as _};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow};
 use objc2_foundation::{NSSize, NSTimer};
 
+use crate::app::{LoadGeneration, Message};
+use crate::model::Song;
+
 
 struct SelfTestRunner {
     mtm: MainThreadMarker,
     window: Retained<NSWindow>,
     out_dir: PathBuf,
+    dispatch: Rc<dyn Fn(Message)>,
+    load_gen: Rc<dyn Fn() -> LoadGeneration>,
     passed: Vec<String>,
     failed: Vec<String>,
     skipped: Vec<String>,
@@ -28,15 +34,37 @@ impl SelfTestRunner {
         mtm: MainThreadMarker,
         window: Retained<NSWindow>,
         out_dir: PathBuf,
+        dispatch: Rc<dyn Fn(Message)>,
+        load_gen: Rc<dyn Fn() -> LoadGeneration>,
     ) -> Self {
         Self {
             mtm,
             window,
             out_dir,
+            dispatch,
+            load_gen,
             passed: Vec::new(),
             failed: Vec::new(),
             skipped: Vec::new(),
         }
+    }
+
+    #[allow(dead_code)]
+    fn set_player_state(
+        &self,
+        song: Song,
+        state: FixturePlayback,
+        position_secs: f64,
+        duration_secs: f64,
+    ) -> LoadGeneration {
+        fixtures::apply_player_state(
+            self.dispatch.as_ref(),
+            self.load_gen.as_ref(),
+            song,
+            state,
+            position_secs,
+            duration_secs,
+        )
     }
 
     fn run_step(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<String, String>) {
@@ -104,6 +132,7 @@ impl SelfTestRunner {
         self.run_step("search suggestions, keyboard navigation, and slash shortcut", Self::check_search_suggestions);
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
         self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
+        self.run_step("listening room, queue column, and keyboard reorder", Self::check_room_and_queue_ui);
 
         self.write_report();
         app.terminate(None);
@@ -432,27 +461,39 @@ impl SelfTestRunner {
 
         let result_count = appkit::table_row_count(&table);
 
-        // P-1: double-click row 0 ("YouTube Developers Live" / M7lc1UVf-VE).
+        // P-1: double-click row 0 ("YouTube Developers Live" / M7lc1UVf-VE) opens neither room nor queue.
         appkit::double_click_table_row(&table, 0)?;
+        appkit::pump_run_loop(0.2);
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some() {
+            return Err("double-clicking a song unexpectedly opened player.pane".to_string());
+        }
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table").is_some() {
+            return Err("double-clicking a song unexpectedly opened queue.table".to_string());
+        }
 
+        let bar_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+            .ok_or("missing bar.title")?;
+        if !appkit::extract_text(&bar_title).contains("YouTube Developers Live") {
+            return Err(format!("bar title mismatch: '{}'", appkit::extract_text(&bar_title)));
+        }
+        let bar_art = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.artwork")
+            .ok_or("missing bar.artwork")?;
+        appkit::click_control(&bar_art)?;
         appkit::wait_until("player.pane and player.artwork visible", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
                 && appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork").is_some()
         })?;
-
         let player_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.title")
             .ok_or("missing player.title")?;
-        let bar_title = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
-            .ok_or("missing bar.title")?;
-        if !appkit::extract_text(&player_title).contains("YouTube Developers Live")
-            || !appkit::extract_text(&bar_title).contains("YouTube Developers Live")
-        {
-            return Err(format!(
-                "title mismatch: player='{}', bar='{}'",
-                appkit::extract_text(&player_title),
-                appkit::extract_text(&bar_title)
-            ));
+        if !appkit::extract_text(&player_title).contains("YouTube Developers Live") {
+            return Err(format!("player title mismatch: '{}'", appkit::extract_text(&player_title)));
         }
+        let close_room = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close")
+            .ok_or("missing player.close")?;
+        appkit::click_control(&close_room)?;
+        appkit::wait_until("player.pane closed", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+        })?;
 
         // Wait for live audio to begin and advance elapsed time, or for the no-device notice
         // that a guest booted with --no-audio shows instead.
@@ -493,17 +534,20 @@ impl SelfTestRunner {
         appkit::select_table_row(&table, 3)?;
         appkit::invoke_menu_item_by_title(self.mtm, &["Play Next"])?;
 
-        let expected_queue_count = result_count + 3;
-        let expected_header = format!("Queue · {expected_queue_count}");
-        appkit::wait_until(&expected_header, Duration::from_secs(5), || {
+        let toggle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
+            .ok_or("missing bar.playerToggle")?;
+        appkit::click_control(&toggle_btn)?;
+        let expected_up = result_count + 2;
+        appkit::wait_until("queue.header visible with upcoming count", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.header")
-                .is_some_and(|v| appkit::extract_text(&v) == expected_header)
+                .is_some_and(|v| appkit::extract_text(&v).contains(&expected_up.to_string()))
         })?;
 
         let queue_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
             .ok_or("missing queue.table")?;
         let queue_table = appkit::resolve_table_view(&queue_view)
             .ok_or("queue.table is not NSTableView")?;
+        let expected_queue_count = result_count + 3;
         let queue_count = appkit::table_row_count(&queue_table);
         if queue_count != expected_queue_count {
             return Err(format!("expected {expected_queue_count} queue rows, got {queue_count}"));
@@ -606,23 +650,21 @@ impl SelfTestRunner {
             appkit::pump_run_loop(0.6);
         }
 
-        // P-7: audio keeps playing with Now Playing closed and the window minimized.
-        let close_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close")
-            .ok_or("missing player.close")?;
-        appkit::click_control(&close_btn)?;
-        appkit::wait_until("player.pane hidden after close", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
-        })?;
-        appkit::pump_run_loop(1.0);
-        if has_output && !is_playing(self.mtm, &self.window) {
-            return Err("playback stopped when player.pane closed".to_string());
-        }
-
+        // P-7: audio keeps playing with the queue column closed and the window minimized.
         let toggle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
             .ok_or("missing bar.playerToggle")?;
         appkit::click_control(&toggle_btn)?;
-        appkit::wait_until("player.pane reopened", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+        appkit::wait_until("queue.table hidden after toggle", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table").is_none()
+        })?;
+        appkit::pump_run_loop(1.0);
+        if has_output && !is_playing(self.mtm, &self.window) {
+            return Err("playback stopped when queue column closed".to_string());
+        }
+
+        appkit::click_control(&toggle_btn)?;
+        appkit::wait_until("queue.table reopened", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table").is_some()
         })?;
 
         self.window.miniaturize(None);
@@ -635,10 +677,10 @@ impl SelfTestRunner {
             return Err("playback stopped when the window was minimized".to_string());
         }
 
-        // Clear queue -> placeholder and disabled transport.
+        // Clear queue -> single-line empty state and disabled transport.
         appkit::invoke_menu_item_by_title(self.mtm, &["Clear Queue"])?;
-        appkit::wait_until("queue cleared placeholder visible", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.placeholder").is_some()
+        appkit::wait_until("queue.empty visible after clear", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.empty").is_some()
         })?;
         Ok(shot)
     }
@@ -1428,11 +1470,21 @@ impl SelfTestRunner {
     }
 
     fn check_resize_and_accessibility(&mut self) -> Result<String, String> {
-        // Play Drive's first song so Now Playing is visible during minimum resize check (L-1).
+        // Double-click Drive's first song; neither room nor queue opens automatically.
         let playlist_table = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
             .and_then(|v| appkit::resolve_table_view(&v))
             .ok_or("missing content.table")?;
         appkit::double_click_table_row(&playlist_table, 0)?;
+        appkit::pump_run_loop(0.2);
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+            || appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table").is_some()
+        {
+            return Err("double-clicking a Drive song unexpectedly opened room or queue".into());
+        }
+
+        let bar_art = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.artwork")
+            .ok_or("missing bar.artwork")?;
+        appkit::click_control(&bar_art)?;
         appkit::wait_until("player.artwork visible for resize test", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork").is_some()
         })?;
@@ -1457,6 +1509,33 @@ impl SelfTestRunner {
             ));
         }
 
+        // Open the queue beside the room at minimum size and verify cover stays >= 160 square.
+        let toggle = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
+            .ok_or("missing bar.playerToggle")?;
+        appkit::click_control(&toggle)?;
+        appkit::wait_until("queue.pane open beside room at min size", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane").is_some()
+        })?;
+        let art_with_q = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork")
+            .ok_or("missing player.artwork with queue at min size")?
+            .frame();
+        if art_with_q.size.width < 159.5
+            || (art_with_q.size.width - art_with_q.size.height).abs() > 0.5
+        {
+            return Err(format!(
+                "player.artwork not a square of at least 160pt with queue: {:.1}x{:.1}",
+                art_with_q.size.width, art_with_q.size.height
+            ));
+        }
+
+        // Close the room and verify the sidebar folds to the 76pt rail behind the queue.
+        let close = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close")
+            .ok_or("missing player.close")?;
+        appkit::click_control(&close)?;
+        appkit::wait_until("room closed for rail check", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+        })?;
+
         let library_panel = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel")
             .ok_or("missing library.panel at minimum size")?;
         let lib_width = library_panel.frame().size.width;
@@ -1464,6 +1543,11 @@ impl SelfTestRunner {
             return Err(format!(
                 "library.panel did not collapse to 76pt rail at minimum width (width={lib_width:.1})"
             ));
+        }
+        let queue_pane = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
+            .ok_or("missing queue.pane at minimum size")?;
+        if (queue_pane.frame().size.width - 296.0).abs() > 1.0 {
+            return Err(format!("queue.pane width is {:.1}, expected 296", queue_pane.frame().size.width));
         }
 
         let win_bounds = appkit::window_frame_in_screen(&self.window).size;
@@ -1496,16 +1580,192 @@ impl SelfTestRunner {
             "05-minimum-size.png",
         )?;
 
-        // Restore default size before exiting.
+        appkit::click_control(&toggle)?;
         let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
 
         Ok(format!(
-            "min={:.0}x{:.0}, art={:.0}x{:.0}, rail={lib_width:.0}, ax_controls={ax_count}, {shot}",
+            "min={:.0}x{:.0}, art={:.0}x{:.0}, art_q={:.0}x{:.0}, rail={lib_width:.0}, ax_controls={ax_count}, {shot}",
             min_size.width,
             min_size.height,
             art_frame.size.width,
-            art_frame.size.height
+            art_frame.size.height,
+            art_with_q.size.width,
+            art_with_q.size.height
         ))
+    }
+
+    fn check_room_and_queue_ui(&mut self) -> Result<String, String> {
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        // close queue if left open
+        if let Some(q) = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane") {
+            let _ = q;
+            let t = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
+                .ok_or("missing bar.playerToggle")?;
+            appkit::click_control(&t)?;
+        }
+
+        // seed a playing queue without network so all four screenshots show active state
+        let make_song = |id: &str, title: &str, artist: &str, album: &str, dur: u64| {
+            crate::model::Song {
+                video_id: crate::model::VideoId(id.to_string()),
+                title: title.to_string(),
+                thumbnail_url: None,
+                artists: vec![crate::model::Credit::unlinked(artist)],
+                album: Some(crate::model::Credit::unlinked(album)),
+                duration_secs: Some(dur),
+            }
+        };
+        self.set_player_state(fixture_song(), FixturePlayback::Playing, 74.0, 243.0);
+        let extra = vec![
+            make_song("RQ_2", "The Less I Know the Better", "Tame Impala", "Currents", 216),
+            make_song("RQ_3", "Electric Feel", "MGMT", "Oracular Spectacular", 229),
+            make_song("RQ_4", "Let It Happen", "Tame Impala", "Currents", 467),
+            make_song("RQ_5", "One More Time", "Daft Punk", "Discovery", 320),
+            make_song("RQ_6", "Get Lucky", "Daft Punk", "Random Access Memories", 369),
+        ];
+        (self.dispatch)(Message::AddToQueue(extra));
+        let lg = (self.load_gen)();
+        (self.dispatch)(Message::PlayerStreamResolved {
+            load_gen: lg,
+            label: "Opus 256 kbps".to_string(),
+        });
+        appkit::pump_run_loop(0.25);
+
+        // open room via menu shortcut path and confirm focus return on Esc
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::focus_view(&self.window, &search_field);
+        appkit::invoke_menu_item_by_title(self.mtm, &["Open Listening Room"])?;
+        appkit::wait_until("room opened from menu", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+        })?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel").is_some()
+            || appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field").is_some()
+        {
+            fixtures::set_mock_player(false);
+            return Err("sidebar or main view still visible under room".into());
+        }
+        let room_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "23-room.png",
+        )?;
+
+        // open queue beside room via bar.playerToggle
+        let toggle = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
+            .ok_or("missing bar.playerToggle")?;
+        appkit::click_control(&toggle)?;
+        appkit::wait_until("queue open beside room", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table").is_some()
+        })?;
+        let room_q_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "24-room-with-queue.png",
+        )?;
+
+        // Esc closes room and returns focus to search.field
+        appkit::send_key_event(&self.window, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::wait_until("room closed on Esc", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+        })?;
+        if !appkit::is_view_focused(&self.window, &search_field) {
+            fixtures::set_mock_player(false);
+            return Err("Esc from room did not restore focus to search.field".into());
+        }
+
+        // Open the queue-alone screenshot on the Drive playlist so rows fill the window.
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "library.playlist.PL_DRIVE_001")
+            .is_some()
+        {
+            let _ = appkit::select_table_row_by_cell_id(
+                self.mtm,
+                &self.window,
+                "library.panel",
+                "library.playlist.PL_DRIVE_001",
+            );
+            appkit::pump_run_loop(0.2);
+        }
+        let queue_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "25-queue-alone.png",
+        )?;
+
+        // Keyboard reorder: select row 2 (Electric Feel), press Opt+Up, confirm it moves to row 1 and plays next.
+        let q_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
+            .ok_or("missing queue.table")?;
+        let q_table = appkit::resolve_table_view(&q_view).ok_or("queue.table not NSTableView")?;
+        appkit::focus_view(&self.window, &q_table);
+        appkit::select_table_row(&q_table, 2)?;
+        appkit::send_key_event(&self.window, "\u{F700}", 126, NSEventModifierFlags::Option)?;
+        appkit::wait_until("Opt+Up moved row 2 to row 1", Duration::from_secs(3), || {
+            appkit::table_row_text(&q_table, 1).contains("Electric Feel")
+        })?;
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::Option)?;
+        appkit::wait_until("Opt+Down moved Electric Feel back to row 2", Duration::from_secs(3), || {
+            appkit::table_row_text(&q_table, 2).contains("Electric Feel")
+        })?;
+        appkit::send_key_event(&self.window, "\u{F700}", 126, NSEventModifierFlags::Option)?;
+        appkit::wait_until("Opt+Up placed Electric Feel next again", Duration::from_secs(3), || {
+            appkit::table_row_text(&q_table, 1).contains("Electric Feel")
+        })?;
+
+        let next_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.next")
+            .ok_or("missing transport.next")?;
+        appkit::click_control(&next_btn)?;
+        appkit::wait_until("Next played reordered song Electric Feel", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Electric Feel"))
+        })?;
+
+        // Smallest window with queue open
+        let _ = appkit::resize_window(&self.window, 860.0, 640.0);
+        appkit::pump_run_loop(0.2);
+        let min_q_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "26-min-window-queue.png",
+        )?;
+
+        // Big cover click closes room, and verify room fits at 860x640 with queue open.
+        let bar_art = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.artwork")
+            .ok_or("missing bar.artwork")?;
+        appkit::click_control(&bar_art)?;
+        appkit::wait_until("room opened from bar.artwork", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+        })?;
+        let min_room_q_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "27-room-min-with-queue.png",
+        )?;
+        let big_art = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.artwork")
+            .ok_or("missing player.artwork")?;
+        appkit::click_control(&big_art)?;
+        appkit::wait_until("room closed from player.artwork", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+        })?;
+
+        appkit::invoke_menu_item_by_title(self.mtm, &["Open Listening Room"])?;
+        appkit::wait_until("room reopened before clear", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+        })?;
+        appkit::invoke_menu_item_by_title(self.mtm, &["Clear Queue"])?;
+        appkit::wait_until("Clear Queue closed room and showed empty queue", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.empty").is_some()
+        })?;
+
+        // Close queue via menu shortcut item and restore default size.
+        appkit::invoke_menu_item_by_title(self.mtm, &["Hide Queue"])?;
+        appkit::wait_until("Hide Queue closed queue", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane").is_none()
+        })?;
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        fixtures::set_mock_player(false);
+
+        Ok(format!("{room_shot}, {room_q_shot}, {queue_shot}, {min_q_shot}, {min_room_q_shot}"))
     }
 }
 
@@ -1576,7 +1836,12 @@ fn oauth_browser_test() -> bool {
 
 /// Start the debug foreground UI self-test once `YTRUST_SELFTEST` is set.
 /// Schedules execution on the main run loop so `NSApplication::run` is active first.
-pub fn start(mtm: MainThreadMarker, window: &NSWindow) {
+pub fn start(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    dispatch: Rc<dyn Fn(Message)>,
+    load_gen: Rc<dyn Fn() -> LoadGeneration>,
+) {
     let Some(out_dir) = std::env::var_os("YTRUST_SELFTEST").map(PathBuf::from) else {
         return;
     };
@@ -1586,7 +1851,13 @@ pub fn start(mtm: MainThreadMarker, window: &NSWindow) {
 
     let window = window.retain();
     let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
-        let mut runner = SelfTestRunner::new(mtm, window.clone(), out_dir.clone());
+        let mut runner = SelfTestRunner::new(
+            mtm,
+            window.clone(),
+            out_dir.clone(),
+            dispatch.clone(),
+            load_gen.clone(),
+        );
         runner.run_all();
     });
     unsafe {

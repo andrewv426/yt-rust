@@ -359,7 +359,7 @@ impl RuntimeController {
                     .remove_playlist_items(account_gen, mutation_id, playlist_id, item_ids);
             }
             // the column is layout only; audio keeps playing while it is hidden
-            Effect::SetPlayerColumnVisible(_) => {}
+            Effect::SetQueueOpen(_) => {}
             Effect::LoadVideo {
                 load_gen,
                 entry_id: _,
@@ -564,7 +564,7 @@ impl RuntimeController {
     }
 }
 
-fn player_event_message(event: PlayerEvent) -> Message {
+pub(crate) fn player_event_message(event: PlayerEvent) -> Message {
     match event {
         PlayerEvent::StreamResolved { generation, quality } => Message::PlayerStreamResolved {
             load_gen: LoadGeneration(generation.0),
@@ -697,7 +697,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(debug_assertions)]
     if selftest_active {
-        crate::macos::selftest::start(mtm, controller.ui.window());
+        let ctrl_d = Rc::downgrade(&controller);
+        let ctrl_g = Rc::downgrade(&controller);
+        crate::macos::selftest::start(
+            mtm,
+            controller.ui.window(),
+            Rc::new(move |msg| {
+                if let Some(c) = ctrl_d.upgrade() {
+                    c.dispatch(msg);
+                }
+            }),
+            Rc::new(move || {
+                ctrl_g
+                    .upgrade()
+                    .map(|c| c.app.borrow().player.load_gen)
+                    .unwrap_or(LoadGeneration(0))
+            }),
+        );
     } else {
         controller.start_control_socket();
         controller.start_initial_auth_restore();
