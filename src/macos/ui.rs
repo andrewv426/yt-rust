@@ -6,6 +6,7 @@ pub mod main_panel;
 pub mod now_playing;
 pub mod player_bar;
 pub mod sheets;
+pub mod suggestions;
 pub mod theme;
 pub mod topbar;
 
@@ -45,8 +46,9 @@ use main_panel::{ContinuationHookState, MainPanel};
 use now_playing::NowPlayingPanel;
 use player_bar::PlayerBar;
 use sheets::{AddToPlaylistPopover, LocalModalState, MainPanelModalHost, RemoveConfirmState};
+use suggestions::SuggestionsOverlay;
 use theme::{SurfaceView, color_base, color_divider};
-use topbar::{TOOLBAR_H, TopBar};
+use topbar::{SearchHandlers, TOOLBAR_H, TopBar};
 
 const DEFAULT_WIN_W: f64 = 1180.0;
 const DEFAULT_WIN_H: f64 = 740.0;
@@ -716,6 +718,7 @@ pub struct Ui {
     modal_host: Rc<MainPanelModalHost>,
     #[allow(dead_code)]
     popover: Rc<AddToPlaylistPopover>,
+    suggestions: Rc<SuggestionsOverlay>,
     coordinator: Retained<WindowCoordinator>,
     layout_prefs: Rc<RefCell<LayoutPreferences>>,
     cont_hook: Rc<RefCell<ContinuationHookState>>,
@@ -822,6 +825,7 @@ impl Ui {
         window.setDelegate(Some(win_del));
 
         let popover = Rc::new(AddToPlaylistPopover::new(mtm, send.clone(), art_cache.clone()));
+        let suggestions = Rc::new(SuggestionsOverlay::new(mtm, send.clone(), art_cache.clone()));
 
         let main_panel_holder: Rc<RefCell<Option<Rc<MainPanel>>>> = Rc::new(RefCell::new(None));
         let on_toast: Rc<dyn Fn(&str)> = {
@@ -998,6 +1002,7 @@ impl Ui {
 
         root_view.addSubview(&split_view);
         root_view.addSubview(&player_bar.view);
+        root_view.addSubview(&suggestions.view);
 
         let menus = build_main_menu(mtm, &coordinator);
 
@@ -1016,6 +1021,7 @@ impl Ui {
             now_playing_center,
             modal_host,
             popover,
+            suggestions,
             coordinator,
             layout_prefs,
             cont_hook,
@@ -1056,6 +1062,7 @@ impl Ui {
         let np = self.now_playing.clone();
         let pb = self.player_bar.clone();
         let mh = self.modal_host.clone();
+        let sug = self.suggestions.clone();
         let lp = self.layout_prefs.clone();
 
         let in_layout = Rc::new(Cell::new(false));
@@ -1135,6 +1142,7 @@ impl Ui {
                     np.layout();
                 }
                 mh.layout();
+                sug.layout_below(tb.search_box_view(), &root);
                 if let Some(win) = win_l.load() {
                     position_traffic_lights(&win, rail);
                 }
@@ -1186,6 +1194,97 @@ impl Ui {
             }));
         }
         {
+            let sug = self.suggestions.clone();
+            let app_ref = app.clone();
+            let tb_s = self.topbar.clone();
+            let mp_s = self.main_panel.clone();
+            let send_s = self.send.clone();
+            let field_w = Weak::from_retained(&self.topbar.search_field);
+            self.topbar.set_suggestion_handlers(SearchHandlers {
+                on_text_change: Box::new({
+                    let sug = sug.clone();
+                    let app_ref = app_ref.clone();
+                    let send_c = send_s.clone();
+                    move |txt| {
+                        send_c(Message::UpdateSearchInput(txt.clone()));
+                        sug.update_for_query(&txt, &app_ref.borrow());
+                    }
+                }),
+                on_open: Box::new({
+                    let sug = sug.clone();
+                    let app_ref = app_ref.clone();
+                    let field_w = field_w.clone();
+                    move || {
+                        if let Some(field) = field_w.load() {
+                            let q = field.stringValue().to_string();
+                            sug.open_for_query(&q, &app_ref.borrow(), false);
+                        }
+                    }
+                }),
+                on_close: Box::new({
+                    let sug = sug.clone();
+                    move || sug.close()
+                }),
+                on_escape: Box::new({
+                    let sug = sug.clone();
+                    move || {
+                        if sug.is_open() {
+                            sug.close();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }),
+                on_submit: Box::new({
+                    let sug = sug.clone();
+                    let send_sub = send_s.clone();
+                    move |query| {
+                        if !sug.submit_selected() {
+                            send_sub(Message::SubmitSearch(query));
+                        }
+                    }
+                }),
+                on_arrow_down: Box::new({
+                    let sug = sug.clone();
+                    let app_ref = app_ref.clone();
+                    let mp_d = mp_s.clone();
+                    let field_w = field_w.clone();
+                    move || {
+                        if sug.is_open() {
+                            let _ = sug.move_selection(1);
+                        } else if let Some(field) = field_w.load() {
+                            let q = field.stringValue().to_string();
+                            if !sug.open_for_query(&q, &app_ref.borrow(), true) {
+                                mp_d.focus_table_and_select_first();
+                            }
+                        }
+                    }
+                }),
+                on_arrow_up: Box::new({
+                    let sug = sug.clone();
+                    move || sug.move_selection(-1)
+                }),
+            });
+            let modal_b = self.modal_host.clone();
+            let pop_b = self.popover.clone();
+            let sug_click = sug.clone();
+            let app_click = app_ref.clone();
+            let field_click = field_w.clone();
+            self.suggestions.install_event_monitor(
+                &self.window,
+                self.topbar.search_box_view(),
+                Rc::new(move || modal_b.is_open() || pop_b.is_open()),
+                Rc::new(move || {
+                    if let Some(field) = field_click.load() {
+                        let q = field.stringValue().to_string();
+                        sug_click.open_for_query(&q, &app_click.borrow(), false);
+                    }
+                }),
+                Rc::new(move || tb_s.focus_search()),
+            );
+        }
+        {
             let lp_d = self.layout_prefs.clone();
             let lib_d = self.library.clone();
             let mc_d = Weak::from_retained(&self.main_col);
@@ -1193,6 +1292,8 @@ impl Ui {
             let mp_d = self.main_panel.clone();
             let np_d = self.now_playing.clone();
             let mh_d = self.modal_host.clone();
+            let sug_d = self.suggestions.clone();
+            let root_d = Weak::from_retained(&self.root_view);
             let win_d = win_w.clone();
             let mtm = self.mtm;
             *self.coordinator.ivars().on_split_dragged.borrow_mut() = Some(Box::new(move || {
@@ -1237,6 +1338,9 @@ impl Ui {
                 mp_d.layout();
                 np_d.layout();
                 mh_d.layout();
+                if let Some(root) = root_d.load() {
+                    sug_d.layout_below(tb_d.search_box_view(), &root);
+                }
                 if let Some(w) = win_d.load() {
                     position_traffic_lights(&w, rail);
                 }
@@ -1803,6 +1907,11 @@ impl Ui {
         if self.popover.is_open() && (!app.can_write_playlists() || app.new_playlist_sheet.is_some()) {
             self.popover.close();
         }
+        if self.modal_host.is_open() || self.popover.is_open() {
+            self.suggestions.close();
+        } else {
+            self.suggestions.refresh(app);
+        }
         self.modal_host.render(
             app,
             self.remove_modal.borrow().as_ref(),
@@ -1883,7 +1992,7 @@ impl Ui {
     }
 }
 
-fn announce_text(text: &str) {
+pub(super) fn announce_text(text: &str) {
     let key = unsafe { NSAccessibilityAnnouncementKey };
     let prio_key = unsafe { NSAccessibilityPriorityKey };
     let msg = NSString::from_str(text);
