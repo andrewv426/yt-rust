@@ -11,7 +11,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow};
-use objc2_foundation::NSTimer;
+use objc2_foundation::{NSSize, NSTimer};
 
 
 struct SelfTestRunner {
@@ -78,6 +78,8 @@ impl SelfTestRunner {
 
     fn run_all(&mut self) {
         let app = NSApplication::sharedApplication(self.mtm);
+        // the resize check leaves a small saved frame behind for the next run
+        self.window.setContentSize(NSSize::new(1024.0, 680.0));
         self.window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
