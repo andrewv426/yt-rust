@@ -1,5 +1,6 @@
 pub mod accent;
 pub mod art;
+pub mod highlight;
 pub mod home;
 pub mod library;
 pub mod main_panel;
@@ -66,7 +67,7 @@ const DEFAULT_PLAYER_W: f64 = 420.0;
 const MIN_PLAYER_W: f64 = 392.0;
 const MAX_PLAYER_W: f64 = 560.0;
 
-const PLAYER_BAR_H: f64 = 72.0;
+const PLAYER_BAR_H: f64 = 64.0;
 const DIVIDER_W: f64 = 1.0;
 const DIVIDER_DRAG_W: f64 = 8.0;
 
@@ -827,12 +828,12 @@ impl Ui {
         let popover = Rc::new(AddToPlaylistPopover::new(mtm, send.clone(), art_cache.clone()));
         let suggestions = Rc::new(SuggestionsOverlay::new(mtm, send.clone(), art_cache.clone()));
 
-        let main_panel_holder: Rc<RefCell<Option<Rc<MainPanel>>>> = Rc::new(RefCell::new(None));
+        let player_bar_holder: Rc<RefCell<Option<Rc<PlayerBar>>>> = Rc::new(RefCell::new(None));
         let on_toast: Rc<dyn Fn(&str)> = {
-            let holder = main_panel_holder.clone();
+            let holder = player_bar_holder.clone();
             Rc::new(move |text: &str| {
-                if let Some(mp) = holder.borrow().as_ref() {
-                    mp.show_toast(text);
+                if let Some(pb) = holder.borrow().as_ref() {
+                    pb.show_toast(text);
                 }
                 announce_text(text);
             })
@@ -891,7 +892,6 @@ impl Ui {
         main_panel.view.set_background(None);
         main_panel.view.set_corner_radius(0.0);
         main_panel.install_scroll_continuation_hook(&cont_hook);
-        *main_panel_holder.borrow_mut() = Some(main_panel.clone());
 
         let modal_host = Rc::new(MainPanelModalHost::new(
             mtm,
@@ -938,6 +938,7 @@ impl Ui {
                 pop.show(songs, playlists, anchor, edge, Some(anchor));
             })
         };
+        main_panel.set_on_add_to_playlist(on_add_to_playlist.clone());
 
         let now_playing = Rc::new(NowPlayingPanel::new(
             mtm,
@@ -955,6 +956,7 @@ impl Ui {
             art_cache.clone(),
             on_add_to_playlist,
         ));
+        *player_bar_holder.borrow_mut() = Some(player_bar.clone());
 
         let now_playing_center = NowPlayingCenter::new(mtm, send.clone(), art_cache.clone());
 
@@ -1793,6 +1795,7 @@ impl Ui {
             app.player.position_secs,
             app.player.duration_secs,
         ) {
+            self.player_bar.sync_seam(app);
             return;
         }
         self.last_progress.set(Some(progress_key(
@@ -1919,7 +1922,8 @@ impl Ui {
         );
 
         if let Some(toast) = toast_to_show {
-            self.main_panel.show_toast(&toast);
+            self.player_bar.show_toast(&toast);
+            announce_text(&toast);
         }
 
         self.layout_all();

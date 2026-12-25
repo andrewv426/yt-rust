@@ -102,6 +102,7 @@ impl SelfTestRunner {
         self.run_step("minimum resize, rail mode, and accessibility", Self::check_resize_and_accessibility);
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
         self.run_step("search suggestions, keyboard navigation, and slash shortcut", Self::check_search_suggestions);
+        self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
 
         self.write_report();
         app.terminate(None);
@@ -217,13 +218,6 @@ impl SelfTestRunner {
                 .is_some_and(|t| appkit::table_row_count(&t) > 0)
         })?;
 
-        let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-            .ok_or("missing content.header")?;
-        let header_txt = appkit::extract_text(&header);
-        if !header_txt.contains("Songs") || !header_txt.contains("daft punk") {
-            return Err(format!("unexpected search header: '{header_txt}'"));
-        }
-
         let table_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
             .ok_or("missing content.table")?;
         let table = appkit::resolve_table_view(&table_view)
@@ -301,12 +295,9 @@ impl SelfTestRunner {
             .ok_or("missing content.back")?;
         appkit::click_control(&back)?;
         appkit::wait_until("search results back with matches", Duration::from_secs(5), || {
-            let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-                .map(|h| appkit::extract_text(&h))
-                .unwrap_or_default();
-            header.contains("Songs")
-                && header.contains("daft punk")
-                && appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0").is_some()
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0")
+                .is_some_and(|b| appkit::extract_text(&b).contains("Daft Punk"))
+                && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) > 0)
         })?;
 
         let table = self.content_table()?;
@@ -341,10 +332,10 @@ impl SelfTestRunner {
         appkit::pump_run_loop(0.08);
         appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "02c-album-page.png")?;
 
-        let title_col = table.columnWithIdentifier(objc2_foundation::ns_string!("title"));
+        let artist_col = table.columnWithIdentifier(objc2_foundation::ns_string!("artist"));
         let cell = table
-            .viewAtColumn_row_makeIfNecessary(title_col, 0, true)
-            .ok_or("missing title cell")?;
+            .viewAtColumn_row_makeIfNecessary(artist_col, 0, true)
+            .ok_or("missing artist cell")?;
         let artist_link = find_descendant_by_id(&cell, "track.artist").ok_or("missing track.artist link")?;
         appkit::click_control(&artist_link)?;
         self.wait_for_catalog("Artist", "Daft Punk", 8)?;
@@ -353,8 +344,8 @@ impl SelfTestRunner {
         appkit::invoke_menu_item_by_title(self.mtm, &["Back"])?;
         appkit::wait_until("search results after two Backs", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "content.back").is_none()
-                && appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-                    .is_some_and(|h| appkit::extract_text(&h).contains("Songs"))
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "search.match.0").is_some()
+                && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) > 0)
         })?;
         appkit::submit_search_field(&self.window, &search_field, "discovery daft punk")?;
         appkit::wait_until("album match without song results", Duration::from_secs(5), || {
@@ -377,11 +368,16 @@ impl SelfTestRunner {
     }
 
     fn wait_for_catalog(&self, kind: &str, title: &str, rows: usize) -> Result<usize, String> {
+        let expected_play = format!("Play {}", kind.to_lowercase());
         appkit::wait_until(&format!("{kind} page for {title}"), Duration::from_secs(5), || {
             let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
                 .map(|h| appkit::extract_text(&h))
                 .unwrap_or_default();
-            header.contains(kind)
+            let play_label = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.play")
+                .and_then(|v| objc2_app_kit::NSAccessibility::accessibilityLabel(&*v))
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            play_label == expected_play
                 && header.contains(title)
                 && self.content_table().is_ok_and(|t| appkit::table_row_count(&t) == rows)
         })?;
@@ -474,7 +470,8 @@ impl SelfTestRunner {
             });
             let elapsed_nonzero = elapsed.is_some_and(|v| {
                 let txt = appkit::extract_text(&v);
-                !txt.is_empty() && txt != "0:00" && txt != "—"
+                let head = txt.split(" / ").next().unwrap_or(&txt);
+                !head.is_empty() && head != "0:00" && head != "—"
             });
             is_playing && elapsed_nonzero
         })?;
@@ -705,8 +702,11 @@ impl SelfTestRunner {
             .ok_or("missing search.field")?;
         appkit::focus_view(&self.window, &search_field);
         appkit::wait_until("returned to search view", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-                .is_some_and(|v| appkit::extract_text(&v).contains("Songs"))
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header").is_none()
+                && self.content_table().is_ok_and(|t| {
+                    appkit::table_row_count(&t) > 0
+                        && appkit::table_row_text(&t, 0).contains("YouTube Developers Live")
+                })
         })?;
 
         let reads = fixtures::first_page_reads();
@@ -749,9 +749,33 @@ impl SelfTestRunner {
         })?;
         let name_field = appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.name")
             .ok_or("missing sheet.newPlaylist.name")?;
-        appkit::set_text_field_value(&self.window, &name_field, "Road Trip")?;
+        appkit::set_text_field_value(&self.window, &name_field, "Late night")?;
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "07-dialog-new-playlist.png",
+        )?;
+
+        appkit::set_text_field_value(&self.window, &name_field, "fail-create")?;
         let create_btn = appkit::find_view_by_id(self.mtm, &self.window, "sheet.newPlaylist.create")
             .ok_or("missing sheet.newPlaylist.create")?;
+        appkit::click_control(&create_btn)?;
+        appkit::wait_until("new playlist error shown under field", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.newPlaylist")
+                .is_some_and(|v| {
+                    descendant_text(&v).contains("Couldn't create the playlist.")
+                })
+        })?;
+        if !appkit::is_view_focused(&self.window, &name_field) {
+            return Err("name field lost focus after failed playlist create".into());
+        }
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "08-dialog-new-playlist-error.png",
+        )?;
+
+        appkit::set_text_field_value(&self.window, &name_field, "Road Trip")?;
         appkit::click_control(&create_btn)?;
 
         appkit::wait_until("new playlist selected and empty", Duration::from_secs(5), || {
@@ -816,9 +840,16 @@ impl SelfTestRunner {
         appkit::focus_view(&self.window, &playlist_table);
         appkit::select_table_row(&playlist_table, 1)?;
         appkit::invoke_menu_item_by_title(self.mtm, &["Remove from Playlist", "Remove from Playlist…"])?;
-        // If confirmation modal/sheet appeared, click Remove button.
-        appkit::pump_run_loop(0.2);
+        // If confirmation modal/sheet appeared, capture it and click Remove.
+        appkit::wait_until("remove confirmation sheet", Duration::from_secs(3), || {
+            self.window.attachedSheet().is_some()
+        })?;
         if let Some(sheet) = self.window.attachedSheet() {
+            appkit::capture_and_verify_overlay_screenshot(
+                &sheet,
+                &self.out_dir,
+                "09-dialog-remove.png",
+            )?;
             if let Some(content) = sheet.contentView() {
                 click_button_titled_in_view(&content, "Remove");
             }
@@ -827,7 +858,127 @@ impl SelfTestRunner {
             appkit::table_row_count(&playlist_table) == 1
         })?;
 
+        appkit::invoke_menu_item_by_title(
+            self.mtm,
+            &["Disconnect “Test Listener”…", "Disconnect \"Test Listener\"…"],
+        )?;
+        appkit::wait_until("disconnect dialog open", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.disconnect").is_some()
+        })?;
+        appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "10-dialog-disconnect.png",
+        )?;
+        let cancel_disc = appkit::find_visible_view_by_id(
+            self.mtm,
+            &self.window,
+            "sheet.disconnect.cancel",
+        )
+        .ok_or("missing sheet.disconnect.cancel")?;
+        appkit::click_control(&cancel_disc)?;
+        appkit::wait_until("disconnect dialog closed", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.disconnect").is_none()
+        })?;
+
         Ok(shot)
+    }
+
+    fn check_add_to_playlist_pickers(&mut self) -> Result<String, String> {
+        let _ = appkit::resize_window(&self.window, 1024.0, 680.0);
+        let add_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add")
+            .ok_or("missing bar.add")?;
+        appkit::click_control(&add_btn)?;
+        appkit::wait_until("short picker popover open", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .is_some()
+        })?;
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.search")
+            .is_some()
+        {
+            return Err("short picker should hide filter field with <= 8 playlists".into());
+        }
+        let short_pop =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .ok_or("missing popover.addToPlaylist")?;
+        let short_win = short_pop.window().ok_or("short picker has no window")?;
+        let short_table =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.table")
+                .ok_or("missing popover.addToPlaylist.table")?;
+        if !appkit::is_view_focused(&short_win, &short_table) {
+            return Err("short picker should focus playlist table".into());
+        }
+        let short_shot = appkit::capture_and_verify_overlay_screenshot(
+            &short_win,
+            &self.out_dir,
+            "11-picker-short.png",
+        )?;
+        appkit::send_key_event(&short_win, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::wait_until("short picker closed on Esc", Duration::from_secs(3), || {
+            !short_win.isVisible()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                    .is_none()
+        })?;
+        // let popoverDidClose clear picker.is_open() before checking the menu bar
+        appkit::pump_run_loop(0.35);
+
+        fixtures::add_extra_playlists();
+        appkit::invoke_menu_item_by_title(
+            self.mtm,
+            &["Disconnect “Test Listener”…", "Disconnect \"Test Listener\"…"],
+        )?;
+        appkit::wait_until("disconnect dialog open for reload", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "sheet.disconnect.confirm")
+                .is_some()
+        })?;
+        let confirm_disc = appkit::find_visible_view_by_id(
+            self.mtm,
+            &self.window,
+            "sheet.disconnect.confirm",
+        )
+        .ok_or("missing sheet.disconnect.confirm")?;
+        appkit::click_control(&confirm_disc)?;
+        appkit::wait_until("signed out before reconnect", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Connect"))
+        })?;
+        let connect_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account")?;
+        appkit::click_control(&connect_btn)?;
+        appkit::wait_until("extra playlists loaded", Duration::from_secs(5), || {
+            appkit::find_view_by_id(self.mtm, &self.window, "library.playlist.PL_EXTRA_0").is_some()
+        })?;
+
+        let add_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add")
+            .ok_or("missing bar.add after reconnect")?;
+        appkit::click_control(&add_btn)?;
+        appkit::wait_until("long picker filter visible", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.search")
+                .is_some()
+        })?;
+        let long_pop =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .ok_or("missing long popover.addToPlaylist")?;
+        let long_win = long_pop.window().ok_or("long picker has no window")?;
+        let long_search =
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist.search")
+                .ok_or("missing popover.addToPlaylist.search")?;
+        if !appkit::is_view_focused(&long_win, &long_search) {
+            return Err("long picker should focus filter field".into());
+        }
+        let long_shot = appkit::capture_and_verify_overlay_screenshot(
+            &long_win,
+            &self.out_dir,
+            "12-picker-long.png",
+        )?;
+        appkit::send_key_event(&long_win, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::wait_until("long picker closed on Esc", Duration::from_secs(3), || {
+            !long_win.isVisible()
+                && appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                    .is_none()
+        })?;
+
+        Ok(format!("{short_shot}, {long_shot}"))
     }
 
     fn check_home_shelves(&mut self) -> Result<String, String> {
@@ -862,8 +1013,8 @@ impl SelfTestRunner {
             appkit::send_key_event(&self.window, "\u{1b}", 53, NSEventModifierFlags::empty())
         };
         let click_in_view = |view: &objc2_app_kit::NSView| -> Result<(), String> {
-            use objc2_app_kit::{NSEvent, NSEventType};
-            use objc2_foundation::{NSPoint, NSProcessInfo};
+            use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+            use objc2_foundation::{NSDefaultRunLoopMode, NSPoint, NSProcessInfo};
             let rect = appkit::view_frame_in_window(view);
             let pt = NSPoint::new(rect.origin.x + rect.size.width * 0.5, rect.origin.y + rect.size.height * 0.5);
             let uptime = NSProcessInfo::processInfo().systemUptime();
@@ -874,10 +1025,21 @@ impl SelfTestRunner {
                 NSEventType::LeftMouseUp, pt, NSEventModifierFlags::empty(), uptime + 0.01, self.window.windowNumber(), None, 0, 1, 0.0,
             ).ok_or("failed to build mouseUp event")?;
             let app = NSApplication::sharedApplication(self.mtm);
-            // enqueue both events so NSTextView's mouseDown tracking loop receives mouseUp
-            app.postEvent_atStart(&down, false);
-            app.postEvent_atStart(&up, false);
-            appkit::pump_run_loop(0.2);
+            // post mouseUp first so NSTextView's mouseDown tracking loop returns instead of hanging
+            app.postEvent_atStart(&up, true);
+            app.sendEvent(&down);
+            // drain mouseUp when the click landed outside a tracking loop (e.g. content.header)
+            if let Some(leftover) = unsafe {
+                app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::LeftMouseUp,
+                    None,
+                    NSDefaultRunLoopMode,
+                    true,
+                )
+            } {
+                app.sendEvent(&leftover);
+            }
+            appkit::pump_run_loop(0.15);
             Ok(())
         };
 
@@ -914,7 +1076,7 @@ impl SelfTestRunner {
         let empty_shot = appkit::capture_and_verify_screenshot(
             &self.window,
             &self.out_dir,
-            "07-suggestions-empty.png",
+            "13-suggestions-empty.png",
         )?;
 
         // Type "d" -> search row, matching songs from cached playlists, and Drive playlist.
@@ -944,7 +1106,7 @@ impl SelfTestRunner {
         let query_shot = appkit::capture_and_verify_screenshot(
             &self.window,
             &self.out_dir,
-            "08-suggestions-query.png",
+            "14-suggestions-query.png",
         )?;
 
         // Check popup stays inside window at minimum size 860x640.
@@ -970,7 +1132,7 @@ impl SelfTestRunner {
             return Err(format!("first Esc did not keep query text: '{}'", field_value()));
         }
 
-        // Down reopens with row 0 selected; Up wraps to last row; move to Drive and press Return.
+        // Down reopens with row 0 selected; Up wraps to last row, Down wraps back to 0, then move to Drive.
         appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
         if !appkit::is_view_focused(&self.window, &search_field) {
             return Err("Down arrow stole focus from search.field".to_string());
@@ -978,12 +1140,25 @@ impl SelfTestRunner {
         if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_none() {
             return Err("Down arrow did not reopen suggestions".to_string());
         }
+        let last_row = appkit::find_visible_view_by_id(
+            self.mtm,
+            &self.window,
+            &format!("search.suggestion.{}", texts.len() - 1),
+        )
+        .ok_or("missing last suggestion row")?;
+        appkit::send_key_event(&self.window, "\u{F700}", 126, NSEventModifierFlags::empty())?;
+        if !objc2_app_kit::NSAccessibility::isAccessibilitySelected(&*last_row) {
+            return Err("Up from row 0 did not wrap to last row".to_string());
+        }
+        let first_row = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestion.0")
+            .ok_or("missing search.suggestion.0")?;
+        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
+        if !objc2_app_kit::NSAccessibility::isAccessibilitySelected(&*first_row) {
+            return Err("Down from last row did not wrap to row 0".to_string());
+        }
         for _ in 0..drive_idx {
             appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
         }
-        // Check wrap past end and back via Up.
-        appkit::send_key_event(&self.window, "\u{F700}", 126, NSEventModifierFlags::empty())?;
-        appkit::send_key_event(&self.window, "\u{F701}", 125, NSEventModifierFlags::empty())?;
         appkit::send_key_event(&self.window, "\r", 36, NSEventModifierFlags::empty())?;
         appkit::wait_until("Drive opened from suggestion Return", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
@@ -1131,6 +1306,32 @@ impl SelfTestRunner {
             art_frame.size.width,
             art_frame.size.height
         ))
+    }
+}
+
+fn descendant_text(root: &objc2_app_kit::NSView) -> String {
+    let mut parts = Vec::new();
+    collect_visible_text(root, &mut parts);
+    parts.join(" ")
+}
+
+fn collect_visible_text(view: &objc2_app_kit::NSView, out: &mut Vec<String>) {
+    if view.isHidden() {
+        return;
+    }
+    if let Ok(tf) = view.retain().downcast::<objc2_app_kit::NSTextField>() {
+        let s = tf.stringValue().to_string();
+        if !s.trim().is_empty() {
+            out.push(s);
+        }
+    } else if let Ok(btn) = view.retain().downcast::<objc2_app_kit::NSButton>() {
+        let t = btn.title().to_string();
+        if !t.trim().is_empty() {
+            out.push(t);
+        }
+    }
+    for sub in view.subviews().iter() {
+        collect_visible_text(&sub, out);
     }
 }
 
