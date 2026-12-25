@@ -345,10 +345,10 @@ fn byline(entry: &ShelfSong) -> String {
     let song = &entry.song;
     let mut parts = Vec::new();
     if !song.artists.is_empty() {
-        parts.push(song.artists.join(", "));
+        parts.push(song.artist_names());
     }
-    if let Some(extra) = entry.detail.as_ref().or(song.album.as_ref()) {
-        parts.push(extra.clone());
+    if let Some(extra) = entry.detail.as_deref().or(song.album_name()) {
+        parts.push(extra.to_string());
     }
     parts.join(" · ")
 }

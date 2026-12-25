@@ -138,7 +138,11 @@ pub async fn respond(line: &str, snapshot: &Snapshot, add: &AddFn) -> Value {
                 .collect();
             json!({
                 "ok": true,
-                "song": { "video_id": song.video_id.0, "title": song.title, "artists": song.artists },
+                "song": {
+                    "video_id": song.video_id.0,
+                    "title": song.title,
+                    "artists": song.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                },
                 "playlists": playlists,
             })
         }
@@ -268,6 +272,7 @@ async fn answer(stream: UnixStream, snapshot: &Mutex<Snapshot>, add: &AddFn) -> 
 mod tests {
     use super::*;
     use crate::app::{PlaylistPrivacy, PlaylistSummary, PlaylistsLoadState};
+    use crate::model::Credit;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncBufReadExt;
 
@@ -276,7 +281,7 @@ mod tests {
             video_id: VideoId("dQw4w9WgXcQ".into()),
             title: "Can I Call You Rose?".into(),
             thumbnail_url: None,
-            artists: vec!["Thee Sacred Souls".into()],
+            artists: vec![Credit::unlinked("Thee Sacred Souls")],
             album: None,
             duration_secs: Some(190),
         }

@@ -1,8 +1,9 @@
 use serde_json::Value;
 
-use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
+use crate::model::{Credit, HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
 use crate::song_search::{
-    SearchError, extract_plain_text, extract_video_id, reject_top_level_error,
+    SearchError, best_thumbnail, extract_plain_text, extract_video_id, reject_top_level_error,
+    run_browse_id,
 };
 
 pub fn parse_explore(body: &str) -> Result<HomeFeed, SearchError> {
@@ -62,16 +63,19 @@ fn parse_list_item(item: &Value) -> Option<ShelfSong> {
         .filter(|title| !title.is_empty())?;
     let (artists, detail) = column_text(1).map(split_byline).unwrap_or_default();
     let album = column_text(2)
-        .map(extract_plain_text)
-        .filter(|album| !album.is_empty());
+        .map(|text| Credit {
+            name: extract_plain_text(text),
+            browse_id: text
+                .pointer("/runs/0")
+                .and_then(|run| run_browse_id(run, "MUSIC_PAGE_TYPE_ALBUM")),
+        })
+        .filter(|album| !album.name.is_empty());
 
     Some(ShelfSong {
         song: Song {
             video_id: VideoId(video_id),
             title,
-            thumbnail_url: largest_thumbnail(
-                item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"),
-            ),
+            thumbnail_url: best_thumbnail(item.get("thumbnail")),
             artists,
             album,
             duration_secs: None,
@@ -81,7 +85,7 @@ fn parse_list_item(item: &Value) -> Option<ShelfSong> {
 }
 
 // "Dany Ome & Kevincito el 13 • 1.5M views" -> artists before the first bullet, the rest is detail
-fn split_byline(text: &Value) -> (Vec<String>, Option<String>) {
+fn split_byline(text: &Value) -> (Vec<Credit>, Option<String>) {
     let mut artists = Vec::new();
     let mut detail = String::new();
     let mut in_detail = false;
@@ -97,21 +101,14 @@ fn split_byline(text: &Value) -> (Vec<String>, Option<String>) {
         } else if !trimmed.is_empty()
             && (run.get("navigationEndpoint").is_some() || !matches!(trimmed, "," | "&"))
         {
-            artists.push(trimmed.to_owned());
+            artists.push(Credit {
+                name: trimmed.to_owned(),
+                browse_id: run_browse_id(run, "MUSIC_PAGE_TYPE_ARTIST"),
+            });
         }
     }
     let detail = detail.trim();
     (artists, (!detail.is_empty()).then(|| detail.to_owned()))
-}
-
-fn largest_thumbnail(images: Option<&Value>) -> Option<String> {
-    images?
-        .as_array()?
-        .iter()
-        .rev()
-        .filter_map(|image| image.get("url")?.as_str())
-        .find(|url| url.starts_with("https://"))
-        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -134,15 +131,21 @@ mod tests {
             trending[0].song.title,
             "FUERZA REGIDA X NETON VEGA - LA NOCHE PERFECTA (LIVE SESSION)"
         );
-        assert_eq!(trending[0].song.artists, ["FUERZA REGIDA"]);
+        assert_eq!(trending[0].song.artists, [Credit::unlinked("FUERZA REGIDA")]);
         assert_eq!(trending[0].detail.as_deref(), Some("3.6M views"));
         assert!(trending[0].song.thumbnail_url.as_deref().is_some_and(|url| url.starts_with("https://")));
 
-        assert_eq!(trending[1].song.artists, ["Dany Ome", "Kevincito el 13"]);
+        assert_eq!(
+            trending[1].song.artists,
+            [
+                Credit::linked("Dany Ome", "UCJQEm9t4KjDn-I8Fahf4Uqw"),
+                Credit::linked("Kevincito el 13", "UCDxpdRMANSbNf_Oy3FwBCRw"),
+            ]
+        );
         assert_eq!(trending[1].detail.as_deref(), Some("1.5M views"));
 
-        assert_eq!(trending[2].song.artists, ["Don Toliver"]);
-        assert_eq!(trending[2].song.album.as_deref(), Some("NITROUS"));
+        assert_eq!(trending[2].song.artists, [Credit::linked("Don Toliver", "UCSzWQmDsKG37iKN2vw1G-2Q")]);
+        assert_eq!(trending[2].song.album, Some(Credit::linked("NITROUS", "MPREb_guBwKxyD5gR")));
         assert_eq!(trending[2].detail, None);
 
     }

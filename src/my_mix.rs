@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::model::{ShelfSong, Song, VideoId};
+use crate::model::{Credit, ShelfSong, Song, VideoId};
 use crate::song_search::{
     SearchError, extract_plain_text, parse_duration_secs, reject_top_level_error,
 };
@@ -117,6 +117,7 @@ fn parse_queue_video(video: &Value) -> Option<ShelfSong> {
         .get("shortBylineText")
         .map(extract_plain_text)
         .filter(|artist| !artist.is_empty())
+        .map(Credit::unlinked)
         .into_iter()
         .collect();
     let duration_secs = video
@@ -164,7 +165,7 @@ mod tests {
         );
         let first = &songs[0].song;
         assert_eq!(first.title, "UWAIE - KAPO (Video Oficial)");
-        assert_eq!(first.artists, ["Kapo"]);
+        assert_eq!(first.artists, [Credit::unlinked("Kapo")]);
         assert_eq!(first.duration_secs, Some(172));
         assert!(first.thumbnail_url.as_deref().is_some_and(|url| url.starts_with("https://")));
         assert_eq!(songs[2].song.title, "NO CRY - KAPO (Visualizer)");

@@ -262,10 +262,10 @@ fn info_dictionary(track: &Track) -> Retained<NSDictionary<NSString, AnyObject>>
     let title = NSString::from_str(&song.title);
     info.insert(unsafe { MPMediaItemPropertyTitle }, &title);
 
-    let artist = NSString::from_str(&song.artists.join(", "));
+    let artist = NSString::from_str(&song.artist_names());
     info.insert(unsafe { MPMediaItemPropertyArtist }, &artist);
 
-    if let Some(album) = &song.album {
+    if let Some(album) = song.album_name() {
         info.insert(unsafe { MPMediaItemPropertyAlbumTitle }, &NSString::from_str(album));
     }
 

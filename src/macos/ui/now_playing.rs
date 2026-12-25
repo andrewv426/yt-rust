@@ -46,12 +46,10 @@ impl QueueRowModel {
         }
         parts.push(self.entry.song.title.clone());
         if !self.entry.song.artists.is_empty() {
-            parts.push(self.entry.song.artists.join(", "));
+            parts.push(self.entry.song.artist_names());
         }
-        if let Some(album) = &self.entry.song.album {
-            if !album.is_empty() {
-                parts.push(album.clone());
-            }
+        if let Some(album) = self.entry.song.album_name() {
+            parts.push(album.to_string());
         }
         if let Some(dur) = self.entry.song.duration_secs {
             parts.push(format_accessible_duration(dur));
@@ -171,7 +169,7 @@ impl QueueCellView {
         let artists = if row.entry.song.artists.is_empty() {
             "Unknown artist".to_string()
         } else {
-            row.entry.song.artists.join(", ")
+            row.entry.song.artist_names()
         };
         self.ivars()
             .subtitle
@@ -1404,7 +1402,7 @@ impl NowPlayingPanel {
             let artists = if entry.song.artists.is_empty() {
                 "Unknown artist".to_string()
             } else {
-                entry.song.artists.join(", ")
+                entry.song.artist_names()
             };
             self.subtitle_label
                 .setStringValue(&NSString::from_str(&artists));
