@@ -1217,9 +1217,9 @@ impl SelfTestRunner {
         if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_none() {
             return Err("typing 'dr' did not open suggestions".to_string());
         }
-        let header = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
-            .ok_or("missing content.header")?;
-        click_in_view(&header)?;
+        let outside = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.title")
+            .ok_or("missing bar.title")?;
+        click_in_view(&outside)?;
         if appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions").is_some() {
             return Err("clicking outside did not close suggestions".to_string());
         }
