@@ -53,6 +53,8 @@ Load the sidebar with `playlists.list(mine=true)` and the selected playlist with
 
 **Play a selection.** Double-clicking a row selects its queue entry and opens the Now Playing panel. The engine thread resolves a stream, opens a `BufferedHttpStream` that fetches 256 KB ranges with three workers (prioritizing the block the decoder is waiting on), and starts a decoder thread. The decoder demuxes with symphonia (MKV for WebM, ISO-MP4 for M4A), decodes Opus with `rusty-opus` and AAC with symphonia, and fills a 4-second PCM buffer. The rodio source never blocks the output callback. An empty buffer plays silence and reports Buffering. Loud masters are attenuated toward YouTube's `loudnessDb` target, and quiet ones are never boosted. Seeks clear the buffer and reposition the demuxer. Tag each load with a generation and accept its end event only once. Repeat-one applies on natural end, while explicit Next advances. Previous follows actual play history in shuffle mode. If no client can play a song, or the stream or output device fails, keep the row selected and offer Skip or Open on YouTube.
 
+**Publish to macOS Now Playing.** `macos/now_playing_center.rs` sets `MPNowPlayingInfoCenter` for the current entry (title, artists, album, duration, elapsed time, playback rate, and artwork once the thumbnail is cached) and registers `MPRemoteCommandCenter` handlers. Media keys, Control Center and MediaRemote apps such as Notched can then see the track and drive play, pause, next, previous, seek and stop. The center republishes on track, state, artwork or seek changes, not on every progress tick. System consumers only see the app from the bundled `.app`, whose bundle ID (`app.ytrust.YtRust`) identifies it; a bare `cargo run` has no identity. This path is implemented but not yet verified against a live packaged app.
+
 **Unlock Premium audio.** Connecting a Google Account via the single system-browser OAuth flow (`com.yt-rust.oauth`) also authenticates `StreamResolver` against YouTube's `TVHTML5` InnerTube clients with `Authorization: Bearer`. For YouTube Premium accounts this unlocks 256 kbps streams (`774` Opus / `141` AAC) using the 8-digit `*tcl` player script preprocessed once per YouTube player version (about 1.5 s in JavaScriptCore) and cached under `~/Library/Application Support/yt-rust/ejs`. Disconnecting drops back to anonymous playback.
 
 ## First build and performance checks
@@ -108,9 +110,13 @@ The source-test archive includes build inputs and fixtures. It excludes the deve
 
 ### Release decision
 
-**Accepted for personal use on Apple silicon.** The release targets macOS 14 or later. Open the disk image, drag the app into Applications, and launch it. Public Songs search and playback work while signed out. Run `Scripts/dmg.sh` to rebuild the ad-hoc-signed disk image. [Release image](dist/yt-rust.dmg)
+**Accepted for personal use on Apple silicon.** The release targets macOS 14 or later. Open the disk image, drag the app into Applications, and launch it. Public Songs search and playback work while signed out. Run `Scripts/dmg.sh` to rebuild the disk image. [Release image](dist/yt-rust.dmg)
+
+`Scripts/bundle.sh` signs with the first Apple Development certificate in the login keychain, so Keychain access carries over between builds. Without a certificate it falls back to ad-hoc signing, and macOS asks for the keychain password again after each rebuild. The certificate name, which includes the Apple ID email, is readable in the signed app. Set `YTRUST_CODESIGN_IDENTITY=-` to sign ad hoc before sharing a build.
 
 **Connect Google Account** opens the system browser. A configured installation goes directly to Google consent. On a fresh installation without a registered client, the browser opens Google Cloud's client setup. Enable YouTube Data API v3 in the project, configure its OAuth audience (add your Google account as a test user for an external app in testing), and create a **Desktop app** client. Download its JSON, return to yt-rust, and choose **Import Downloaded JSON…**. The app saves this registration and opens the browser for consent. To ship future builds with that one-time setup already complete, place the app's own desktop client file at `resources/google-client.json` before packaging. [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+Google expires the sign-in after 7 days while an external project's publishing status is **Testing**. To stay signed in, choose **Publish app** on the project's Audience page, then connect once more. [Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 | Check on the macOS 26.6.2 Tart guest | Observed result |
 |---|---|
@@ -121,4 +127,4 @@ The source-test archive includes build inputs and fixtures. It excludes the deve
 
 During review, playback progress updates moved the transport over the search field, and the video host painted over the Now Playing header. The transport now preserves its origin and the video host clips painting to its own bounds. The guest screenshot shows both controls during playback. [Now Playing](.build/vm-selftest/yt-rust.WQUE2Va1/03-now-playing.png)
 
-Production Google consent and playlist writes still need a configured account. The guest ran without audio output. Listening on hardware, release latency and power measurements, and runtime compatibility on macOS 14 remain unverified. This personal build uses ad-hoc signing and has no Apple notarization ticket.
+Production Google consent and playlist writes still need a configured account. The guest ran without audio output. Listening on hardware, release latency and power measurements, and runtime compatibility on macOS 14 remain unverified. This personal build has no Apple notarization ticket.

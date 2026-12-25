@@ -303,6 +303,8 @@ impl SelfTestRunner {
         let table = appkit::resolve_table_view(&table_view)
             .ok_or("content.table is not NSTableView")?;
 
+        let result_count = appkit::table_row_count(&table);
+
         // P-1: double-click row 0 ("YouTube Developers Live" / M7lc1UVf-VE).
         appkit::double_click_table_row(&table, 0)?;
 
@@ -363,17 +365,20 @@ impl SelfTestRunner {
         appkit::select_table_row(&table, 3)?;
         appkit::invoke_menu_item_by_title(self.mtm, &["Play Next"])?;
 
-        appkit::wait_until("queue header shows 4 items", Duration::from_secs(5), || {
+        let expected_queue_count = result_count + 3;
+        let expected_header = format!("Queue · {expected_queue_count}");
+        appkit::wait_until(&expected_header, Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.header")
-                .is_some_and(|v| appkit::extract_text(&v).contains("4"))
+                .is_some_and(|v| appkit::extract_text(&v) == expected_header)
         })?;
 
         let queue_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
             .ok_or("missing queue.table")?;
         let queue_table = appkit::resolve_table_view(&queue_view)
             .ok_or("queue.table is not NSTableView")?;
-        if appkit::table_row_count(&queue_table) != 4 {
-            return Err(format!("expected 4 queue rows, got {}", appkit::table_row_count(&queue_table)));
+        let queue_count = appkit::table_row_count(&queue_table);
+        if queue_count != expected_queue_count {
+            return Err(format!("expected {expected_queue_count} queue rows, got {queue_count}"));
         }
         let q1 = appkit::table_row_text(&queue_table, 1);
         if !q1.contains("Back In Black") {
@@ -410,6 +415,50 @@ impl SelfTestRunner {
                 .is_some_and(|v| appkit::extract_text(&v).contains("YouTube Developers Live"))
         })?;
 
+        let is_playing = |mtm, window: &NSWindow| {
+            appkit::find_view_by_id(mtm, window, "transport.playPause")
+                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
+        };
+        // Space toggles play/pause wherever focus is, except while typing in the search field.
+        {
+            let playing = || is_playing(self.mtm, &self.window);
+            let focus_targets = [
+                ("table", table_view.clone()),
+                ("seek slider", appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+                    .ok_or("missing transport.seek")?),
+                ("next button", appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.next")
+                    .ok_or("missing transport.next")?),
+            ];
+            for (name, view) in focus_targets {
+                appkit::focus_view(&self.window, &view);
+                let before = playing();
+                appkit::send_app_key_event(self.mtm, &self.window, " ", 49, NSEventModifierFlags::empty())?;
+                if playing() == before {
+                    return Err(format!("Space did not toggle playback with {name} focused"));
+                }
+                appkit::send_app_key_event(self.mtm, &self.window, " ", 49, NSEventModifierFlags::empty())?;
+                if playing() != before {
+                    return Err(format!("second Space did not restore playback with {name} focused"));
+                }
+            }
+        }
+
+        // Cmd+Right and Cmd+Left skip tracks from the keyboard.
+        let bar_title = |mtm, window: &NSWindow| {
+            appkit::find_visible_view_by_id(mtm, window, "bar.title")
+                .map(|v| appkit::extract_text(&v))
+                .unwrap_or_default()
+        };
+        appkit::focus_view(&self.window, &table_view);
+        appkit::send_app_key_event(self.mtm, &self.window, "\u{F703}", 124, NSEventModifierFlags::Command)?;
+        if !bar_title(self.mtm, &self.window).contains("Back In Black") {
+            return Err("Cmd+Right did not skip to the next track".to_string());
+        }
+        appkit::send_app_key_event(self.mtm, &self.window, "\u{F702}", 123, NSEventModifierFlags::Command)?;
+        if !bar_title(self.mtm, &self.window).contains("YouTube Developers Live") {
+            return Err("Cmd+Left did not return to the previous track".to_string());
+        }
+
         // Toggle shuffle and repeat buttons.
         let shuffle_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.shuffle")
             .ok_or("missing transport.shuffle")?;
@@ -418,10 +467,6 @@ impl SelfTestRunner {
             .ok_or("missing transport.repeat")?;
         appkit::click_control(&repeat_btn)?;
 
-        let is_playing = |mtm, window: &NSWindow| {
-            appkit::find_view_by_id(mtm, window, "transport.playPause")
-                .is_some_and(|v| appkit::extract_text(&v).to_lowercase().contains("pause"))
-        };
         if has_output {
             // P-6: Seek slider to 50% once playing.
             appkit::wait_until("playing before seek", Duration::from_secs(15), || {
