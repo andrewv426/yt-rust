@@ -21,9 +21,10 @@ use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlaylistSummar
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::QueueEntry;
 
+use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent,
+    ActionButton, ButtonStyle, EqualizerView, SurfaceView,
     color_divider, color_elevated, color_row_hover, color_row_selected,
     color_subdued, color_subdued_selected, color_surface, color_text, font_medium, font_regular, font_semibold,
     format_accessible_duration, increase_contrast, inset_rect, install_tracking_area, make_label,
@@ -183,7 +184,12 @@ impl QueueCellView {
         if row.is_current {
             self.ivars().eq.setHidden(false);
             self.ivars().eq.set_playing(row.is_playing);
-            self.ivars().title.setTextColor(Some(&color_accent()));
+            let title_col = if row.is_playing {
+                current_accent_color()
+            } else {
+                color_subdued()
+            };
+            self.ivars().title.setTextColor(Some(&title_col));
             self.ivars().subtitle.setTextColor(Some(&sub_col));
         } else {
             self.ivars().eq.set_playing(false);
@@ -1032,6 +1038,22 @@ impl NowPlayingPanel {
             cur = indices.indexGreaterThanIndex(cur);
         }
         (ids, songs)
+    }
+
+    pub fn sync_accent(&self) {
+        let rows = self.queue_delegate.ivars().rows.borrow();
+        for r in 0..rows.len() as isize {
+            if let Some(view) = self.queue_table.viewAtColumn_row_makeIfNecessary(0, r, false)
+                && let Ok(cell) = view.downcast::<QueueCellView>()
+                && let Some(model) = rows.get(r as usize)
+                && model.is_current
+            {
+                cell.ivars().eq.sync_accent();
+                if model.is_playing {
+                    cell.ivars().title.setTextColor(Some(&current_accent_color()));
+                }
+            }
+        }
     }
 
     fn stop_visible_equalizers(&self) {

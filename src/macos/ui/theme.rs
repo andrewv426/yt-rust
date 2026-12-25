@@ -8,7 +8,8 @@ use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceNameAccessibilityHighContrastAqua,
+    NSAccessibility, NSAppearance, NSAppearanceCustomization,
+    NSAppearanceNameAccessibilityHighContrastAqua,
     NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSBezierPath, NSButton, NSColor,
     NSCompositingOperation, NSControlSize, NSFocusRingType, NSFont, NSFontWeight,
@@ -24,7 +25,16 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, ns_string};
 use objc2_quartz_core::{
-    CAKeyframeAnimation, CALayer, CAMediaTiming, CATransaction, kCAAnimationDiscrete,
+    CABasicAnimation, CACurrentMediaTime, CAKeyframeAnimation, CALayer, CAMediaTiming,
+    CAShapeLayer, kCAAnimationDiscrete,
+};
+
+use super::accent::{
+    Accent, current_accent, current_accent_color, current_accent_on_art_color, is_view_dark,
+};
+use super::motion::{
+    CONTENT_DURATION, PLAY_PAUSE_DURATION, ease_out_timing, presented_bounds,
+    set_layer_background_color, set_shape_path, without_implicit_actions,
 };
 
 pub fn inset_rect(r: NSRect, dx: f64, dy: f64) -> NSRect {
@@ -679,6 +689,10 @@ pub struct ActionButtonIvars {
     symbol_name: RefCell<Option<String>>,
     symbol_size: Cell<f64>,
     avatar_bg: RefCell<Option<Retained<NSColor>>>,
+    dot_layer: RefCell<Option<Retained<CALayer>>>,
+    last_dot_key: Cell<Option<(Option<Accent>, bool)>>,
+    morph_layer: RefCell<Option<Retained<CAShapeLayer>>>,
+    morph_playing: Cell<Option<bool>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -694,6 +708,10 @@ impl Default for ActionButtonIvars {
             symbol_name: RefCell::new(None),
             symbol_size: Cell::new(16.0),
             avatar_bg: RefCell::new(None),
+            dot_layer: RefCell::new(None),
+            last_dot_key: Cell::new(None),
+            morph_layer: RefCell::new(None),
+            morph_playing: Cell::new(None),
             tracking_area: RefCell::new(None),
             on_click: RefCell::new(None),
         }
@@ -760,6 +778,19 @@ define_class!(
         fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
             self.ivars().hovered.set(false);
             NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.layout_overlay_layers();
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.sync_accent();
+            self.sync_morph_color();
         }
 
         #[unsafe(method(drawFocusRingMask))]
@@ -882,9 +913,7 @@ define_class!(
                 ButtonStyle::RoundIcon | ButtonStyle::RoundOutlined => {
                     if !enabled {
                         ink3()
-                    } else if self.ivars().is_accent_active.get() {
-                        color_accent()
-                    } else if hovered {
+                    } else if self.ivars().is_accent_active.get() || hovered {
                         ink()
                     } else {
                         ink2()
@@ -965,17 +994,11 @@ define_class!(
                 }
             }
 
-            if self.ivars().has_active_dot.get() {
-                color_accent().setFill();
-                let dot_rect = NSRect::new(
-                    NSPoint::new(
-                        (bounds.size.width - 4.0) * 0.5,
-                        (bounds.size.height - 5.0).max(0.0),
-                    ),
-                    NSSize::new(4.0, 4.0),
-                );
-                NSBezierPath::bezierPathWithOvalInRect(dot_rect).fill();
+            if self.ivars().morph_layer.borrow().is_some() {
+                self.sync_morph_color();
             }
+            self.layout_overlay_layers();
+            self.sync_accent();
         }
     }
 );
@@ -1057,16 +1080,141 @@ impl ActionButton {
     pub fn set_symbol(&self, symbol: &str, point_size: f64, ax_label: &str) {
         *self.ivars().symbol_name.borrow_mut() = Some(symbol.to_string());
         self.ivars().symbol_size.set(point_size);
+        self.ivars().morph_playing.set(None);
+        if let Some(layer) = self.ivars().morph_layer.borrow().as_ref() {
+            without_implicit_actions(|| layer.setHidden(true));
+        }
         self.setTitle(objc2_foundation::ns_string!(""));
         self.setAccessibilityLabel(Some(&NSString::from_str(ax_label)));
         self.setToolTip(Some(&NSString::from_str(ax_label)));
         NSView::setNeedsDisplay(self, true);
     }
 
+    pub fn set_play_pause_morph(&self, playing: bool, ax_label: &str) {
+        *self.ivars().symbol_name.borrow_mut() = None;
+        self.setTitle(objc2_foundation::ns_string!(""));
+        self.setAccessibilityLabel(Some(&NSString::from_str(ax_label)));
+        self.setToolTip(Some(&NSString::from_str(ax_label)));
+        self.setWantsLayer(true);
+
+        let layer = {
+            let mut slot = self.ivars().morph_layer.borrow_mut();
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let l = CAShapeLayer::new();
+                if let Some(root) = self.layer() {
+                    root.addSublayer(&l);
+                }
+                *slot = Some(l.clone());
+                l
+            }
+        };
+        let prev = self.ivars().morph_playing.replace(Some(playing));
+        let path = play_pause_path(playing);
+        self.layout_overlay_layers();
+        without_implicit_actions(|| {
+            layer.setHidden(self.ivars().is_loading.get());
+        });
+        set_shape_path(&layer, &path, PLAY_PAUSE_DURATION, prev.is_some() && prev != Some(playing));
+        self.sync_morph_color();
+        NSView::setNeedsDisplay(self, true);
+    }
+
     pub fn set_active_accent(&self, active: bool, show_dot: bool) {
         self.ivars().is_accent_active.set(active);
-        self.ivars().has_active_dot.set(show_dot);
+        let dot_changed = self.ivars().has_active_dot.replace(show_dot) != show_dot;
+        if dot_changed {
+            if show_dot {
+                self.setWantsLayer(true);
+                let mut slot = self.ivars().dot_layer.borrow_mut();
+                if slot.is_none() {
+                    let dot = CALayer::new();
+                    dot.setCornerRadius(2.0);
+                    if let Some(root) = self.layer() {
+                        root.addSublayer(&dot);
+                    }
+                    *slot = Some(dot);
+                }
+                drop(slot);
+                self.ivars().last_dot_key.set(None);
+                self.layout_overlay_layers();
+            } else if let Some(dot) = self.ivars().dot_layer.borrow().as_ref() {
+                without_implicit_actions(|| dot.setHidden(true));
+                self.ivars().last_dot_key.set(None);
+            }
+        }
+        if show_dot {
+            self.sync_accent();
+        }
         NSView::setNeedsDisplay(self, true);
+    }
+
+    pub fn sync_accent(&self) {
+        if !self.ivars().has_active_dot.get() {
+            if let Some(dot) = self.ivars().dot_layer.borrow().as_ref() {
+                without_implicit_actions(|| dot.setHidden(true));
+            }
+            return;
+        }
+        let dot = self.ivars().dot_layer.borrow().clone();
+        let Some(dot) = dot else {
+            return;
+        };
+        let next_key = (current_accent(), is_view_dark(self));
+        let prev_key = self.ivars().last_dot_key.get();
+        without_implicit_actions(|| dot.setHidden(false));
+        if prev_key == Some(next_key) {
+            return;
+        }
+        self.ivars().last_dot_key.set(Some(next_key));
+        set_layer_background_color(&dot, self, &current_accent_color(), prev_key.is_some());
+    }
+
+    fn sync_morph_color(&self) {
+        let layer = self.ivars().morph_layer.borrow().clone();
+        let Some(layer) = layer else {
+            return;
+        };
+        let color = if self.isEnabled() { ink() } else { ink3() };
+        let cg = RefCell::new(None);
+        let block = block2::StackBlock::new(|| {
+            *cg.borrow_mut() = Some(color.CGColor());
+        });
+        self.effectiveAppearance()
+            .performAsCurrentDrawingAppearance(&block);
+        if let Some(cg) = cg.into_inner() {
+            without_implicit_actions(|| {
+                layer.setFillColor(Some(&cg));
+                layer.setHidden(self.ivars().is_loading.get() || self.ivars().morph_playing.get().is_none());
+            });
+        }
+    }
+
+    fn layout_overlay_layers(&self) {
+        let bounds = self.bounds();
+        if let Some(dot) = self.ivars().dot_layer.borrow().as_ref() {
+            without_implicit_actions(|| {
+                dot.setFrame(NSRect::new(
+                    NSPoint::new(
+                        (bounds.size.width - 4.0) * 0.5,
+                        (bounds.size.height - 5.0).max(0.0),
+                    ),
+                    NSSize::new(4.0, 4.0),
+                ));
+            });
+        }
+        if let Some(morph) = self.ivars().morph_layer.borrow().as_ref() {
+            without_implicit_actions(|| {
+                morph.setFrame(NSRect::new(
+                    NSPoint::new(
+                        ((bounds.size.width - MORPH_BOX) * 0.5).round(),
+                        ((bounds.size.height - MORPH_BOX) * 0.5).round(),
+                    ),
+                    NSSize::new(MORPH_BOX, MORPH_BOX),
+                ));
+            });
+        }
     }
 
     pub fn set_loading(&self, loading: bool) {
@@ -1092,12 +1240,38 @@ impl ActionButton {
     }
 }
 
+const MORPH_BOX: f64 = 20.0;
+
+// matching 4-point subpaths from redesign/components.html so Core Animation can morph smoothly
+fn play_pause_path(playing: bool) -> Retained<NSBezierPath> {
+    let (a, b) = if playing {
+        (
+            [(5.0, 3.0), (8.6, 3.0), (8.6, 17.0), (5.0, 17.0)],
+            [(11.4, 3.0), (15.0, 3.0), (15.0, 17.0), (11.4, 17.0)],
+        )
+    } else {
+        (
+            [(5.0, 3.0), (11.0, 6.5), (11.0, 13.5), (5.0, 17.0)],
+            [(11.0, 6.5), (17.0, 10.0), (17.0, 10.0), (11.0, 13.5)],
+        )
+    };
+    let path = NSBezierPath::bezierPath();
+    for poly in [a, b] {
+        path.moveToPoint(NSPoint::new(poly[0].0, poly[0].1));
+        for pt in &poly[1..] {
+            path.lineToPoint(NSPoint::new(pt.0, pt.1));
+        }
+        path.closePath();
+    }
+    path
+}
+
 const EQ_SIZE: f64 = 16.0;
 const EQ_BAR_WIDTH: f64 = 2.5;
 const EQ_BAR_GAP: f64 = 2.0;
 const EQ_BAR_INSET: f64 = 2.0;
+const EQ_DOT_HEIGHT: f64 = EQ_BAR_WIDTH;
 const EQ_BAR_OFFSETS: [f64; 3] = [0.0, 2.1, 4.2];
-const EQ_PAUSED: [f64; 3] = [0.45, 0.85, 0.60];
 const EQ_STEPS: usize = 18;
 const EQ_STEP_SECS: f64 = 0.12;
 
@@ -1127,15 +1301,11 @@ fn eq_animation(offset: f64) -> Retained<CAKeyframeAnimation> {
     anim
 }
 
-fn without_implicit_actions(f: impl FnOnce()) {
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    f();
-    CATransaction::commit();
-}
-
 pub struct EqualizerViewIvars {
     playing: Cell<bool>,
+    on_art: Cell<bool>,
+    last_animating: Cell<bool>,
+    last_color_key: Cell<Option<(Option<Accent>, bool)>>,
     bars: [Retained<CALayer>; 3],
 }
 
@@ -1165,17 +1335,24 @@ define_class!(
             self.sync();
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.sync_accent();
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             if !reduce_motion() {
                 return;
             }
             let bounds = self.bounds();
+            let color = self.accent_color();
             if let Some(img) = symbol_with_color(
                 "speaker.wave.2.fill",
                 11.0,
                 unsafe { NSFontWeightSemibold },
-                &color_accent(),
+                &color,
             ) {
                 let sz = img.size();
                 let dx = (bounds.size.width - sz.width) * 0.5;
@@ -1188,7 +1365,6 @@ define_class!(
 
 impl EqualizerView {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let accent = color_accent().CGColor();
         let left = (EQ_SIZE - EQ_BAR_WIDTH * 3.0 - EQ_BAR_GAP * 2.0) * 0.5;
         let bars = std::array::from_fn(|i| {
             let bar = CALayer::new();
@@ -1196,13 +1372,18 @@ impl EqualizerView {
             bar.setPosition(NSPoint::new(left + i as f64 * (EQ_BAR_WIDTH + EQ_BAR_GAP), EQ_BAR_INSET));
             bar.setBounds(NSRect::new(
                 NSPoint::ZERO,
-                NSSize::new(EQ_BAR_WIDTH, eq_bar_height(EQ_PAUSED[i])),
+                NSSize::new(EQ_BAR_WIDTH, EQ_DOT_HEIGHT),
             ));
-            bar.setCornerRadius(1.0);
-            bar.setBackgroundColor(Some(&accent));
+            bar.setCornerRadius(EQ_BAR_WIDTH * 0.5);
             bar
         });
-        let this = Self::alloc(mtm).set_ivars(EqualizerViewIvars { playing: Cell::new(false), bars });
+        let this = Self::alloc(mtm).set_ivars(EqualizerViewIvars {
+            playing: Cell::new(false),
+            on_art: Cell::new(false),
+            last_animating: Cell::new(false),
+            last_color_key: Cell::new(None),
+            bars,
+        });
         let view: Retained<Self> = unsafe {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(EQ_SIZE, EQ_SIZE))]
         };
@@ -1213,7 +1394,15 @@ impl EqualizerView {
                 root.addSublayer(bar);
             }
         }
+        view.sync_accent();
         view
+    }
+
+    pub fn set_on_art(&self, on_art: bool) {
+        if self.ivars().on_art.replace(on_art) != on_art {
+            self.ivars().last_color_key.set(None);
+            self.sync_accent();
+        }
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -1221,20 +1410,112 @@ impl EqualizerView {
         self.sync();
     }
 
+    fn accent_color(&self) -> Retained<NSColor> {
+        if self.ivars().on_art.get() {
+            current_accent_on_art_color()
+        } else {
+            current_accent_color()
+        }
+    }
+
+    pub fn sync_accent(&self) {
+        let next_key = (current_accent(), is_view_dark(self));
+        let prev_key = self.ivars().last_color_key.get();
+        if prev_key == Some(next_key) {
+            return;
+        }
+        self.ivars().last_color_key.set(Some(next_key));
+        let color = self.accent_color();
+        let animate = prev_key.is_some();
+        for bar in &self.ivars().bars {
+            set_layer_background_color(bar, self, &color, animate);
+        }
+        if reduce_motion() {
+            self.setNeedsDisplay(true);
+        }
+    }
+
     fn sync(&self) {
+        self.sync_accent();
         let still = reduce_motion();
-        let animate = self.ivars().playing.get()
-            && !still
-            && !self.isHiddenOrHasHiddenAncestor()
-            && self.window().is_some();
-        let key = ns_string!("height");
+        let visible = !self.isHiddenOrHasHiddenAncestor() && self.window().is_some();
+        let animate = self.ivars().playing.get() && !still && visible;
+        let was_animating = self.ivars().last_animating.replace(animate);
+        let loop_key = ns_string!("height");
+        let grow_key = ns_string!("grow");
+        let settle_key = ns_string!("settle");
+        let h_path = ns_string!("bounds.size.height");
+
         without_implicit_actions(|| {
             for (bar, offset) in self.ivars().bars.iter().zip(EQ_BAR_OFFSETS) {
                 bar.setHidden(still);
-                if !animate {
-                    bar.removeAnimationForKey(key);
-                } else if unsafe { bar.animationForKey(key) }.is_none() {
-                    bar.addAnimation_forKey(&eq_animation(offset), Some(key));
+                if still || !visible {
+                    bar.removeAnimationForKey(grow_key);
+                    bar.removeAnimationForKey(loop_key);
+                    bar.removeAnimationForKey(settle_key);
+                    if !self.ivars().playing.get() {
+                        bar.setBounds(NSRect::new(
+                            NSPoint::ZERO,
+                            NSSize::new(EQ_BAR_WIDTH, EQ_DOT_HEIGHT),
+                        ));
+                    }
+                    continue;
+                }
+                if animate {
+                    if unsafe { bar.animationForKey(loop_key) }.is_some() {
+                        continue;
+                    }
+                    let target_h0 = eq_bar_height(eq_heights(offset)[0]);
+                    if !was_animating {
+                        let from_h = presented_bounds(bar).size.height;
+                        bar.removeAnimationForKey(settle_key);
+                        bar.setBounds(NSRect::new(
+                            NSPoint::ZERO,
+                            NSSize::new(EQ_BAR_WIDTH, target_h0),
+                        ));
+                        let grow = CABasicAnimation::animationWithKeyPath(Some(h_path));
+                        grow.setDuration(PLAY_PAUSE_DURATION);
+                        grow.setTimingFunction(Some(&ease_out_timing()));
+                        unsafe {
+                            grow.setFromValue(Some(&NSNumber::new_f64(from_h)));
+                            grow.setToValue(Some(&NSNumber::new_f64(target_h0)));
+                        }
+                        bar.addAnimation_forKey(&grow, Some(grow_key));
+                        let loop_anim = eq_animation(offset);
+                        loop_anim.setBeginTime(
+                            bar.convertTime_fromLayer(CACurrentMediaTime(), None)
+                                + PLAY_PAUSE_DURATION,
+                        );
+                        bar.addAnimation_forKey(&loop_anim, Some(loop_key));
+                    } else {
+                        bar.removeAnimationForKey(settle_key);
+                        bar.setBounds(NSRect::new(
+                            NSPoint::ZERO,
+                            NSSize::new(EQ_BAR_WIDTH, target_h0),
+                        ));
+                        bar.addAnimation_forKey(&eq_animation(offset), Some(loop_key));
+                    }
+                } else if was_animating {
+                    let from_h = presented_bounds(bar).size.height;
+                    bar.removeAnimationForKey(grow_key);
+                    bar.removeAnimationForKey(loop_key);
+                    bar.setBounds(NSRect::new(
+                        NSPoint::ZERO,
+                        NSSize::new(EQ_BAR_WIDTH, EQ_DOT_HEIGHT),
+                    ));
+                    let settle = CABasicAnimation::animationWithKeyPath(Some(h_path));
+                    settle.setDuration(CONTENT_DURATION);
+                    settle.setTimingFunction(Some(&ease_out_timing()));
+                    unsafe {
+                        settle.setFromValue(Some(&NSNumber::new_f64(from_h)));
+                        settle.setToValue(Some(&NSNumber::new_f64(EQ_DOT_HEIGHT)));
+                    }
+                    bar.addAnimation_forKey(&settle, Some(settle_key));
+                } else {
+                    bar.setBounds(NSRect::new(
+                        NSPoint::ZERO,
+                        NSSize::new(EQ_BAR_WIDTH, EQ_DOT_HEIGHT),
+                    ));
                 }
             }
         });
@@ -1364,6 +1645,17 @@ mod tests {
                 assert!((0.35..=1.0).contains(height));
                 assert!((next - height).abs() <= max_step);
             }
+        }
+        assert_eq!(EQ_DOT_HEIGHT, EQ_BAR_WIDTH);
+    }
+
+    #[test]
+    fn play_pause_morph_paths_match_element_count() {
+        let play = play_pause_path(false);
+        let pause = play_pause_path(true);
+        assert_eq!(play.elementCount(), pause.elementCount());
+        for i in 0..play.elementCount() {
+            assert_eq!(play.elementAtIndex(i), pause.elementAtIndex(i));
         }
     }
 }

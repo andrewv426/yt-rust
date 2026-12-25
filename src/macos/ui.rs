@@ -40,6 +40,7 @@ use crate::app::{
 use crate::model::{PlaylistId, Song};
 use crate::queue::RepeatMode;
 
+use accent::AccentController;
 use art::ArtCache;
 use crate::macos::now_playing_center::NowPlayingCenter;
 use library::LibraryPanel;
@@ -724,6 +725,8 @@ pub struct Ui {
     remove_modal: Rc<RefCell<Option<RemoveConfirmState>>>,
     local_modal: Rc<RefCell<LocalModalState>>,
     snapshot: Rc<RefCell<AppSnapshotForUi>>,
+    art_cache: ArtCache,
+    accent: AccentController,
     last_progress: Cell<Option<(u64, Option<f64>)>>,
     menus: MenuHandles,
 }
@@ -784,6 +787,7 @@ impl Ui {
         window.setContentView(Some(&root_view));
 
         let art_cache = ArtCache::new(mtm);
+        let accent = AccentController::new(&art_cache);
         let layout_prefs = Rc::new(RefCell::new(LayoutPreferences::load()));
         let cont_hook = Rc::new(RefCell::new(ContinuationHookState::default()));
         let remove_modal: Rc<RefCell<Option<RemoveConfirmState>>> = Rc::new(RefCell::new(None));
@@ -982,7 +986,7 @@ impl Ui {
         let library = Rc::new(LibraryPanel::new(
             mtm,
             send.clone(),
-            art_cache,
+            art_cache.clone(),
             {
                 let cb = on_toggle_collapse.clone();
                 move || cb()
@@ -1025,9 +1029,22 @@ impl Ui {
             remove_modal,
             local_modal,
             snapshot,
+            art_cache,
+            accent,
             last_progress: Cell::new(None),
             menus,
         };
+
+        {
+            let mp = ui.main_panel.clone();
+            let np = ui.now_playing.clone();
+            let pb = ui.player_bar.clone();
+            ui.accent.set_on_change(Rc::new(move || {
+                mp.sync_accent();
+                np.sync_accent();
+                pb.sync_accent();
+            }));
+        }
 
         ui.wire_layout_and_callbacks(
             app,
@@ -1785,8 +1802,9 @@ impl Ui {
             self.layout_prefs.borrow_mut().player_visible = app.player.column_visible;
         }
 
-        // Update menus
+        // Update menus and cover accent before rendering panels
         self.update_menus(app);
+        self.accent.sync(app, &self.art_cache);
 
         // Render panels
         self.topbar.render(app);

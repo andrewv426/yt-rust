@@ -15,9 +15,10 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use crate::app::Message;
 use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
 
+use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_row_hover,
+    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_row_hover,
     color_subdued, color_text, font_medium, font_mono_digits, font_regular, font_semibold,
     format_accessible_duration, format_duration, hex_color, install_tracking_area,
     is_pointer_in_view, make_label, rgba, symbol_with_color,
@@ -189,6 +190,7 @@ impl HomeItemView {
             play_glyph.setImage(Some(&img));
         }
         let eq = EqualizerView::new(mtm);
+        eq.set_on_art(true);
         for label in [&title, &subtitle, &rank, &duration] {
             label.setAccessibilityElement(false);
         }
@@ -278,19 +280,29 @@ impl HomeItemView {
     fn set_current(&self, current: bool, playing: bool) {
         let iv = self.ivars();
         let changed = iv.current.replace(current) != current || iv.playing.replace(playing) != playing;
-        if changed {
+        if changed || (current && playing) {
             let color = if !current {
                 color_text()
             } else if playing {
-                color_accent()
+                current_accent_color()
             } else {
                 color_subdued()
             };
             iv.title.setTextColor(Some(&color));
+        }
+        if changed {
             self.sync_ax_label();
             self.sync_visuals();
         }
         iv.eq.set_playing(current && playing);
+    }
+
+    fn sync_accent(&self) {
+        let iv = self.ivars();
+        if iv.current.get() && iv.playing.get() {
+            iv.title.setTextColor(Some(&current_accent_color()));
+        }
+        iv.eq.sync_accent();
     }
 
     fn set_hovered(&self, hovered: bool) {
@@ -460,6 +472,14 @@ impl HomeView {
         self.layout();
         if rebuilt {
             self.doc.scrollPoint(NSPoint::ZERO);
+        }
+    }
+
+    pub fn sync_accent(&self) {
+        for section in self.sections.borrow().iter() {
+            for item in &section.items {
+                item.sync_accent();
+            }
         }
     }
 

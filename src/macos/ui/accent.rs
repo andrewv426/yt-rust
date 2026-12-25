@@ -1,23 +1,47 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts::TAU;
+use std::ptr::NonNull;
+use std::rc::{Rc, Weak};
 
+use block2::RcBlock;
 use objc2::AnyThread;
+use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSBitmapFormat, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColorRenderingIntent,
-    NSColorSpace, NSCompositingOperation, NSGraphicsContext, NSImage, NSImageInterpolation,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAccessibilityHighContrastAqua,
+    NSAppearanceNameAccessibilityHighContrastDarkAqua, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSBitmapFormat, NSBitmapImageRep, NSCalibratedRGBColorSpace,
+    NSColor, NSColorRenderingIntent, NSColorSpace, NSCompositingOperation, NSGraphicsContext,
+    NSImage, NSImageInterpolation, NSView,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSArray, NSOperationQueue, NSPoint, NSRect, NSSize};
 
-use super::art::aspect_fill_rect;
+use crate::app::{App, PlaybackStatus, PlayerNotice};
+use crate::model::VideoId;
+
+use super::art::{ArtCache, ROW_ART_PX, artwork_url_for_px, aspect_fill_rect};
+use super::theme::{hex_color, ink, rgba};
 
 pub const SAMPLE_SIDE: usize = 32;
 const SAMPLE_PIXELS: usize = SAMPLE_SIDE * SAMPLE_SIDE;
-#[allow(dead_code)] // wired in by the room and player strip phases
 pub const SAMPLE_BYTES: usize = SAMPLE_PIXELS * 4;
 const HUE_BINS: usize = 24;
 const MIN_COLORED_PIXELS: f64 = SAMPLE_PIXELS as f64 * 0.04;
+pub const MAX_CACHED_ACCENTS: usize = 64;
+const HOME_ART_PX: u32 = 80;
+
+const ROOM_FALLBACK_DARK: Srgb = Srgb {
+    r: 0x18 as f64 / 255.0,
+    g: 0x18 as f64 / 255.0,
+    b: 0x17 as f64 / 255.0,
+};
+const ROOM_FALLBACK_LIGHT: Srgb = Srgb {
+    r: 0xEF as f64 / 255.0,
+    g: 0xEE as f64 / 255.0,
+    b: 0xEA as f64 / 255.0,
+};
 
 // srgb colour with channels in 0..=1
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Srgb {
     pub r: f64,
@@ -25,13 +49,377 @@ pub struct Srgb {
     pub b: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Accent {
     pub lit_dark: Srgb,
     pub lit_light: Srgb,
     pub room_dark: Srgb,
     pub room_light: Srgb,
+}
+
+// single source of truth: sampled accent only while audible playback runs
+pub fn active_accent(
+    status: PlaybackStatus,
+    has_current: bool,
+    unplayable: bool,
+    sampled: Option<Accent>,
+) -> Option<Accent> {
+    if has_current && !unplayable && status == PlaybackStatus::Playing {
+        sampled
+    } else {
+        None
+    }
+}
+
+pub fn dynamic_srgb(dark: Srgb, light: Srgb) -> Retained<NSColor> {
+    let provider = RcBlock::new(move |look: NonNull<NSAppearance>| -> NonNull<NSColor> {
+        let (aqua, dark_aqua, hc_aqua, hc_dark_aqua) = unsafe {
+            (
+                NSAppearanceNameAqua,
+                NSAppearanceNameDarkAqua,
+                NSAppearanceNameAccessibilityHighContrastAqua,
+                NSAppearanceNameAccessibilityHighContrastDarkAqua,
+            )
+        };
+        let names = NSArray::from_slice(&[aqua, dark_aqua, hc_aqua, hc_dark_aqua]);
+        let best = unsafe { look.as_ref() }.bestMatchFromAppearancesWithNames(&names);
+        let is_dark = best
+            .as_deref()
+            .is_some_and(|n| n == dark_aqua || n == hc_dark_aqua);
+        let c = if is_dark { dark } else { light };
+        NonNull::new(Retained::autorelease_ptr(rgba(c.r, c.g, c.b, 1.0))).unwrap()
+    });
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
+}
+
+pub fn is_view_dark(view: &NSView) -> bool {
+    let (aqua, dark_aqua, hc_aqua, hc_dark_aqua) = unsafe {
+        (
+            NSAppearanceNameAqua,
+            NSAppearanceNameDarkAqua,
+            NSAppearanceNameAccessibilityHighContrastAqua,
+            NSAppearanceNameAccessibilityHighContrastDarkAqua,
+        )
+    };
+    let names = NSArray::from_slice(&[aqua, dark_aqua, hc_aqua, hc_dark_aqua]);
+    view.effectiveAppearance()
+        .bestMatchFromAppearancesWithNames(&names)
+        .as_deref()
+        .is_some_and(|n| n == dark_aqua || n == hc_dark_aqua)
+}
+
+pub fn accent_color(accent: Option<Accent>) -> Retained<NSColor> {
+    match accent {
+        Some(a) => dynamic_srgb(a.lit_dark, a.lit_light),
+        None => ink(),
+    }
+}
+
+pub fn accent_on_art_color(accent: Option<Accent>) -> Retained<NSColor> {
+    match accent {
+        Some(a) => rgba(a.lit_dark.r, a.lit_dark.g, a.lit_dark.b, 1.0),
+        None => hex_color(0xEDECE9, 1.0),
+    }
+}
+
+pub fn room_color(accent: Option<Accent>) -> Retained<NSColor> {
+    match accent {
+        Some(a) => dynamic_srgb(a.room_dark, a.room_light),
+        None => dynamic_srgb(ROOM_FALLBACK_DARK, ROOM_FALLBACK_LIGHT),
+    }
+}
+
+thread_local! {
+    static ACTIVE_ACCENT: Cell<Option<Accent>> = const { Cell::new(None) };
+    static MAIN_ACCENT_CONTROLLER: RefCell<Option<Weak<RefCell<AccentControllerInner>>>> = const { RefCell::new(None) };
+}
+
+pub fn current_accent() -> Option<Accent> {
+    ACTIVE_ACCENT.with(Cell::get)
+}
+
+pub fn current_accent_color() -> Retained<NSColor> {
+    accent_color(current_accent())
+}
+
+pub fn current_accent_on_art_color() -> Retained<NSColor> {
+    accent_on_art_color(current_accent())
+}
+
+// room background fill for the listening room view
+pub fn current_room_color() -> Retained<NSColor> {
+    room_color(current_accent())
+}
+
+fn set_current_accent(accent: Option<Accent>) {
+    ACTIVE_ACCENT.with(|slot| slot.set(accent));
+}
+
+#[derive(Default)]
+pub struct AccentStore {
+    current_video_id: Option<VideoId>,
+    generation: u64,
+    entries: HashMap<VideoId, Option<Accent>>,
+    order: VecDeque<VideoId>,
+    in_flight: Option<(u64, VideoId)>,
+}
+
+impl AccentStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn select_song(&mut self, video_id: Option<&VideoId>) -> (u64, Option<Option<Accent>>) {
+        if video_id != self.current_video_id.as_ref() {
+            self.current_video_id = video_id.cloned();
+            self.generation += 1;
+            self.in_flight = None;
+        }
+        let cached = video_id.and_then(|vid| {
+            let val = self.entries.get(vid).copied()?;
+            self.touch(vid);
+            Some(val)
+        });
+        (self.generation, cached)
+    }
+
+    pub fn mark_in_flight(&mut self, generation: u64, video_id: VideoId) -> bool {
+        if generation != self.generation || self.current_video_id.as_ref() != Some(&video_id) {
+            return false;
+        }
+        if self.in_flight.as_ref() == Some(&(generation, video_id.clone())) {
+            return false;
+        }
+        self.in_flight = Some((generation, video_id));
+        true
+    }
+
+    // drops late results for any earlier song or generation
+    pub fn apply_result(
+        &mut self,
+        generation: u64,
+        video_id: VideoId,
+        accent: Option<Accent>,
+    ) -> bool {
+        if generation != self.generation || self.current_video_id.as_ref() != Some(&video_id) {
+            return false;
+        }
+        if self.in_flight.as_ref() == Some(&(generation, video_id.clone())) {
+            self.in_flight = None;
+        }
+        self.entries.insert(video_id.clone(), accent);
+        self.touch(&video_id);
+        while self.order.len() > MAX_CACHED_ACCENTS {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+        true
+    }
+
+    pub fn current_sampled(&self) -> Option<Accent> {
+        self.current_video_id
+            .as_ref()
+            .and_then(|vid| self.entries.get(vid).copied().flatten())
+    }
+
+    fn touch(&mut self, video_id: &VideoId) {
+        if let Some(pos) = self.order.iter().position(|v| v == video_id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(video_id.clone());
+    }
+}
+
+struct PendingArt {
+    generation: u64,
+    video_id: VideoId,
+    keys: [String; 3],
+}
+
+struct AccentControllerInner {
+    store: AccentStore,
+    pending_art: Option<PendingArt>,
+    playback: (PlaybackStatus, bool, bool),
+    on_change: Option<Rc<dyn Fn()>>,
+}
+
+#[derive(Clone)]
+pub struct AccentController {
+    inner: Rc<RefCell<AccentControllerInner>>,
+}
+
+impl AccentController {
+    pub fn new(art_cache: &ArtCache) -> Self {
+        let inner = Rc::new(RefCell::new(AccentControllerInner {
+            store: AccentStore::new(),
+            pending_art: None,
+            playback: (PlaybackStatus::Stopped, false, false),
+            on_change: None,
+        }));
+        MAIN_ACCENT_CONTROLLER.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::downgrade(&inner));
+        });
+        let controller = Self { inner };
+        let cb_ctrl = controller.clone();
+        art_cache.set_on_loaded(move |url, img| {
+            cb_ctrl.handle_art_loaded(url, img);
+        });
+        controller
+    }
+
+    pub fn set_on_change(&self, cb: Rc<dyn Fn()>) {
+        self.inner.borrow_mut().on_change = Some(cb);
+    }
+
+    pub fn sync(&self, app: &App, art_cache: &ArtCache) {
+        let now = app.now_playing();
+        let has_current = now.is_some();
+        let unplayable = matches!(app.player.notice, Some(PlayerNotice::Unplayable { .. }));
+        let vid = now.map(|e| &e.song.video_id);
+        let url = now
+            .and_then(|e| e.song.thumbnail_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (sample_req, active_changed, cb) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.playback = (app.player.status, has_current, unplayable);
+            let (generation, cached) = inner.store.select_song(vid);
+            let mut sample_req = None;
+            if let Some((vid, url)) = vid.zip(url) {
+                if cached.is_some() {
+                    inner.pending_art = None;
+                } else if let Some(img) = art_cache.cached_small_image(url) {
+                    inner.pending_art = None;
+                    if inner.store.mark_in_flight(generation, vid.clone()) {
+                        sample_req = Some((generation, vid.clone(), img));
+                    }
+                } else {
+                    let keys = [
+                        artwork_url_for_px(url, ROW_ART_PX),
+                        artwork_url_for_px(url, HOME_ART_PX),
+                        url.to_owned(),
+                    ];
+                    let same_pending = inner.pending_art.as_ref().is_some_and(|p| {
+                        p.generation == generation && p.video_id == *vid && p.keys == keys
+                    });
+                    if !same_pending {
+                        inner.pending_art = Some(PendingArt {
+                            generation,
+                            video_id: vid.clone(),
+                            keys,
+                        });
+                    }
+                }
+            } else {
+                inner.pending_art = None;
+            }
+            let next = active_accent(
+                app.player.status,
+                has_current,
+                unplayable,
+                inner.store.current_sampled(),
+            );
+            let changed = current_accent() != next;
+            if changed {
+                set_current_accent(next);
+            }
+            (sample_req, changed, inner.on_change.clone())
+        };
+
+        if cached_missing(vid, url, art_cache, &self.inner)
+            && let Some(url) = url
+        {
+            let _ = art_cache.ensure_loaded(url, ROW_ART_PX);
+        }
+        if let Some((generation, video_id, img)) = sample_req {
+            self.start_sample(generation, video_id, &img);
+        }
+        if active_changed && let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn handle_art_loaded(&self, url: &str, img: &NSImage) {
+        let req = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(pending) = inner.pending_art.as_ref() else {
+                return;
+            };
+            if !pending.keys.iter().any(|k| k == url) {
+                return;
+            }
+            let pending = inner.pending_art.take().unwrap();
+            if inner
+                .store
+                .mark_in_flight(pending.generation, pending.video_id.clone())
+            {
+                Some((pending.generation, pending.video_id))
+            } else {
+                None
+            }
+        };
+        if let Some((generation, video_id)) = req {
+            self.start_sample(generation, video_id, img);
+        }
+    }
+
+    fn start_sample(&self, generation: u64, video_id: VideoId, img: &NSImage) {
+        let Some(rgba) = image_to_rgba32(img) else {
+            Self::finish_sample(generation, video_id, None);
+            return;
+        };
+        std::thread::spawn(move || {
+            let sampled = sample_accent(&rgba);
+            let main_block = RcBlock::new(move || {
+                AccentController::finish_sample(generation, video_id.clone(), sampled);
+            });
+            unsafe {
+                NSOperationQueue::mainQueue().addOperationWithBlock(&main_block);
+            }
+        });
+    }
+
+    fn finish_sample(generation: u64, video_id: VideoId, sampled: Option<Accent>) {
+        let rc = MAIN_ACCENT_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()));
+        let Some(rc) = rc else {
+            return;
+        };
+        let cb = {
+            let mut inner = rc.borrow_mut();
+            if !inner.store.apply_result(generation, video_id, sampled) {
+                return;
+            }
+            let (status, has_current, unplayable) = inner.playback;
+            let next = active_accent(status, has_current, unplayable, inner.store.current_sampled());
+            if current_accent() == next {
+                return;
+            }
+            set_current_accent(next);
+            inner.on_change.clone()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+fn cached_missing(
+    vid: Option<&VideoId>,
+    url: Option<&str>,
+    art_cache: &ArtCache,
+    inner: &Rc<RefCell<AccentControllerInner>>,
+) -> bool {
+    let Some(vid) = vid else {
+        return false;
+    };
+    let Some(url) = url else {
+        return false;
+    };
+    let guard = inner.borrow();
+    guard.pending_art.as_ref().is_some_and(|p| p.video_id == *vid)
+        && art_cache.cached_small_image(url).is_none()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -42,7 +430,6 @@ struct HueBin {
 }
 
 // pure port of redesign/accent.py over straight srgb 32x32 rgba pixels
-#[allow(dead_code)]
 pub fn sample_accent(rgba: &[u8; SAMPLE_BYTES]) -> Option<Accent> {
     let mut bins = [HueBin::default(); HUE_BINS];
     let mut colored = 0usize;
@@ -105,7 +492,6 @@ pub fn sample_accent(rgba: &[u8; SAMPLE_BYTES]) -> Option<Accent> {
 }
 
 // center-crops and draws img into a 32x32 straight srgb rgba buffer
-#[allow(dead_code)]
 pub fn image_to_rgba32(img: &NSImage) -> Option<[u8; SAMPLE_BYTES]> {
     let img_size = img.size();
     if img_size.width <= 0.0
@@ -172,7 +558,6 @@ pub fn image_to_rgba32(img: &NSImage) -> Option<[u8; SAMPLE_BYTES]> {
     rgba32_from_bitmap_rep(&rep)
 }
 
-#[allow(dead_code)]
 fn rgba32_from_bitmap_rep(rep: &NSBitmapImageRep) -> Option<[u8; SAMPLE_BYTES]> {
     if rep.pixelsWide() != SAMPLE_SIDE as isize
         || rep.pixelsHigh() != SAMPLE_SIDE as isize
@@ -568,5 +953,117 @@ mod tests {
         assert!(converted[center] > 210, "expected P3->sRGB red shift, got {:?}", &converted[center..center + 4]);
         assert!(converted[center + 1] < 40, "expected P3->sRGB green drop, got {:?}", &converted[center..center + 4]);
         assert_eq!(converted[center + 3], 255);
+    }
+
+    #[test]
+    fn active_accent_only_returns_sampled_while_playing() {
+        let red = sample_accent(&solid([220, 40, 40, 255])).expect("red accent");
+        assert_eq!(active_accent(PlaybackStatus::Playing, true, false, Some(red)), Some(red));
+        assert_eq!(active_accent(PlaybackStatus::Playing, true, false, None), None);
+        assert_eq!(active_accent(PlaybackStatus::Playing, false, false, Some(red)), None);
+        assert_eq!(active_accent(PlaybackStatus::Playing, true, true, Some(red)), None);
+        assert_eq!(active_accent(PlaybackStatus::Paused, true, false, Some(red)), None);
+        assert_eq!(active_accent(PlaybackStatus::Stopped, true, false, Some(red)), None);
+        assert_eq!(active_accent(PlaybackStatus::Buffering, true, false, Some(red)), None);
+    }
+
+    #[test]
+    fn accent_store_drops_late_result_for_earlier_song() {
+        let red = sample_accent(&solid([220, 40, 40, 255])).expect("red accent");
+        let blue = sample_accent(&solid([40, 80, 220, 255])).expect("blue accent");
+        let a = VideoId("vid_a".into());
+        let b = VideoId("vid_b".into());
+
+        let mut store = AccentStore::new();
+        let (gen_a1, cached) = store.select_song(Some(&a));
+        assert_eq!(cached, None);
+        assert!(store.mark_in_flight(gen_a1, a.clone()));
+
+        // switching to b invalidates a's in-flight request
+        let (gen_b, _) = store.select_song(Some(&b));
+        assert!(!store.apply_result(gen_a1, a.clone(), Some(red)));
+        assert_eq!(store.current_sampled(), None);
+        assert!(!store.entries.contains_key(&a));
+
+        assert!(store.apply_result(gen_b, b.clone(), Some(blue)));
+        assert_eq!(store.current_sampled(), Some(blue));
+
+        // returning to a bumps generation, so the first request for a is still dropped
+        let (gen_a2, _) = store.select_song(Some(&a));
+        assert_ne!(gen_a1, gen_a2);
+        assert!(!store.apply_result(gen_a1, a.clone(), Some(red)));
+        assert_eq!(store.current_sampled(), None);
+        assert!(store.apply_result(gen_a2, a, Some(red)));
+        assert_eq!(store.current_sampled(), Some(red));
+    }
+
+    #[test]
+    fn accent_store_evicts_oldest_past_cache_limit() {
+        let red = sample_accent(&solid([220, 40, 40, 255])).expect("red accent");
+        let mut store = AccentStore::new();
+
+        for i in 0..MAX_CACHED_ACCENTS {
+            let vid = VideoId(format!("v{i}"));
+            let (generation, _) = store.select_song(Some(&vid));
+            assert!(store.apply_result(generation, vid, Some(red)));
+        }
+        assert_eq!(store.entries.len(), MAX_CACHED_ACCENTS);
+
+        // touch v0 so v1 becomes the oldest entry
+        let v0 = VideoId("v0".into());
+        let v1 = VideoId("v1".into());
+        let (_, cached) = store.select_song(Some(&v0));
+        assert_eq!(cached, Some(Some(red)));
+
+        for i in MAX_CACHED_ACCENTS..(MAX_CACHED_ACCENTS + 3) {
+            let vid = VideoId(format!("v{i}"));
+            let (generation, _) = store.select_song(Some(&vid));
+            assert!(store.apply_result(generation, vid, None));
+        }
+        assert_eq!(store.entries.len(), MAX_CACHED_ACCENTS);
+        assert!(store.entries.contains_key(&v0));
+        assert!(!store.entries.contains_key(&v1));
+        assert!(!store.entries.contains_key(&VideoId("v2".into())));
+        assert!(!store.entries.contains_key(&VideoId("v3".into())));
+    }
+
+    #[test]
+    fn accent_and_room_colors_resolve_for_dark_and_light() {
+        let red = sample_accent(&solid([220, 40, 40, 255])).expect("red accent");
+        let resolve = |color: &NSColor, name| -> Srgb {
+            let look = NSAppearance::appearanceNamed(name).expect("named appearance");
+            let out = RefCell::new(None);
+            let block = block2::StackBlock::new(|| {
+                *out.borrow_mut() = color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace());
+            });
+            look.performAsCurrentDrawingAppearance(&block);
+            let c = out.into_inner().expect("srgb");
+            Srgb {
+                r: c.redComponent(),
+                g: c.greenComponent(),
+                b: c.blueComponent(),
+            }
+        };
+        let near = |a: Srgb, b: Srgb| {
+            (a.r - b.r).abs() < 1e-3 && (a.g - b.g).abs() < 1e-3 && (a.b - b.b).abs() < 1e-3
+        };
+        let dark = unsafe { NSAppearanceNameDarkAqua };
+        let light = unsafe { NSAppearanceNameAqua };
+
+        assert!(near(resolve(&accent_color(Some(red)), dark), red.lit_dark));
+        assert!(near(resolve(&accent_color(Some(red)), light), red.lit_light));
+        assert!(near(resolve(&room_color(Some(red)), dark), red.room_dark));
+        assert!(near(resolve(&room_color(Some(red)), light), red.room_light));
+
+        assert!(near(
+            resolve(&accent_color(None), dark),
+            Srgb { r: 0xED as f64 / 255.0, g: 0xEC as f64 / 255.0, b: 0xE9 as f64 / 255.0 }
+        ));
+        assert!(near(
+            resolve(&accent_color(None), light),
+            Srgb { r: 0x17 as f64 / 255.0, g: 0x17 as f64 / 255.0, b: 0x15 as f64 / 255.0 }
+        ));
+        assert!(near(resolve(&room_color(None), dark), ROOM_FALLBACK_DARK));
+        assert!(near(resolve(&room_color(None), light), ROOM_FALLBACK_LIGHT));
     }
 }

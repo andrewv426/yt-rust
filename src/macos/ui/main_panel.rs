@@ -29,12 +29,13 @@ use crate::app::{
 use crate::catalog::MAX_SEARCH_MATCHES;
 use crate::model::{CatalogKind, CatalogRequest, PlaylistId, PlaylistItemId, Song, VideoId};
 
+use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::home::HomeView;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
+    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_divider,
     color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border,
     color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
@@ -784,7 +785,7 @@ impl TitleCellView {
             color_subdued()
         } else if self.ivars().is_current.get() {
             if self.ivars().is_playing.get() {
-                color_accent()
+                current_accent_color()
             } else {
                 color_subdued()
             }
@@ -2529,6 +2530,29 @@ impl MainPanel {
                 unsafe { sp.startAnimation(None) };
             }
         }));
+    }
+
+    pub fn sync_accent(&self) {
+        self.home.sync_accent();
+        for r in 0..self.table_view.numberOfRows() {
+            if let Some(rv) = self.table_view.rowViewAtRow_makeIfNecessary(r, false)
+                && let Some(view) = rv.downcast_ref::<TrackRowView>()
+            {
+                let selected = view.isSelected();
+                for sv in view.subviews().iter() {
+                    match sv.downcast::<IndexCellView>() {
+                        Ok(ic) => ic.ivars().eq.sync_accent(),
+                        Err(sv) => {
+                            if let Ok(host) = sv.downcast::<TitleCellHost>()
+                                && let Some(title) = host.title()
+                            {
+                                title.set_selected(selected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn focus_table_and_select_first(&self) {

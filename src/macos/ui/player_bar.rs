@@ -22,9 +22,11 @@ use crate::app::{App, Message, PlaybackStatus, PlayerNotice};
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::RepeatMode;
 
+use super::accent::{Accent, current_accent, current_accent_color, is_view_dark};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::motion::set_layer_background_color;
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, canvas, color_accent, font_medium, font_mono_digits,
+    ActionButton, ButtonStyle, SurfaceView, canvas, font_medium, font_mono_digits,
     font_regular, format_time_f64, hairline, increase_contrast, ink, ink2, inset_rect,
     install_tracking_area, is_pointer_in_view, make_label, reduce_motion,
 };
@@ -52,7 +54,7 @@ const VOL_STEP: f64 = 0.05;
 
 // single place for the seam fill color so the cover accent task can plug into it
 fn seam_fill_color() -> Retained<NSColor> {
-    color_accent()
+    current_accent_color()
 }
 
 fn notice_title_text(message: &str) -> &'static str {
@@ -330,6 +332,7 @@ pub struct SeamSliderIvars {
     last_sweep_width: Cell<f64>,
     last_sweep_mode: Cell<SeamSweepMode>,
     last_seam_state: Cell<Option<SeamState>>,
+    last_accent_key: Cell<Option<(Option<Accent>, bool)>>,
     force_seek: Cell<bool>,
     observed_window: RefCell<Option<Weak<NSWindow>>>,
     observer: RefCell<Option<Weak<PlayerBarObserver>>>,
@@ -615,6 +618,7 @@ impl SeamSlider {
             last_sweep_width: Cell::new(0.0),
             last_sweep_mode: Cell::new(SeamSweepMode::Hidden),
             last_seam_state: Cell::new(None),
+            last_accent_key: Cell::new(None),
             force_seek: Cell::new(false),
             observed_window: RefCell::new(None),
             observer: RefCell::new(None),
@@ -814,18 +818,32 @@ impl SeamSlider {
         }
     }
 
+    fn sync_accent(&self) {
+        let next_key = (current_accent(), is_view_dark(self));
+        let prev_key = self.ivars().last_accent_key.get();
+        if prev_key == Some(next_key) {
+            return;
+        }
+        self.ivars().last_accent_key.set(Some(next_key));
+        set_layer_background_color(
+            &self.ivars().fill_layer,
+            self,
+            &seam_fill_color(),
+            prev_key.is_some(),
+        );
+    }
+
     fn refresh_colors(&self) {
         without_implicit_actions(|| {
             self.ivars()
                 .rail_layer
                 .setBackgroundColor(Some(&hairline().CGColor()));
             self.ivars()
-                .fill_layer
-                .setBackgroundColor(Some(&seam_fill_color().CGColor()));
-            self.ivars()
                 .sweep_layer
                 .setBackgroundColor(Some(&ink2().CGColor()));
         });
+        self.ivars().last_accent_key.set(None);
+        self.sync_accent();
     }
 
     fn sync_layer_width(&self, width: f64) {
@@ -1505,7 +1523,7 @@ impl PlayerBar {
         }
 
         let play_pause_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        play_pause_btn.set_symbol("play.fill", 16.5, "Play");
+        play_pause_btn.set_play_pause_morph(false, "Play");
         play_pause_btn.setAccessibilityIdentifier(Some(ns_string!("transport.playPause")));
         {
             let send = send.clone();
@@ -2063,7 +2081,12 @@ impl PlayerBar {
             );
             self.track_title
                 .setStringValue(&NSString::from_str(&entry.song.title));
-            self.track_title.setTextColor(Some(&ink()));
+            let title_color = if app.player.status == PlaybackStatus::Playing && notice_msg.is_none() {
+                current_accent_color()
+            } else {
+                ink()
+            };
+            self.track_title.setTextColor(Some(&title_color));
             let artists = if entry.song.artists.is_empty() {
                 "Unknown artist".to_string()
             } else {
@@ -2121,11 +2144,8 @@ impl PlayerBar {
         );
         if self.last_is_playing.get() != Some(is_playing) {
             self.last_is_playing.set(Some(is_playing));
-            if is_playing {
-                self.play_pause_btn.set_symbol("pause.fill", 16.5, "Pause");
-            } else {
-                self.play_pause_btn.set_symbol("play.fill", 16.5, "Play");
-            }
+            self.play_pause_btn
+                .set_play_pause_morph(is_playing, if is_playing { "Pause" } else { "Play" });
         }
 
         self.repeat_btn.setEnabled(has_current);
@@ -2239,8 +2259,23 @@ impl PlayerBar {
             NSView::setNeedsDisplay(&self.volume_slider, true);
         }
 
+        self.sync_accent();
         self.sync_seam(app);
         self.layout(self.view.bounds().size.width);
+    }
+
+    pub fn sync_accent(&self) {
+        self.seek_slider.sync_accent();
+        self.shuffle_btn.sync_accent();
+        self.repeat_btn.sync_accent();
+        if self.current_song.borrow().is_some() {
+            let color = if current_accent().is_some() {
+                current_accent_color()
+            } else {
+                ink()
+            };
+            self.track_title.setTextColor(Some(&color));
+        }
     }
 }
 
