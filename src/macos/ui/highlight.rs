@@ -18,8 +18,8 @@ pub struct RowHighlight {
     hovered_row: Cell<Option<isize>>,
     selection_row: Cell<Option<isize>>,
     visible: Cell<bool>,
-    inset_x: f64,
-    inset_y: f64,
+    inset_x: Cell<f64>,
+    inset_y: Cell<f64>,
 }
 
 impl RowHighlight {
@@ -34,9 +34,14 @@ impl RowHighlight {
             hovered_row: Cell::new(None),
             selection_row: Cell::new(None),
             visible: Cell::new(false),
-            inset_x,
-            inset_y,
+            inset_x: Cell::new(inset_x),
+            inset_y: Cell::new(inset_y),
         }
+    }
+
+    pub fn set_insets(&self, inset_x: f64, inset_y: f64) {
+        self.inset_x.set(inset_x);
+        self.inset_y.set(inset_y);
     }
 
     pub fn hovered_row(&self) -> Option<isize> {
@@ -78,7 +83,7 @@ impl RowHighlight {
         };
         let target = hovered.or(selection);
         let target = target.filter(|&row| row >= 0 && row < table.numberOfRows());
-        let rect = target.map(|row| inset_rect(table.rectOfRow(row), self.inset_x, self.inset_y));
+        let rect = target.map(|row| inset_rect(table.rectOfRow(row), self.inset_x.get(), self.inset_y.get()));
         let valid_rect = rect.filter(|r| r.size.width > 0.0 && r.size.height > 0.0);
 
         let Some((row, rect)) = target.zip(valid_rect) else {

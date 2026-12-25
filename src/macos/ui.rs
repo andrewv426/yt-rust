@@ -940,6 +940,19 @@ impl Ui {
             })
         };
         main_panel.set_on_add_to_playlist(on_add_to_playlist.clone());
+        main_panel.set_on_announce(announce_text);
+        {
+            let tb_s = topbar.clone();
+            main_panel.set_on_header_scrolled(move |scrolled| tb_s.set_header_scrolled(scrolled));
+        }
+        {
+            let tb_f = topbar.clone();
+            let send_f = send.clone();
+            main_panel.set_on_focus_search(move || {
+                send_f(Message::SelectSidebar(SidebarSelection::Search));
+                tb_f.focus_search();
+            });
+        }
 
         let now_playing = Rc::new(NowPlayingPanel::new(
             mtm,
@@ -1125,6 +1138,9 @@ impl Ui {
                     (lw, mw, pw, rail, p_vis)
                 };
 
+                let prev_lib_w = lib.view.frame().size.width;
+                let prev_main_w = mc.frame().size.width;
+                let prev_player_hidden = np.view.isHidden();
                 lib.set_rail_mode(rail);
                 lib.view.setFrame(NSRect::new(
                     NSPoint::ZERO,
@@ -1147,6 +1163,12 @@ impl Ui {
                     ));
                 } else {
                     np.view.setHidden(true);
+                }
+                if (prev_lib_w - lib_w).abs() > 0.5
+                    || (prev_main_w - main_w).abs() > 0.5
+                    || prev_player_hidden == p_vis
+                {
+                    sv.setNeedsDisplay(true);
                 }
 
                 lib.layout();
@@ -1667,6 +1689,7 @@ impl Ui {
             &self.library.account_btn,
             &self.topbar.back_btn,
             &self.topbar.search_field,
+            &self.topbar.play_btn,
             &self.main_panel.banner_action_btn,
             &self.main_panel.banner_close_btn,
             &self.main_panel.play_playlist_btn,

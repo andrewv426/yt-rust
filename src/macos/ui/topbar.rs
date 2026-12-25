@@ -11,19 +11,27 @@ use objc2_app_kit::{
     NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSPoint, NSRect,
-    NSSize, NSString, ns_string,
+    NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSNumber, NSPoint,
+    NSRect, NSSize, NSString, NSTimer, ns_string,
+};
+use objc2_quartz_core::{
+    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
+    kCAMediaTimingFunctionEaseOut,
 };
 
-use crate::app::{App, Message, SidebarSelection};
+use crate::app::{App, CatalogContent, Message, PlaylistContentState, PlaylistItemKind, SidebarSelection};
+use crate::model::CatalogKind;
 
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_row_hover,
-    color_subdued, color_text, font_regular, inset_rect, install_tracking_area, is_pointer_in_view,
-    symbol_with_color,
+    color_subdued, color_text, font_regular, font_semibold, inset_rect, install_tracking_area,
+    is_pointer_in_view, make_label, reduce_motion, symbol_with_color,
 };
 
 pub const TOOLBAR_H: f64 = 48.0;
+const COND_FADE_SECS: f64 = 0.12;
+const MIN_SEARCH_W_WITH_TITLE: f64 = 200.0;
+const MIN_COND_W: f64 = 94.0;
 
 pub struct SearchBoxIvars {
     hovered: Cell<bool>,
@@ -360,6 +368,16 @@ pub struct TopBar {
     pub search_field: Retained<GlobalSearchField>,
     #[allow(dead_code)]
     search_delegate: Retained<SearchFieldDelegate>,
+    cond_view: Retained<SurfaceView>,
+    pub play_btn: Retained<ActionButton>,
+    title_label: Retained<NSTextField>,
+    cond_has_content: Cell<bool>,
+    cond_scrolled_past: Cell<bool>,
+    cond_fits: Cell<bool>,
+    cond_visible: Rc<Cell<bool>>,
+    cond_anim_gen: Rc<Cell<u64>>,
+    cond_is_catalog: Rc<Cell<bool>>,
+    cond_title: RefCell<String>,
     last_sidebar_is_search: Rc<Cell<bool>>,
 }
 
@@ -444,7 +462,7 @@ impl TopBar {
         }
 
         {
-            let send_box_click = send;
+            let send_box_click = send.clone();
             let field_weak = Weak::from_retained(&search_field);
             let is_search_flag = last_sidebar_is_search.clone();
             *search_box.ivars().on_click.borrow_mut() = Some(Box::new(move || {
@@ -463,6 +481,39 @@ impl TopBar {
         search_box.addSubview(&search_field);
         view.addSubview(&search_box);
 
+        let cond_view = SurfaceView::new(mtm);
+        cond_view.set_background(None);
+        cond_view.set_blocks_window_drag(false);
+        cond_view.setHidden(true);
+        if let Some(layer) = cond_view.layer() {
+            layer.setOpacity(0.0);
+        }
+
+        let cond_is_catalog = Rc::new(Cell::new(false));
+        let play_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        play_btn.set_symbol("play.fill", 12.0, "Play playlist");
+        play_btn.setAccessibilityIdentifier(Some(ns_string!("toolbar.play")));
+        {
+            let send_play = send.clone();
+            let is_cat = cond_is_catalog.clone();
+            play_btn.set_on_click(move || {
+                if is_cat.get() {
+                    send_play(Message::PlayCatalog);
+                } else {
+                    send_play(Message::PlayPlaylist);
+                }
+            });
+        }
+
+        let title_label = make_label(mtm, "", &font_semibold(13.0), &color_text());
+        title_label.setMaximumNumberOfLines(1);
+        title_label.setUsesSingleLineMode(true);
+        title_label.setAccessibilityIdentifier(Some(ns_string!("toolbar.title")));
+
+        cond_view.addSubview(&play_btn);
+        cond_view.addSubview(&title_label);
+        view.addSubview(&cond_view);
+
         Self {
             view,
             back_btn,
@@ -470,6 +521,16 @@ impl TopBar {
             search_icon,
             search_field,
             search_delegate,
+            cond_view,
+            play_btn,
+            title_label,
+            cond_has_content: Cell::new(false),
+            cond_scrolled_past: Cell::new(false),
+            cond_fits: Cell::new(false),
+            cond_visible: Rc::new(Cell::new(false)),
+            cond_anim_gen: Rc::new(Cell::new(0)),
+            cond_is_catalog,
+            cond_title: RefCell::new(String::new()),
             last_sidebar_is_search,
         }
     }
@@ -506,6 +567,71 @@ impl TopBar {
         set_search_icon_focused(&self.search_icon, is_focused);
     }
 
+    pub fn set_header_scrolled(&self, scrolled: bool) {
+        if self.cond_scrolled_past.replace(scrolled) != scrolled {
+            self.layout(self.view.bounds().size.width);
+        }
+    }
+
+    fn sync_cond_visibility(&self) {
+        let want = self.cond_has_content.get() && self.cond_scrolled_past.get() && self.cond_fits.get();
+        if self.cond_visible.replace(want) == want {
+            return;
+        }
+        let next_gen = self.cond_anim_gen.get().wrapping_add(1);
+        self.cond_anim_gen.set(next_gen);
+
+        let Some(layer) = self.cond_view.layer() else {
+            self.cond_view.setHidden(!want);
+            return;
+        };
+        let from_opacity = unsafe {
+            layer
+                .presentationLayer()
+                .map(|p| p.opacity())
+                .unwrap_or_else(|| layer.opacity())
+        };
+        let key = ns_string!("opacity");
+        if reduce_motion() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.removeAnimationForKey(key);
+            layer.setOpacity(if want { 1.0 } else { 0.0 });
+            CATransaction::commit();
+            self.cond_view.setHidden(!want);
+            return;
+        }
+
+        let target = if want { 1.0 } else { 0.0 };
+        if want {
+            self.cond_view.setHidden(false);
+        }
+        add_opacity_fade(&layer, from_opacity, target);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setOpacity(target);
+        CATransaction::commit();
+        if !want {
+            let cv_w = Weak::from_retained(&self.cond_view);
+            let vis_flag = self.cond_visible.clone();
+            let gen_flag = self.cond_anim_gen.clone();
+            let block = block2::RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+                if gen_flag.get() == next_gen && !vis_flag.get()
+                    && let Some(cv) = cv_w.load()
+                {
+                    cv.setHidden(true);
+                }
+            });
+            unsafe {
+                let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                    COND_FADE_SECS,
+                    false,
+                    &block,
+                );
+            }
+        }
+    }
+
     pub fn layout(&self, width: f64) {
         self.view
             .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, TOOLBAR_H)));
@@ -522,7 +648,36 @@ impl TopBar {
             pad_x - 6.0 + 28.0 + 4.0
         };
 
-        let box_w = (width - search_x - pad_x).clamp(120.0, 420.0);
+        let box_w = if self.cond_has_content.get() && self.cond_scrolled_past.get() {
+            let gap = 16.0;
+            let title_w = self.title_label.sizeThatFits(NSSize::new(width, 24.0)).width;
+            let desired = (28.0 + 6.0 + title_w.ceil() + 2.0).min((width * 0.45).floor());
+            let avail_for_cond = width - search_x - pad_x - gap - MIN_SEARCH_W_WITH_TITLE;
+            let cond_w = desired.min(avail_for_cond);
+            if cond_w >= MIN_COND_W {
+                self.cond_fits.set(true);
+                self.cond_view.setFrame(NSRect::new(
+                    NSPoint::new(width - pad_x - cond_w, (TOOLBAR_H - 28.0) * 0.5),
+                    NSSize::new(cond_w, 28.0),
+                ));
+                self.play_btn.setFrame(NSRect::new(
+                    NSPoint::ZERO,
+                    NSSize::new(28.0, 28.0),
+                ));
+                self.title_label.setFrame(NSRect::new(
+                    NSPoint::new(34.0, 5.0),
+                    NSSize::new((cond_w - 34.0).max(0.0), 18.0),
+                ));
+                (width - search_x - pad_x - gap - cond_w).clamp(MIN_SEARCH_W_WITH_TITLE, 420.0)
+            } else {
+                self.cond_fits.set(false);
+                (width - search_x - pad_x).clamp(120.0, 420.0)
+            }
+        } else {
+            self.cond_fits.set(false);
+            (width - search_x - pad_x).clamp(120.0, 420.0)
+        };
+
         self.search_box.setFrame(NSRect::new(
             NSPoint::new(search_x, (TOOLBAR_H - 32.0) * 0.5),
             NSSize::new(box_w, 32.0),
@@ -533,6 +688,7 @@ impl TopBar {
             NSPoint::new(34.0, 7.0),
             NSSize::new((box_w - 44.0).max(60.0), 18.0),
         ));
+        self.sync_cond_visibility();
     }
 
     pub fn render(&self, app: &App) {
@@ -546,12 +702,70 @@ impl TopBar {
                 .setStringValue(&NSString::from_str(&app.search_input));
         }
 
+        let cond_changed = if let Some(view) = app.catalog.last() {
+            let title = view.title().to_string();
+            let can_play = matches!(&view.content, CatalogContent::Loaded(p) if !p.songs.is_empty());
+            let label = match view.request.kind() {
+                CatalogKind::Artist => "Play artist",
+                CatalogKind::Album => "Play album",
+            };
+            self.cond_is_catalog.set(true);
+            let changed = !self.cond_has_content.replace(true)
+                || *self.cond_title.borrow() != title;
+            *self.cond_title.borrow_mut() = title.clone();
+            self.title_label.setStringValue(&NSString::from_str(&title));
+            self.title_label.setTextColor(Some(&color_text()));
+            self.play_btn.set_symbol("play.fill", 12.0, label);
+            self.play_btn.setEnabled(can_play);
+            changed
+        } else if matches!(app.sidebar_selection, SidebarSelection::Playlist(_)) {
+            let (title, _) = app.window_title_and_subtitle();
+            let can_play = matches!(
+                app.playlist_content(),
+                Some(PlaylistContentState::Loaded { entries, .. })
+                    if entries.iter().any(|e| matches!(e.kind, PlaylistItemKind::Playable(_)))
+            );
+            self.cond_is_catalog.set(false);
+            let changed = !self.cond_has_content.replace(true)
+                || *self.cond_title.borrow() != title;
+            *self.cond_title.borrow_mut() = title.clone();
+            self.title_label.setStringValue(&NSString::from_str(&title));
+            self.title_label.setTextColor(Some(&color_text()));
+            self.play_btn.set_symbol("play.fill", 12.0, "Play playlist");
+            self.play_btn.setEnabled(can_play);
+            changed
+        } else {
+            let changed = self.cond_has_content.replace(false);
+            if changed {
+                self.cond_title.borrow_mut().clear();
+            }
+            changed
+        };
+
         let show_back = !app.catalog.is_empty();
-        if self.back_btn.isHidden() == show_back {
+        let back_changed = self.back_btn.isHidden() == show_back;
+        if back_changed {
             self.back_btn.setHidden(!show_back);
+        }
+        if back_changed || cond_changed {
             self.layout(self.view.bounds().size.width);
+        } else {
+            self.sync_cond_visibility();
         }
         set_search_icon_focused(&self.search_icon, self.is_search_focused());
         self.search_box.setNeedsDisplay(true);
     }
+}
+
+fn add_opacity_fade(layer: &CALayer, from: f32, to: f32) {
+    let key = ns_string!("opacity");
+    let anim = CABasicAnimation::animationWithKeyPath(Some(key));
+    anim.setDuration(COND_FADE_SECS);
+    let curve = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+    anim.setTimingFunction(Some(&curve));
+    unsafe {
+        anim.setFromValue(Some(&NSNumber::new_f32(from)));
+        anim.setToValue(Some(&NSNumber::new_f32(to)));
+    }
+    layer.addAnimation_forKey(&anim, Some(key));
 }
