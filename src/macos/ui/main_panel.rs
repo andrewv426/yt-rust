@@ -1331,7 +1331,6 @@ pub struct MainPanel {
     search_title_label: Retained<NSTextField>,
     search_subtitle_label: Retained<NSTextField>,
     match_btns: Vec<Retained<ActionButton>>,
-    back_btn: Retained<ActionButton>,
     playlist_cover: Retained<ArtView>,
     playlist_kind_label: Retained<NSTextField>,
     playlist_title_label: Retained<NSTextField>,
@@ -1482,16 +1481,6 @@ impl MainPanel {
                 btn
             })
             .collect();
-
-        let back_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        back_btn.set_symbol("chevron.left", 15.0, "Back");
-        back_btn.setAccessibilityIdentifier(Some(ns_string!("content.back")));
-        back_btn.setHidden(true);
-        {
-            let send = send.clone();
-            back_btn.set_on_click(move || send(Message::CatalogBack));
-        }
-        header_view.addSubview(&back_btn);
 
         header_view.addSubview(&search_title_label);
         header_view.addSubview(&search_subtitle_label);
@@ -1958,7 +1947,6 @@ impl MainPanel {
             search_title_label,
             search_subtitle_label,
             match_btns,
-            back_btn,
             playlist_cover,
             playlist_kind_label,
             playlist_title_label,
@@ -2190,9 +2178,7 @@ impl MainPanel {
                 let title_font_sz = if narrow { 28.0 } else { 40.0 };
                 self.playlist_title_label.setFont(Some(&font_semibold(title_font_sz)));
 
-                let top = if self.is_catalog_mode.get() { 40.0 } else { 0.0 };
-                self.back_btn
-                    .setFrame(NSRect::new(NSPoint::new(-6.0, 0.0), NSSize::new(32.0, 32.0)));
+                let top = 0.0;
                 let hero_h = art_sz + 12.0 + top;
                 let action_h = 72.0;
                 let total_hdr_h = hero_h + action_h;
@@ -2527,7 +2513,6 @@ impl MainPanel {
 
         if app.catalog.is_empty() {
             self.is_catalog_mode.set(false);
-            self.back_btn.setHidden(true);
             self.playlist_kind_label.setStringValue(ns_string!("Playlist"));
             self.play_playlist_btn.set_symbol("play.fill", 20.0, "Play playlist");
             let send = self.send.clone();
@@ -2541,7 +2526,6 @@ impl MainPanel {
                 self.set_search_header_widgets(false);
                 self.set_playlist_header_widgets(true);
                 self.playlist_more_btn.setHidden(true);
-                self.back_btn.setHidden(false);
                 self.header_view.setHidden(false);
                 *self.menu_target.ivars().target_playlist.borrow_mut() = None;
 
