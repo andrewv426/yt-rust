@@ -3,13 +3,13 @@ use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::NSObject;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationDidHideNotification,
-    NSApplicationDidUnhideNotification, NSBezierPath, NSColor, NSControl, NSEvent, NSEventMask,
-    NSEventType, NSFocusRingType, NSResponder, NSSlider, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
+    NSApplicationDidUnhideNotification, NSBezierPath, NSButton, NSColor, NSControl, NSEvent,
+    NSEventMask, NSEventType, NSFocusRingType, NSFontWeightSemibold, NSImageView, NSResponder,
+    NSSlider, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
     NSWindowDidMiniaturizeNotification, NSWindowOcclusionState,
 };
 use objc2_foundation::{
@@ -23,10 +23,11 @@ use crate::model::{EntryId, Song, VideoId};
 use crate::queue::RepeatMode;
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::room::room_color;
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, canvas, color_accent, font_medium, font_mono_digits,
     font_regular, format_time_f64, hairline, increase_contrast, ink, ink2, inset_rect,
-    install_tracking_area, is_pointer_in_view, make_label, reduce_motion,
+    install_tracking_area, is_pointer_in_view, make_label, reduce_motion, rgba, symbol_with_color,
 };
 
 type FloatCb = RefCell<Option<Box<dyn Fn(f64)>>>;
@@ -245,6 +246,7 @@ fn animate_layer_height(layer: &CALayer, target_h: f64, animate: bool) {
 #[derive(Default)]
 pub struct StripViewIvars {
     seam: RefCell<Option<Weak<SeamSlider>>>,
+    room_open: Cell<bool>,
     on_appearance_changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
@@ -294,7 +296,11 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            canvas().setFill();
+            if self.ivars().room_open.get() {
+                room_color().setFill();
+            } else {
+                canvas().setFill();
+            }
             NSBezierPath::fillRect(self.bounds());
         }
     }
@@ -311,6 +317,138 @@ impl StripView {
             layer.setMasksToBounds(false);
         }
         view
+    }
+}
+
+pub struct StripArtworkButtonIvars {
+    art: Retained<ArtView>,
+    peek: Retained<SurfaceView>,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    on_click: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = StripArtworkButtonIvars]
+    pub struct StripArtworkButton;
+
+    impl StripArtworkButton {
+        #[unsafe(method(handleClick:))]
+        fn handle_click(&self, _sender: Option<&NSObject>) {
+            if self.isEnabled()
+                && let Some(cb) = self.ivars().on_click.borrow().as_ref()
+            {
+                cb();
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if event
+                .charactersIgnoringModifiers()
+                .is_some_and(|c| c.to_string() == " ")
+            {
+                let mtm = MainThreadMarker::from(self);
+                let handled = NSApplication::sharedApplication(mtm)
+                    .mainMenu()
+                    .is_some_and(|menu| menu.performKeyEquivalent(event));
+                if handled {
+                    return;
+                }
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            self.ivars().peek.setHidden(!is_pointer_in_view(self));
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().peek.setHidden(false);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().peek.setHidden(true);
+        }
+
+        // keep clicks over the cover or hover scrim on the button itself
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            if self.isHidden() || !self.isEnabled() {
+                None
+            } else {
+                let local = self.convertPoint_fromView(point, unsafe { self.superview() }.as_deref());
+                point_in_rect(local, self.bounds())
+                    .then(|| self.retain().into_super().into_super().into_super())
+            }
+        }
+
+        #[unsafe(method(drawFocusRingMask))]
+        fn draw_focus_ring_mask(&self) {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 3.0, 3.0).fill();
+        }
+    }
+);
+
+impl StripArtworkButton {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let art = ArtView::new(mtm, 3.0);
+        art.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(40.0, 40.0)));
+
+        let peek = SurfaceView::new(mtm);
+        peek.set_background(Some(rgba(0.0, 0.0, 0.0, 0.5)));
+        peek.set_corner_radius(3.0);
+        peek.set_blocks_window_drag(true);
+        peek.setAccessibilityElement(false);
+        peek.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(40.0, 40.0)));
+        peek.setHidden(true);
+
+        let icon = NSImageView::new(mtm);
+        if let Some(img) = symbol_with_color(
+            "arrow.up.left.and.arrow.down.right",
+            13.0,
+            unsafe { NSFontWeightSemibold },
+            &rgba(1.0, 1.0, 1.0, 1.0),
+        ) {
+            icon.setImage(Some(&img));
+        }
+        icon.setFrame(NSRect::new(NSPoint::new(11.0, 11.0), NSSize::new(18.0, 18.0)));
+        icon.setAccessibilityElement(false);
+        peek.addSubview(&icon);
+
+        let this = Self::alloc(mtm).set_ivars(StripArtworkButtonIvars {
+            art: art.clone(),
+            peek: peek.clone(),
+            tracking_area: RefCell::new(None),
+            on_click: RefCell::new(None),
+        });
+        let btn: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(40.0, 40.0))]
+        };
+        btn.setBordered(false);
+        btn.setTitle(ns_string!(""));
+        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setAccessibilityIdentifier(Some(ns_string!("bar.artwork")));
+        btn.setAccessibilityLabel(Some(ns_string!("Open listening room")));
+        btn.setToolTip(Some(ns_string!("Open listening room")));
+        btn.addSubview(&art);
+        btn.addSubview(&peek);
+        unsafe {
+            btn.setTarget(Some(&btn));
+            btn.setAction(Some(sel!(handleClick:)));
+        }
+        btn
     }
 }
 
@@ -1379,7 +1517,7 @@ define_class!(
 pub struct PlayerBar {
     art_cache: ArtCache,
     pub view: Retained<StripView>,
-    track_art: Retained<ArtView>,
+    pub artwork_button: Retained<StripArtworkButton>,
     track_title: Retained<NSTextField>,
     track_subtitle: Retained<NSTextField>,
     pub add_button: Retained<ActionButton>,
@@ -1413,6 +1551,7 @@ pub struct PlayerBar {
     last_repeat: Cell<Option<RepeatMode>>,
     last_muted: Cell<Option<bool>>,
     last_column_visible: Cell<Option<bool>>,
+    room_open_flag: Rc<Cell<bool>>,
     last_increase_contrast: Cell<bool>,
     last_seam_input: Cell<Option<SeamState>>,
     observer: Retained<PlayerBarObserver>,
@@ -1427,8 +1566,14 @@ impl PlayerBar {
     ) -> Self {
         let view = StripView::new(mtm);
 
-        let track_art = ArtView::new(mtm, 3.0);
-        track_art.setHidden(true);
+        let artwork_button = StripArtworkButton::new(mtm);
+        artwork_button.setHidden(true);
+        {
+            let send = send.clone();
+            *artwork_button.ivars().on_click.borrow_mut() = Some(Box::new(move || {
+                send(Message::ToggleRoom);
+            }));
+        }
 
         let track_title = make_label(mtm, "", &font_medium(13.0), &ink());
         track_title.setAccessibilityIdentifier(Some(ns_string!("bar.title")));
@@ -1732,7 +1877,7 @@ impl PlayerBar {
         let bar = Self {
             art_cache,
             view,
-            track_art,
+            artwork_button,
             track_title,
             track_subtitle,
             add_button,
@@ -1766,6 +1911,7 @@ impl PlayerBar {
             last_repeat: Cell::new(None),
             last_muted: Cell::new(None),
             last_column_visible: Cell::new(None),
+            room_open_flag: Rc::new(Cell::new(false)),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_seam_input: Cell::new(None),
             observer,
@@ -1798,7 +1944,8 @@ impl PlayerBar {
             let notice_w = Weak::from_retained(&bar.notice_view);
             let view_w = Weak::from_retained(&bar.view);
             let title_w = Weak::from_retained(&bar.track_title);
-            let art_w = Weak::from_retained(&bar.track_art);
+            let art_w = Weak::from_retained(&bar.artwork_button);
+            let room_flag = bar.room_open_flag.clone();
             let skip_w = Weak::from_retained(&bar.notice_skip_btn);
             let yt_w = Weak::from_retained(&bar.notice_yt_btn);
             let play_w = Weak::from_retained(&bar.play_pause_btn);
@@ -1861,11 +2008,12 @@ impl PlayerBar {
                     return;
                 };
                 let has_song = song_ref.borrow().is_some();
+                let show_left = has_song && !room_flag.get();
                 let notice = notice_ref.borrow().clone();
                 let artists = artists_ref.borrow().clone();
                 add.set_symbol("plus", 14.0, "Add to playlist");
                 apply_left_line(
-                    has_song,
+                    show_left,
                     None,
                     notice.as_deref(),
                     &artists,
@@ -1875,7 +2023,7 @@ impl PlayerBar {
                 );
                 layout_strip(
                     view.bounds().size.width,
-                    has_song,
+                    show_left,
                     !add.isHidden(),
                     !notice_v.isHidden(),
                     vol_open_ref.get(),
@@ -1891,7 +2039,7 @@ impl PlayerBar {
             }));
         }
 
-        bar.view.addSubview(&bar.track_art);
+        bar.view.addSubview(&bar.artwork_button);
         bar.view.addSubview(&bar.track_title);
         bar.view.addSubview(&bar.track_subtitle);
         bar.view.addSubview(&bar.add_button);
@@ -1955,15 +2103,15 @@ impl PlayerBar {
         if self.view.frame() != view_rect {
             self.view.setFrame(view_rect);
         }
-        let has_song = self.current_song.borrow().is_some();
+        let show_left = self.current_song.borrow().is_some() && !self.room_open_flag.get();
         layout_strip(
             width,
-            has_song,
+            show_left,
             !self.add_button.isHidden(),
             !self.notice_view.isHidden(),
             self.volume_open.get(),
             &track_refs(
-                &self.track_art,
+                &self.artwork_button,
                 &self.track_title,
                 &self.track_subtitle,
                 &self.add_button,
@@ -2032,6 +2180,11 @@ impl PlayerBar {
 
         let now = app.now_playing();
         let has_current = now.is_some();
+        let room_open = app.player.room_open;
+        if self.room_open_flag.replace(room_open) != room_open || contrast_changed {
+            self.view.ivars().room_open.set(room_open);
+            self.view.setNeedsDisplay(true);
+        }
 
         let (notice_msg, notice_vid) = match &app.player.notice {
             Some(PlayerNotice::Unplayable { video_id, message }) => {
@@ -2046,43 +2199,51 @@ impl PlayerBar {
 
         if let Some(entry) = now {
             *self.current_song.borrow_mut() = Some(entry.song.clone());
-            self.track_art.setHidden(false);
-            self.track_title.setHidden(false);
-            self.add_button
-                .setHidden(!app.write_enabled || notice_msg.is_some());
-            self.add_button.setEnabled(app.can_write_playlists());
-            if toast.is_none() {
-                self.add_button.set_symbol("plus", 14.0, "Add to playlist");
-            }
-            self.notice_skip_btn.setEnabled(app.can_next());
-
             self.art_cache.bind_art(
-                &self.track_art,
+                &self.artwork_button.ivars().art,
                 entry.song.thumbnail_url.as_deref(),
                 ArtFallbackKind::Song,
             );
-            self.track_title
-                .setStringValue(&NSString::from_str(&entry.song.title));
-            self.track_title.setTextColor(Some(&ink()));
             let artists = if entry.song.artists.is_empty() {
                 "Unknown artist".to_string()
             } else {
                 entry.song.artist_names()
             };
             *self.current_artists.borrow_mut() = artists.clone();
-            apply_left_line(
-                true,
-                toast.as_deref(),
-                notice_msg.as_deref(),
-                &artists,
-                &self.track_subtitle,
-                &self.add_button,
-                &self.notice_view,
-            );
+            self.track_title
+                .setStringValue(&NSString::from_str(&entry.song.title));
+            self.track_title.setTextColor(Some(&ink()));
+            self.notice_skip_btn.setEnabled(app.can_next());
+            if toast.is_none() {
+                self.add_button.set_symbol("plus", 14.0, "Add to playlist");
+            }
+            self.add_button.setEnabled(app.can_write_playlists());
+
+            if room_open {
+                self.artwork_button.setHidden(true);
+                self.track_title.setHidden(true);
+                self.track_subtitle.setHidden(true);
+                self.add_button.setHidden(true);
+                self.notice_view.setHidden(true);
+            } else {
+                self.artwork_button.setHidden(false);
+                self.track_title.setHidden(false);
+                self.add_button
+                    .setHidden(!app.write_enabled || notice_msg.is_some());
+                apply_left_line(
+                    true,
+                    toast.as_deref(),
+                    notice_msg.as_deref(),
+                    &artists,
+                    &self.track_subtitle,
+                    &self.add_button,
+                    &self.notice_view,
+                );
+            }
         } else {
             *self.current_song.borrow_mut() = None;
             self.current_artists.borrow_mut().clear();
-            self.track_art.setHidden(true);
+            self.artwork_button.setHidden(true);
             self.track_title.setHidden(true);
             self.add_button.setHidden(true);
             self.notice_view.setHidden(true);
@@ -2245,7 +2406,7 @@ impl PlayerBar {
 }
 
 struct TrackRefs<'a> {
-    art: &'a ArtView,
+    art: &'a StripArtworkButton,
     title: &'a NSTextField,
     subtitle: &'a NSTextField,
     add: &'a ActionButton,
@@ -2255,7 +2416,7 @@ struct TrackRefs<'a> {
 }
 
 fn track_refs<'a>(
-    art: &'a ArtView,
+    art: &'a StripArtworkButton,
     title: &'a NSTextField,
     subtitle: &'a NSTextField,
     add: &'a ActionButton,
@@ -2408,11 +2569,11 @@ fn layout_strip(
         NSSize::new(btn_sz, btn_sz),
     ));
 
-    //left zone
+    //left zone (keep the artwork slot frame stable even when hidden so a flight can read it)
+    left.art
+        .setFrame(NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(40.0, 40.0)));
     let left_limit = (center_x - 16.0).max(80.0);
     if has_song {
-        left.art
-            .setFrame(NSRect::new(NSPoint::new(16.0, 12.0), NSSize::new(40.0, 40.0)));
         let copy_x = 16.0 + 40.0 + 12.0;
         let skip_w = left.skip_btn.fitting_width().max(38.0);
         let notice_w = skip_w + 2.0 + 28.0;
