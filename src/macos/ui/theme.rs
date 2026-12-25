@@ -98,7 +98,7 @@ pub fn increase_contrast() -> bool {
 }
 
 pub fn reduce_motion() -> bool {
-    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    super::motion::reduce_motion()
 }
 
 pub fn rgba(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {

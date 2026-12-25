@@ -4,6 +4,7 @@ pub mod highlight;
 pub mod home;
 pub mod library;
 pub mod main_panel;
+pub mod motion;
 pub mod now_playing;
 pub mod player_bar;
 pub mod sheets;
