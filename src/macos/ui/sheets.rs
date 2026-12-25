@@ -13,13 +13,13 @@ use objc2_app_kit::{
     NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventType,
     NSFocusRingType, NSFontWeightRegular, NSImageView, NSModalResponse, NSPopover,
     NSPopoverBehavior, NSPopoverDelegate, NSResponder, NSScrollView, NSTableColumn,
-    NSTableRowView, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSText,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSTableRowView, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
+    NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
     NSUserInterfaceItemIdentification, NSView, NSViewController, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSDictionary, NSIndexSet, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge, NSSize,
-    NSString, ns_string,
+    NSDictionary, NSEdgeInsets, NSIndexSet, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge,
+    NSSize, NSString, ns_string,
 };
 
 use crate::app::{App, Message, NewPlaylistSource, PlaylistSummary};
@@ -379,6 +379,11 @@ define_class!(
         fn become_first_responder(&self) -> bool {
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
+                if let Some(editor) = self.currentEditor()
+                    && let Ok(tv) = editor.downcast::<NSTextView>()
+                {
+                    tv.setInsertionPointColor(Some(&color_text()));
+                }
                 if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                     cb(true);
                 }
@@ -389,6 +394,11 @@ define_class!(
         #[unsafe(method(textDidBeginEditing:))]
         fn text_did_begin_editing(&self, notification: &NSNotification) {
             let _: () = unsafe { msg_send![super(self), textDidBeginEditing: notification] };
+            if let Some(editor) = self.currentEditor()
+                && let Ok(tv) = editor.downcast::<NSTextView>()
+            {
+                tv.setInsertionPointColor(Some(&color_text()));
+            }
             if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                 cb(true);
             }
@@ -491,7 +501,7 @@ pub struct MainPanelModalHost {
     _name_delegate: Retained<SheetFieldDelegate>,
     privacy_label: Retained<NSTextField>,
     body_label: Retained<NSTextField>,
-    error_row: Retained<NSView>,
+    error_row: Retained<SurfaceView>,
     error_icon: Retained<NSImageView>,
     error_label: Retained<NSTextField>,
     pub cancel_btn: Retained<ActionButton>,
@@ -585,7 +595,7 @@ impl MainPanelModalHost {
         );
         body_label.setHidden(true);
 
-        let error_row = NSView::new(mtm);
+        let error_row = SurfaceView::new(mtm);
         error_row.setHidden(true);
         let error_icon = NSImageView::new(mtm);
         if let Some(img) = symbol_with_color(
@@ -931,7 +941,7 @@ impl MainPanelModalHost {
                     NSSize::new(inner_w, eh),
                 ));
                 self.error_icon
-                    .setFrame(NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(14.0, 14.0)));
+                    .setFrame(NSRect::new(NSPoint::new(0.0, 1.0), NSSize::new(14.0, 14.0)));
                 self.error_label
                     .setFrame(NSRect::new(NSPoint::new(text_x, 0.0), NSSize::new(text_w, eh)));
                 y += eh;
@@ -1525,10 +1535,11 @@ impl AddToPlaylistPopover {
     }
 
     pub fn is_open(&self) -> bool {
-        self.active_popover
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| p.isShown())
+        self.active_popover.borrow().as_ref().is_some_and(|p| {
+            p.isShown()
+                && p.contentViewController()
+                    .is_some_and(|vc| vc.view().window().is_some_and(|w| w.isVisible()))
+        })
     }
 
     pub fn close(&self) {
@@ -1606,6 +1617,7 @@ impl AddToPlaylistPopover {
             ]
         };
         table.setHeaderView(None);
+        table.setStyle(NSTableViewStyle::Plain);
         table.setBackgroundColor(&NSColor::clearColor());
         table.setAllowsMultipleSelection(false);
         table.setIntercellSpacing(NSSize::ZERO);
@@ -1644,6 +1656,13 @@ impl AddToPlaylistPopover {
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(show_filter);
         scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setContentInsets(NSEdgeInsets {
+            top: 0.0,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        });
         scroll.setDocumentView(Some(&table));
         scroll.setFrame(NSRect::new(
             NSPoint::new(PICKER_PADDING, list_y),
@@ -1790,47 +1809,57 @@ impl AddToPlaylistPopover {
         popover.setContentViewController(Some(&vc));
         popover.setContentSize(NSSize::new(pop_w, pop_h));
 
-        let pop_weak = Weak::from_retained(&popover);
         let send_choose = self.send.clone();
         let songs_choose = songs.clone();
         let td_weak = Weak::from_retained(&td);
         let table_weak = Weak::from_retained(&table);
         let empty_weak = Weak::from_retained(&empty_label);
 
-        let pop_del: Retained<PickerPopoverDelegate> = unsafe {
+        let finish_close = {
             let active_pop_r = self.active_popover.clone();
             let active_del_r = self.active_delegate.clone();
             let active_fd_r = self.active_field_delegate.clone();
             let active_pd_r = self.active_popover_delegate.clone();
             let rf_r = self.return_focus.clone();
             let ca_r = self.close_action.clone();
+            Rc::new(move |requested: Option<PopoverCloseAction>| {
+                if let Some(action) = requested {
+                    ca_r.set(action);
+                }
+                let action = ca_r.replace(PopoverCloseAction::None);
+                let is_esc_event = NSApplication::sharedApplication(mtm)
+                    .currentEvent()
+                    .is_some_and(|e| {
+                        e.r#type() == NSEventType::KeyDown && e.keyCode() == KEY_CODE_ESCAPE
+                    });
+                let pop = active_pop_r.borrow_mut().take();
+                let weak_focus = rf_r.borrow_mut().take();
+                if let Some(p) = pop {
+                    p.setDelegate(None);
+                    p.close();
+                }
+                *active_del_r.borrow_mut() = None;
+                *active_fd_r.borrow_mut() = None;
+                *active_pd_r.borrow_mut() = None;
+
+                if action == PopoverCloseAction::RestoreFocus
+                    || (action == PopoverCloseAction::None && is_esc_event)
+                {
+                    if let Some(w) = weak_focus
+                        && let Some(v) = w.load()
+                        && let Some(win) = v.window()
+                    {
+                        restore_focus_view(&win, Some(&w));
+                    }
+                }
+            })
+        };
+
+        let pop_del: Retained<PickerPopoverDelegate> = unsafe {
+            let fc = finish_close.clone();
             msg_send![
                 super(PickerPopoverDelegate::alloc(mtm).set_ivars(PickerPopoverDelegateIvars {
-                    on_closed: RefCell::new(Some(Box::new(move || {
-                        let action = ca_r.replace(PopoverCloseAction::None);
-                        let is_esc_event = NSApplication::sharedApplication(mtm)
-                            .currentEvent()
-                            .is_some_and(|e| {
-                                e.r#type() == NSEventType::KeyDown && e.keyCode() == KEY_CODE_ESCAPE
-                            });
-                        let weak_focus = rf_r.borrow_mut().take();
-                        *active_pop_r.borrow_mut() = None;
-                        *active_del_r.borrow_mut() = None;
-                        *active_fd_r.borrow_mut() = None;
-                        *active_pd_r.borrow_mut() = None;
-
-                        if action == PopoverCloseAction::RestoreFocus
-                            || (action == PopoverCloseAction::None && is_esc_event)
-                        {
-                            if let Some(w) = weak_focus {
-                                if let Some(v) = w.load() {
-                                    if let Some(win) = v.window() {
-                                        restore_focus_view(&win, Some(&w));
-                                    }
-                                }
-                            }
-                        }
-                    }))),
+                    on_closed: RefCell::new(Some(Box::new(move || fc(None)))),
                 })),
                 init
             ]
@@ -1839,11 +1868,10 @@ impl AddToPlaylistPopover {
         popover.setDelegate(Some(pd_proto));
 
         let commit_row = {
-            let pop_w = pop_weak.clone();
             let td_w = td_weak.clone();
             let send_c = send_choose.clone();
             let s_c = songs_choose.clone();
-            let ca_c = self.close_action.clone();
+            let fc = finish_close.clone();
             Rc::new(move |idx: isize| {
                 if let Some(td_ref) = td_w.load() {
                     if let Some(pl) = td_ref.ivars().filtered.borrow().get(idx as usize).cloned() {
@@ -1851,24 +1879,15 @@ impl AddToPlaylistPopover {
                             playlist_id: pl.id,
                             songs: s_c.clone(),
                         });
-                        ca_c.set(PopoverCloseAction::RestoreFocus);
-                        if let Some(p) = pop_w.load() {
-                            p.close();
-                        }
+                        fc(Some(PopoverCloseAction::RestoreFocus));
                     }
                 }
             })
         };
 
         let cancel_popover: Rc<dyn Fn()> = {
-            let pop_w = pop_weak.clone();
-            let ca_c = self.close_action.clone();
-            Rc::new(move || {
-                ca_c.set(PopoverCloseAction::RestoreFocus);
-                if let Some(p) = pop_w.load() {
-                    p.close();
-                }
-            })
+            let fc = finish_close.clone();
+            Rc::new(move || fc(Some(PopoverCloseAction::RestoreFocus)))
         };
 
         {
@@ -1882,23 +1901,18 @@ impl AddToPlaylistPopover {
             *container.ivars().on_cancel.borrow_mut() = Some(Box::new(move || cp()));
         }
         {
-            let pop_w = pop_weak.clone();
             let send_new = self.send.clone();
             let s_new = songs;
-            let ca_n = self.close_action.clone();
+            let fc = finish_close.clone();
             let rf_n = self.return_focus.clone();
             new_btn.set_on_click(move || {
-                ca_n.set(PopoverCloseAction::SuppressRestore);
                 let weak_focus = rf_n.borrow_mut().take();
-                if let Some(p) = pop_w.load() {
-                    p.close();
-                }
-                if let Some(w) = weak_focus {
-                    if let Some(v) = w.load() {
-                        if let Some(win) = v.window() {
-                            restore_focus_view(&win, Some(&w));
-                        }
-                    }
+                fc(Some(PopoverCloseAction::SuppressRestore));
+                if let Some(w) = weak_focus
+                    && let Some(v) = w.load()
+                    && let Some(win) = v.window()
+                {
+                    restore_focus_view(&win, Some(&w));
                 }
                 send_new(Message::OpenNewPlaylistSheet {
                     source: NewPlaylistSource::AddSongs(s_new.clone()),

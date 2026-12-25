@@ -301,7 +301,7 @@ impl WorkerPool {
         let Some(clients) = self.clone_account_clients() else {
             (self.dispatch)(RuntimeEvent::AppMessage(Message::SignInFailed {
                 generation,
-                message: "Google OAuth client is not configured.".to_string(),
+                message: "This build has no Google OAuth credentials. Add them to connect an account.".to_string(),
             }));
             return;
         };
@@ -636,7 +636,7 @@ impl WorkerPool {
                     dispatch(RuntimeEvent::AppMessage(Message::CreatePlaylistFailed {
                         account_gen,
                         error: CreatePlaylistError::Other(
-                            "Couldn’t confirm whether the playlist was created. Check your playlists before trying again."
+                            "Couldn't confirm if YouTube created the playlist. Check your playlists before trying again."
                                 .to_string(),
                         ),
                     }));
@@ -1025,7 +1025,12 @@ pub fn map_playlist_load_error(err: YoutubeError) -> Option<PlaylistLoadError> {
         YoutubeError::QuotaExceeded => Some(PlaylistLoadError::QuotaExceeded),
         YoutubeError::NotFound { .. } => Some(PlaylistLoadError::NotFound),
         YoutubeError::Network(_) => Some(PlaylistLoadError::Network),
-        other => Some(PlaylistLoadError::Other(other.to_string())),
+        other => {
+            eprintln!("yt-rust: failed to load playlist: {other}");
+            Some(PlaylistLoadError::Other(
+                "Couldn't load this playlist. Try again later.".to_string(),
+            ))
+        }
     }
 }
 
@@ -1036,14 +1041,26 @@ pub fn map_create_playlist_error(err: YoutubeError) -> Option<CreatePlaylistErro
         | YoutubeError::InsufficientScope
         | YoutubeError::ReadOnlyBuild => Some(CreatePlaylistError::AuthExpired),
         YoutubeError::QuotaExceeded => Some(CreatePlaylistError::QuotaExceeded),
-        YoutubeError::InvalidInput(msg) => Some(CreatePlaylistError::Validation(msg)),
+        YoutubeError::InvalidInput(msg) => {
+            eprintln!("yt-rust: invalid playlist input: {msg}");
+            Some(CreatePlaylistError::Validation(
+                "Couldn't create the playlist. Check the name and try again.".to_string(),
+            ))
+        }
         YoutubeError::Network(_) => Some(CreatePlaylistError::Network),
-        YoutubeError::AmbiguousWrite { reload_error, .. } => Some(CreatePlaylistError::Other(
-            format!(
-                "Couldn’t confirm playlist creation ({reload_error}). Check your playlists before trying again."
-            ),
-        )),
-        other => Some(CreatePlaylistError::Other(other.to_string())),
+        YoutubeError::AmbiguousWrite { reload_error, .. } => {
+            eprintln!("yt-rust: failed to reload playlists after ambiguous create: {reload_error}");
+            Some(CreatePlaylistError::Other(
+                "Couldn't confirm if YouTube created the playlist. Check your playlists before trying again."
+                    .to_string(),
+            ))
+        }
+        other => {
+            eprintln!("yt-rust: failed to create playlist: {other}");
+            Some(CreatePlaylistError::Other(
+                "Couldn't create the playlist. Try again later.".to_string(),
+            ))
+        }
     }
 }
 
@@ -1056,7 +1073,12 @@ pub fn map_mutation_error(err: YoutubeError) -> Option<PlaylistMutationError> {
         YoutubeError::QuotaExceeded => Some(PlaylistMutationError::QuotaExceeded),
         YoutubeError::AmbiguousWrite { .. } => Some(PlaylistMutationError::TimeoutAfterSubmit),
         YoutubeError::Network(_) => Some(PlaylistMutationError::Network),
-        other => Some(PlaylistMutationError::Other(other.to_string())),
+        other => {
+            eprintln!("yt-rust: failed to update playlist: {other}");
+            Some(PlaylistMutationError::Other(
+                "Couldn't update the playlist. Try again later.".to_string(),
+            ))
+        }
     }
 }
 
@@ -1358,5 +1380,41 @@ mod tests {
         ));
 
         yt_srv.abort();
+    }
+
+    #[test]
+    fn create_playlist_errors_hide_raw_details() {
+        let amb = map_create_playlist_error(YoutubeError::AmbiguousWrite {
+            operation: "create_playlist",
+            reload_error: "socket reset 10.0.0.1".to_string(),
+        });
+        assert_eq!(
+            amb,
+            Some(CreatePlaylistError::Other(
+                "Couldn't confirm if YouTube created the playlist. Check your playlists before trying again."
+                    .to_string()
+            ))
+        );
+
+        let invalid = map_create_playlist_error(YoutubeError::InvalidInput(
+            "invalid URL: bad host".to_string(),
+        ));
+        assert_eq!(
+            invalid,
+            Some(CreatePlaylistError::Validation(
+                "Couldn't create the playlist. Check the name and try again.".to_string()
+            ))
+        );
+
+        let server = map_create_playlist_error(YoutubeError::ServerError {
+            status: 500,
+            message: "internal stack trace".to_string(),
+        });
+        assert_eq!(
+            server,
+            Some(CreatePlaylistError::Other(
+                "Couldn't create the playlist. Try again later.".to_string()
+            ))
+        );
     }
 }

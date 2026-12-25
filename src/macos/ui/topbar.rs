@@ -496,6 +496,8 @@ impl TopBar {
         }
 
         let title_label = make_label(mtm, "", &font_semibold(13.0), &color_text());
+        title_label.setMaximumNumberOfLines(1);
+        title_label.setUsesSingleLineMode(true);
         title_label.setAccessibilityIdentifier(Some(ns_string!("toolbar.title")));
 
         cond_view.addSubview(&play_btn);

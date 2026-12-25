@@ -575,9 +575,31 @@ pub fn capture_and_verify_screenshot(
     out_dir: &Path,
     filename: &str,
 ) -> Result<String, String> {
-    pump_run_loop(0.15);
+    capture_and_verify_window(window, out_dir, filename, 400, 300)
+}
+
+/// Capture a sheet or popover window with smaller minimum dimensions.
+pub fn capture_and_verify_overlay_screenshot(
+    window: &NSWindow,
+    out_dir: &Path,
+    filename: &str,
+) -> Result<String, String> {
+    capture_and_verify_window(window, out_dir, filename, 180, 100)
+}
+
+fn capture_and_verify_window(
+    window: &NSWindow,
+    out_dir: &Path,
+    filename: &str,
+    min_w: isize,
+    min_h: isize,
+) -> Result<String, String> {
+    pump_run_loop(0.2);
     let path = out_dir.join(filename);
     let win_id = window.windowNumber();
+    if win_id <= 0 {
+        return Err(format!("window has invalid windowNumber ({win_id}) for {filename}"));
+    }
 
     let request = out_dir.join("capture.tmp");
     fs::write(&request, format!("{win_id} {filename}\n")).map_err(|e| e.to_string())?;
@@ -591,7 +613,7 @@ pub fn capture_and_verify_screenshot(
         .ok_or_else(|| format!("invalid PNG data in {}", path.display()))?;
     let w = rep.pixelsWide();
     let h = rep.pixelsHigh();
-    if w < 400 || h < 300 {
+    if w < min_w || h < min_h {
         return Err(format!(
             "screenshot {} unexpectedly small: {w}x{h}",
             path.display()

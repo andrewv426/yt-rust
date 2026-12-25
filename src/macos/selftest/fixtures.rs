@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::app::{
-    CatalogErrorKind, Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistLoadError,
-    PlaylistPrivacy, PlaylistSummary, SearchErrorKind, UnavailableReason,
+    CatalogErrorKind, CreatePlaylistError, Effect, Message, PlaylistEntry, PlaylistItemKind,
+    PlaylistLoadError, PlaylistPrivacy, PlaylistSummary, SearchErrorKind, UnavailableReason,
 };
 use crate::catalog;
 use crate::model::{CatalogPage, CatalogRequest, Credit, Page, PlaylistId, PlaylistItemId, Song, VideoId};
@@ -137,6 +137,28 @@ pub fn set_home_error(error: Option<SearchErrorKind>) {
 
 pub fn set_playlist_load_error(error: Option<(PlaylistId, PlaylistLoadError)>) {
     store().lock().expect("selftest fixture store poisoned").playlist_load_error = error;
+}
+
+pub fn add_extra_playlists() {
+    let mut guard = store().lock().expect("selftest fixture store poisoned");
+    for (idx, title) in ["Running", "Sunday", "Dinner", "Study", "Party", "Rain", "Archive"]
+        .iter()
+        .enumerate()
+    {
+        let id = PlaylistId(format!("PL_EXTRA_{idx}"));
+        if guard.playlists.iter().any(|p| p.id == id) {
+            continue;
+        }
+        guard.playlists.push(PlaylistSummary {
+            id: id.clone(),
+            title: (*title).to_string(),
+            privacy: PlaylistPrivacy::Private,
+            thumbnail_url: None,
+            item_count: Some(0),
+            writable: true,
+        });
+        guard.playlist_entries.insert(id, Vec::new());
+    }
 }
 
 fn playable_test_songs() -> Vec<Song> {
@@ -466,6 +488,12 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
         }
 
         Effect::CreatePlaylist { account_gen, title } => {
+            if title == "fail-create" {
+                return Some(vec![Message::CreatePlaylistFailed {
+                    account_gen: *account_gen,
+                    error: CreatePlaylistError::Network,
+                }]);
+            }
             let id_num = guard.next_playlist_seq;
             guard.next_playlist_seq += 1;
             let id = PlaylistId(format!("PL_CREATED_{id_num}"));

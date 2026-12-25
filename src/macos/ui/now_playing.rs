@@ -17,14 +17,14 @@ use objc2_foundation::{
     NSString, ns_string,
 };
 
-use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlayerNotice, PlaylistSummary};
+use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlaylistSummary};
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::QueueEntry;
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent,
-    color_divider, color_elevated, color_highlight, color_row_hover, color_row_selected,
+    color_divider, color_elevated, color_row_hover, color_row_selected,
     color_subdued, color_subdued_selected, color_surface, color_text, font_medium, font_regular, font_semibold,
     format_accessible_duration, increase_contrast, inset_rect, install_tracking_area, make_label,
     make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color, table_hovered_row,
@@ -658,12 +658,6 @@ pub struct NowPlayingPanel {
     title_label: Retained<NSTextField>,
     subtitle_label: Retained<NSTextField>,
     add_btn: Retained<ActionButton>,
-    notice_card: Retained<SurfaceView>,
-    notice_icon: Retained<NSImageView>,
-    notice_title: Retained<NSTextField>,
-    notice_sub: Retained<NSTextField>,
-    notice_skip_btn: Retained<ActionButton>,
-    notice_yt_btn: Retained<ActionButton>,
     queue_card: Retained<SurfaceView>,
     queue_divider: Retained<SurfaceView>,
     queue_header_label: Retained<NSTextField>,
@@ -674,11 +668,8 @@ pub struct NowPlayingPanel {
     menu_target: Retained<QueueMenuTarget>,
     current_song: Rc<RefCell<Option<Song>>>,
     current_entry_id: Rc<RefCell<Option<EntryId>>>,
-    notice_video_id: Rc<RefCell<Option<VideoId>>>,
     last_current_id: Cell<Option<EntryId>>,
     last_rows: RefCell<Vec<QueueRowModel>>,
-    has_notice: Cell<bool>,
-    notice_is_blocked: Cell<bool>,
     write_enabled: Cell<bool>,
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
@@ -772,7 +763,6 @@ impl NowPlayingPanel {
 
         let current_song: Rc<RefCell<Option<Song>>> = Rc::new(RefCell::new(None));
         let current_entry_id: Rc<RefCell<Option<EntryId>>> = Rc::new(RefCell::new(None));
-        let notice_video_id: Rc<RefCell<Option<VideoId>>> = Rc::new(RefCell::new(None));
         {
             let song_ref = current_song.clone();
             let add_weak = Weak::from_retained(&add_btn);
@@ -783,68 +773,6 @@ impl NowPlayingPanel {
                 }
             });
         }
-
-        let notice_card = SurfaceView::new(mtm);
-        notice_card.set_background(Some(color_highlight()));
-        notice_card.set_corner_radius(6.0);
-        notice_card.setAccessibilityIdentifier(Some(ns_string!("player.notice")));
-        notice_card.setHidden(true);
-
-        let notice_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
-            "exclamationmark.triangle.fill",
-            17.0,
-            unsafe { NSFontWeightSemibold },
-            &color_subdued(),
-        ) {
-            notice_icon.setImage(Some(&img));
-        }
-        notice_icon.setAccessibilityElement(false);
-
-        let notice_title = make_wrapping_label(
-            mtm,
-            "",
-            &font_medium(13.0),
-            &color_text(),
-            NSTextAlignment::Left,
-        );
-        notice_title.setAccessibilityIdentifier(Some(ns_string!("player.notice.title")));
-        let notice_sub = make_wrapping_label(
-            mtm,
-            "",
-            &font_regular(12.0),
-            &color_subdued(),
-            NSTextAlignment::Left,
-        );
-
-        let notice_skip_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
-        notice_skip_btn.set_label_text("Skip");
-        notice_skip_btn.setToolTip(Some(ns_string!("Skip to next song")));
-        notice_skip_btn.setAccessibilityIdentifier(Some(ns_string!("player.notice.skip")));
-        {
-            let send = send.clone();
-            notice_skip_btn.set_on_click(move || send(Message::Next));
-        }
-
-        let notice_yt_btn = ActionButton::new(mtm, ButtonStyle::Text);
-        notice_yt_btn.set_label_text("Open on YouTube");
-        notice_yt_btn.setToolTip(Some(ns_string!("Open on YouTube")));
-        notice_yt_btn.setAccessibilityIdentifier(Some(ns_string!("player.notice.youtube")));
-        {
-            let nvid = notice_video_id.clone();
-            let send = send.clone();
-            notice_yt_btn.set_on_click(move || {
-                if let Some(vid) = nvid.borrow().clone() {
-                    send(Message::OpenOnYouTube(vid));
-                }
-            });
-        }
-
-        notice_card.addSubview(&notice_icon);
-        notice_card.addSubview(&notice_title);
-        notice_card.addSubview(&notice_sub);
-        notice_card.addSubview(&notice_skip_btn);
-        notice_card.addSubview(&notice_yt_btn);
 
         let queue_card = SurfaceView::new(mtm);
         queue_card.set_background(Some(color_elevated()));
@@ -905,7 +833,6 @@ impl NowPlayingPanel {
         lower_doc.addSubview(&subtitle_label);
         lower_doc.addSubview(&quality_label);
         lower_doc.addSubview(&add_btn);
-        lower_doc.addSubview(&notice_card);
         lower_doc.addSubview(&queue_divider);
         lower_doc.addSubview(&queue_card);
 
@@ -1072,12 +999,6 @@ impl NowPlayingPanel {
             title_label,
             subtitle_label,
             add_btn,
-            notice_card,
-            notice_icon,
-            notice_title,
-            notice_sub,
-            notice_skip_btn,
-            notice_yt_btn,
             queue_card,
             queue_divider,
             queue_header_label,
@@ -1088,11 +1009,8 @@ impl NowPlayingPanel {
             menu_target,
             current_song,
             current_entry_id,
-            notice_video_id,
             last_current_id: Cell::new(None),
             last_rows: RefCell::new(Vec::new()),
-            has_notice: Cell::new(false),
-            notice_is_blocked: Cell::new(false),
             write_enabled: Cell::new(true),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
@@ -1224,56 +1142,7 @@ impl NowPlayingPanel {
             }
         }
 
-        if self.has_notice.get() {
-            let text_w = (content_w - 52.0).max(60.0);
-            let title_h = self
-                .notice_title
-                .sizeThatFits(NSSize::new(text_w, 400.0))
-                .height
-                .ceil()
-                .max(18.0);
-            let nh = if self.notice_is_blocked.get() {
-                let btn_y = 10.0 + title_h + 6.0;
-                self.notice_title.setFrame(NSRect::new(
-                    NSPoint::new(40.0, 10.0),
-                    NSSize::new(text_w, title_h),
-                ));
-                self.notice_skip_btn.setFrame(NSRect::new(
-                    NSPoint::new(40.0, btn_y),
-                    NSSize::new(66.0, 26.0),
-                ));
-                self.notice_yt_btn.setFrame(NSRect::new(
-                    NSPoint::new(114.0, btn_y),
-                    NSSize::new(134.0, 26.0),
-                ));
-                btn_y + 26.0 + 10.0
-            } else {
-                let sub_h = self
-                    .notice_sub
-                    .sizeThatFits(NSSize::new(text_w, 400.0))
-                    .height
-                    .ceil()
-                    .max(16.0);
-                self.notice_title.setFrame(NSRect::new(
-                    NSPoint::new(40.0, 8.0),
-                    NSSize::new(text_w, title_h),
-                ));
-                self.notice_sub.setFrame(NSRect::new(
-                    NSPoint::new(40.0, 8.0 + title_h + 2.0),
-                    NSSize::new(text_w, sub_h),
-                ));
-                8.0 + title_h + 2.0 + sub_h + 8.0
-            };
-            self.notice_card.setFrame(NSRect::new(
-                NSPoint::new(0.0, cy),
-                NSSize::new(content_w, nh),
-            ));
-            self.notice_icon
-                .setFrame(NSRect::new(NSPoint::new(11.0, 11.0), NSSize::new(22.0, 22.0)));
-            cy += nh + 10.0;
-        }
-
-        // 1 pt divider separating metadata/notices from the Queue section
+        // 1 pt divider separating metadata from the Queue section
         self.queue_divider
             .setFrame(NSRect::new(NSPoint::new(0.0, cy), NSSize::new(content_w, 1.0)));
         cy += 8.0;
@@ -1333,14 +1202,6 @@ impl NowPlayingPanel {
                 &color_subdued(),
             ) {
                 self.placeholder_icon.setImage(Some(&img));
-            }
-            if let Some(img) = symbol_with_color(
-                "exclamationmark.triangle.fill",
-                17.0,
-                unsafe { NSFontWeightSemibold },
-                &color_subdued(),
-            ) {
-                self.notice_icon.setImage(Some(&img));
             }
         }
 
@@ -1414,28 +1275,6 @@ impl NowPlayingPanel {
             self.title_label.setHidden(true);
             self.subtitle_label.setHidden(true);
             self.add_btn.setHidden(true);
-        }
-
-        // Notice card
-        match &app.player.notice {
-            Some(PlayerNotice::Unplayable { video_id, message }) => {
-                self.has_notice.set(true);
-                self.notice_is_blocked.set(true);
-                self.notice_card.setHidden(false);
-                self.notice_title.setStringValue(&NSString::from_str(message));
-                self.notice_title.setTextColor(Some(&color_text()));
-                self.notice_sub.setHidden(true);
-                self.notice_skip_btn.setHidden(false);
-                self.notice_skip_btn.setEnabled(app.can_next());
-                self.notice_yt_btn.setHidden(false);
-                *self.notice_video_id.borrow_mut() = Some(video_id.clone());
-            }
-            None => {
-                self.has_notice.set(false);
-                self.notice_is_blocked.set(false);
-                self.notice_card.setHidden(true);
-                *self.notice_video_id.borrow_mut() = None;
-            }
         }
 
         // Queue card

@@ -395,7 +395,10 @@ fn table_is_focused(table: &NSTableView) -> bool {
     };
     win.isKeyWindow()
         && win.firstResponder().is_some_and(|fr| {
-            Retained::as_ptr(&fr) as *const () == (table as *const NSTableView) as *const ()
+            std::ptr::eq(
+                Retained::as_ptr(&fr) as *const (),
+                table as *const NSTableView as *const (),
+            )
         })
 }
 
