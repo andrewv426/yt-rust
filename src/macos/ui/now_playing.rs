@@ -1121,7 +1121,7 @@ impl NowPlayingPanel {
         for r in 0..count {
             if let Some(view) = self.queue_table.viewAtColumn_row_makeIfNecessary(0, r, false) {
                 if let Ok(cell) = view.downcast::<QueueCellView>() {
-                    cell.ivars().eq.stop_timer();
+                    cell.ivars().eq.set_playing(false);
                 }
             }
         }
