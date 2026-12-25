@@ -1,10 +1,11 @@
 mod appkit;
 mod fixtures;
 
-pub use fixtures::fixture;
+pub use fixtures::{FixturePlayback, fixture, fixture_song};
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -13,11 +14,16 @@ use objc2::{MainThreadMarker, Message as _};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow};
 use objc2_foundation::{NSSize, NSTimer};
 
+use crate::app::{LoadGeneration, Message};
+use crate::model::Song;
+
 
 struct SelfTestRunner {
     mtm: MainThreadMarker,
     window: Retained<NSWindow>,
     out_dir: PathBuf,
+    dispatch: Rc<dyn Fn(Message)>,
+    load_gen: Rc<dyn Fn() -> LoadGeneration>,
     passed: Vec<String>,
     failed: Vec<String>,
     skipped: Vec<String>,
@@ -28,15 +34,37 @@ impl SelfTestRunner {
         mtm: MainThreadMarker,
         window: Retained<NSWindow>,
         out_dir: PathBuf,
+        dispatch: Rc<dyn Fn(Message)>,
+        load_gen: Rc<dyn Fn() -> LoadGeneration>,
     ) -> Self {
         Self {
             mtm,
             window,
             out_dir,
+            dispatch,
+            load_gen,
             passed: Vec::new(),
             failed: Vec::new(),
             skipped: Vec::new(),
         }
+    }
+
+    #[allow(dead_code)]
+    fn set_player_state(
+        &self,
+        song: Song,
+        state: FixturePlayback,
+        position_secs: f64,
+        duration_secs: f64,
+    ) -> LoadGeneration {
+        fixtures::apply_player_state(
+            self.dispatch.as_ref(),
+            self.load_gen.as_ref(),
+            song,
+            state,
+            position_secs,
+            duration_secs,
+        )
     }
 
     fn run_step(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<String, String>) {
@@ -1134,7 +1162,12 @@ fn oauth_browser_test() -> bool {
 
 /// Start the debug foreground UI self-test once `YTRUST_SELFTEST` is set.
 /// Schedules execution on the main run loop so `NSApplication::run` is active first.
-pub fn start(mtm: MainThreadMarker, window: &NSWindow) {
+pub fn start(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    dispatch: Rc<dyn Fn(Message)>,
+    load_gen: Rc<dyn Fn() -> LoadGeneration>,
+) {
     let Some(out_dir) = std::env::var_os("YTRUST_SELFTEST").map(PathBuf::from) else {
         return;
     };
@@ -1144,7 +1177,13 @@ pub fn start(mtm: MainThreadMarker, window: &NSWindow) {
 
     let window = window.retain();
     let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
-        let mut runner = SelfTestRunner::new(mtm, window.clone(), out_dir.clone());
+        let mut runner = SelfTestRunner::new(
+            mtm,
+            window.clone(),
+            out_dir.clone(),
+            dispatch.clone(),
+            load_gen.clone(),
+        );
         runner.run_all();
     });
     unsafe {
