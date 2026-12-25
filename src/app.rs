@@ -845,7 +845,7 @@ impl App {
                 SearchState::Loading { query }
                 | SearchState::Loaded { query, .. }
                 | SearchState::Error { query, .. } => {
-                    ("Songs".to_string(), Some(format!("Results for “{query}”")))
+                    ("Songs".to_string(), Some(format!("Results for \"{query}\"")))
                 }
             },
             SidebarSelection::Playlist(playlist_id) => {
@@ -975,8 +975,8 @@ impl App {
                 if generation == self.home_gen && matches!(self.home, HomeState::Loading) {
                     self.home = HomeState::Error(kind);
                     let title = match kind {
-                        SearchErrorKind::Network => "Can’t reach YouTube Music",
-                        SearchErrorKind::UnreadableResponse => "Home isn’t working right now",
+                        SearchErrorKind::Network => "Can't reach YouTube Music",
+                        SearchErrorKind::UnreadableResponse => "Home isn't working right now",
                     };
                     effects.push(Effect::Announce(title.to_string()));
                 }
@@ -1059,8 +1059,8 @@ impl App {
                     let query = query.clone();
                     self.search = SearchState::Error { query, kind };
                     let title = match kind {
-                        SearchErrorKind::Network => "Can’t reach YouTube Music",
-                        SearchErrorKind::UnreadableResponse => "Search isn’t working right now",
+                        SearchErrorKind::Network => "Can't reach YouTube Music",
+                        SearchErrorKind::UnreadableResponse => "Search isn't working right now",
                     };
                     effects.push(Effect::Announce(title.to_string()));
                 }
@@ -1292,7 +1292,7 @@ impl App {
                 }
                 if let AccountState::Connected { playlists, .. } = &mut self.account {
                     *playlists = PlaylistsLoadState::Failed;
-                    effects.push(Effect::Announce("Couldn’t load playlists".to_string()));
+                    effects.push(Effect::Announce("Couldn't load your playlists.".to_string()));
                 }
             }
 
@@ -1360,7 +1360,7 @@ impl App {
                         self.set_banner(
                             BannerKind::Warning,
                             format!(
-                                "Couldn’t confirm the change to “{title}”. The playlist was reloaded — check it before trying again."
+                                "Couldn't confirm the change to \"{title}\". Check the reloaded playlist before trying again."
                             ),
                             Some(BannerAction::RetryPlaylistMutation {
                                 playlist_id: playlist_id.clone(),
@@ -1428,7 +1428,7 @@ impl App {
                     {
                         self.set_banner(
                             BannerKind::Warning,
-                            "Couldn’t refresh this playlist. Showing the last loaded songs.".into(),
+                            "Couldn't refresh this playlist. It still shows the last loaded songs.".into(),
                             None,
                         );
                     }
@@ -1496,7 +1496,7 @@ impl App {
                     batch.view_gen == view_gen && batch.playlist_id == playlist_id && batch.token == requested_token)
                 {
                     self.playlist_playback = None;
-                    self.set_banner(BannerKind::Warning, "Couldn’t queue the rest of this playlist.".into(), None);
+                    self.set_banner(BannerKind::Warning, "Couldn't queue the rest of this playlist. Try again later.".into(), None);
                 }
                 if account_gen == self.account_gen
                     && let Some(cached) = self
@@ -1560,7 +1560,7 @@ impl App {
                 }
                 if trimmed.chars().count() > 150 {
                     sheet.error =
-                        Some("Playlist name must be 150 characters or fewer.".to_string());
+                        Some("The playlist name must be 150 characters or fewer.".to_string());
                     return effects;
                 }
                 sheet.submitting = true;
@@ -1627,11 +1627,12 @@ impl App {
                     sheet.submitting = false;
                     sheet.error = Some(match error {
                         CreatePlaylistError::Network => {
-                            "Couldn’t create playlist. Check your connection and try again."
+                            "Couldn't create the playlist. Check your connection and try again."
                                 .to_string()
                         }
                         CreatePlaylistError::QuotaExceeded => {
-                            "YouTube’s daily request limit was reached.".to_string()
+                            "yt-rust reached YouTube's daily request limit. Try again later."
+                                .to_string()
                         }
                         CreatePlaylistError::Validation(msg) | CreatePlaylistError::Other(msg) => {
                             msg
@@ -1687,7 +1688,7 @@ impl App {
                         let unit = if count == 1 { "song" } else { "songs" };
                         let title = self.playlist_title(&playlist_id);
                         effects.push(Effect::Announce(format!(
-                            "Added {count} {unit} to “{title}”"
+                            "Added {count} {unit} to \"{title}\""
                         )));
                         if let Some(entries) = self.complete_entries_mut(&playlist_id)
                             && added_entries.len() == count
@@ -1724,7 +1725,7 @@ impl App {
                             "songs"
                         };
                         effects.push(Effect::Announce(format!(
-                            "Removed {} {unit} from “{title}”",
+                            "Removed {} {unit} from \"{title}\"",
                             removed_set.len()
                         )));
                     }
@@ -1755,7 +1756,7 @@ impl App {
                     PlaylistMutationError::TimeoutAfterSubmit => {
                         self.start_next_playlist_mutation(&playlist_id, &mut effects);
                         let title = self.playlist_title(&playlist_id);
-                        self.set_banner(BannerKind::Warning, format!("Checking “{title}”…"), None);
+                        self.set_banner(BannerKind::Warning, format!("Checking \"{title}\"…"), None);
 
                         let view_gen = self.start_playlist_load(playlist_id.clone(), &mut effects);
                         self.timed_out_reloads.insert(
@@ -1771,7 +1772,7 @@ impl App {
                         let title = self.playlist_title(&playlist_id);
                         let msg = match error {
                             PlaylistMutationError::Network => {
-                                format!("Couldn’t update “{title}”. Check your connection and try again.")
+                                format!("Couldn't update \"{title}\". Check your connection and try again.")
                             }
                             PlaylistMutationError::Other(m) => m,
                             _ => unreachable!(),
@@ -2401,7 +2402,7 @@ impl App {
 
     fn handle_quota_exceeded(&mut self, effects: &mut Vec<Effect>) {
         let message =
-            "YouTube’s daily request limit for yt-rust was reached. Try again later.".to_string();
+            "yt-rust reached YouTube's daily request limit. Try again later.".to_string();
         self.set_banner(BannerKind::Error, message.clone(), None);
         effects.push(Effect::Announce(message));
     }
@@ -2562,7 +2563,7 @@ impl App {
     fn load_and_play_entry(&mut self, entry_id: EntryId, effects: &mut Vec<Effect>) {
         self.cue_entry(entry_id, true, effects);
         if let Some(entry) = self.queue.entry(entry_id) {
-            effects.push(Effect::Announce(format!("Playing “{}”", entry.song.title)));
+            effects.push(Effect::Announce(format!("Playing \"{}\"", entry.song.title)));
         }
     }
 
@@ -2667,7 +2668,7 @@ mod tests {
             kind: SearchErrorKind::Network,
         });
         assert_eq!(app.home, HomeState::Error(SearchErrorKind::Network));
-        assert_eq!(effects, vec![Effect::Announce("Can’t reach YouTube Music".into())]);
+        assert_eq!(effects, vec![Effect::Announce("Can't reach YouTube Music".into())]);
 
         let late = app.update(Message::HomeFailed {
             generation: HomeGeneration(1),
@@ -3525,7 +3526,7 @@ mod tests {
                 message,
                 action: None,
                 ..
-            }) if message.contains("Checking “Drive”")
+            }) if message.contains("Checking \"Drive\"")
         ));
         let (m2, reload_view_gen) = match fail_eff.as_slice() {
             [
