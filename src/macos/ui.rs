@@ -1823,7 +1823,7 @@ impl Ui {
     }
 
     fn setup_tab_order(&self) {
-        let chain: &[&NSView] = &[
+        let mut chain: Vec<&NSView> = vec![
             &self.library.toggle_btn,
             &self.library.home_btn,
             &self.library.new_btn,
@@ -1845,6 +1845,12 @@ impl Ui {
             &self.room.artist_btn,
             &self.room.album_btn,
             &self.room.add_btn,
+        ];
+        for row in &self.room.next_rows {
+            chain.push(row);
+        }
+        let rest: [&NSView; 12] = [
+            &self.queue_column.clear_btn,
             &self.queue_column.queue_table,
             &self.player_bar.artwork_button,
             &self.player_bar.add_button,
@@ -1857,6 +1863,7 @@ impl Ui {
             &self.player_bar.volume_slider,
             &self.player_bar.player_toggle_btn,
         ];
+        chain.extend(rest);
         for pair in chain.windows(2) {
             unsafe { pair[0].setNextKeyView(Some(pair[1])) };
         }

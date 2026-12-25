@@ -85,6 +85,28 @@ fn apply_meta_line_views(
     }
 }
 
+// the album link centers its text but a label draws from the top, so the label moves down to share the baseline
+fn place_meta_line(album_btn: &RoomLinkButton, quality_label: &NSTextField, line: NSRect) {
+    let text_h = quality_label.sizeThatFits(line.size).height.min(line.size.height);
+    let label_y = line.origin.y + ((line.size.height - text_h) * 0.5).round();
+    let mut label_x = line.origin.x;
+    if !album_btn.isHidden() {
+        let max_w = if quality_label.isHidden() {
+            line.size.width
+        } else {
+            (line.size.width * 0.6).max(60.0)
+        };
+        let album_w = album_btn.fitting_width().min(max_w).max(20.0);
+        album_btn.setFrame(NSRect::new(line.origin, NSSize::new(album_w, line.size.height)));
+        label_x += album_w;
+    }
+    let right = line.origin.x + line.size.width;
+    quality_label.setFrame(NSRect::new(
+        NSPoint::new(label_x - TEXT_INSET_X, label_y),
+        NSSize::new((right - label_x + TEXT_INSET_X).max(0.0), text_h),
+    ));
+}
+
 fn fitted_art_px(cov_pt: f64, backing_scale: f64) -> u32 {
     let raw = (cov_pt * backing_scale.max(1.0)).ceil() as u32;
     if raw <= 420 {
@@ -675,7 +697,7 @@ pub struct RoomPanel {
     pub add_btn: Retained<ActionButton>,
     next_header: Retained<NSTextField>,
     next_empty: Retained<NSTextField>,
-    next_rows: Vec<Retained<RoomNextRowButton>>,
+    pub next_rows: Vec<Retained<RoomNextRowButton>>,
     art_cache: ArtCache,
     current_song: Rc<RefCell<Option<Song>>>,
     current_artist_req: Rc<RefCell<Option<CatalogRequest>>>,
@@ -683,6 +705,7 @@ pub struct RoomPanel {
     album_text: Rc<RefCell<Option<String>>>,
     stream_text: Rc<RefCell<Option<String>>>,
     toast_text: Rc<RefCell<Option<String>>>,
+    meta_line: Rc<Cell<NSRect>>,
     toast_timer: RefCell<Option<Retained<NSTimer>>>,
     observer: Retained<RoomObserver>,
     upcoming_count: Cell<usize>,
@@ -737,6 +760,7 @@ impl RoomPanel {
         artist_btn.setAccessibilityIdentifier(Some(ns_string!("player.subtitle")));
 
         let album_btn = RoomLinkButton::new(mtm, 12.0, true);
+        album_btn.setAccessibilityIdentifier(Some(ns_string!("player.album")));
         album_btn.setHidden(true);
 
         let quality_label = make_label(mtm, "", &font_regular(12.0), &ink2());
@@ -835,6 +859,7 @@ impl RoomPanel {
             album_text,
             stream_text,
             toast_text,
+            meta_line: Rc::new(Cell::new(NSRect::ZERO)),
             toast_timer: RefCell::new(None),
             observer,
             upcoming_count: Cell::new(0),
@@ -848,6 +873,7 @@ impl RoomPanel {
             let toast_ref = panel.toast_text.clone();
             let alb_ref = panel.album_text.clone();
             let str_ref = panel.stream_text.clone();
+            let line_ref = panel.meta_line.clone();
             let alb_w = Weak::from_retained(&panel.album_btn);
             let qual_w = Weak::from_retained(&panel.quality_label);
             let add_w = Weak::from_retained(&panel.add_btn);
@@ -864,6 +890,7 @@ impl RoomPanel {
                         &alb,
                         &qual,
                     );
+                    place_meta_line(&alb, &qual, line_ref.get());
                 }
             }));
         }
@@ -977,29 +1004,9 @@ impl RoomPanel {
 
         if show_meta {
             cy += 6.0;
-            if !self.album_btn.isHidden() {
-                let alb_max = if !self.quality_label.isHidden() {
-                    (m.info_w * 0.6).max(60.0)
-                } else {
-                    m.info_w
-                };
-                let alb_w = self.album_btn.fitting_width().min(alb_max).max(20.0);
-                self.album_btn.setFrame(NSRect::new(
-                    NSPoint::new(m.info_x, cy),
-                    NSSize::new(alb_w, 18.0),
-                ));
-                if !self.quality_label.isHidden() {
-                    self.quality_label.setFrame(NSRect::new(
-                        NSPoint::new(m.info_x + alb_w - TEXT_INSET_X, cy),
-                        NSSize::new((m.info_w - alb_w + TEXT_INSET_X).max(0.0), 18.0),
-                    ));
-                }
-            } else {
-                self.quality_label.setFrame(NSRect::new(
-                    NSPoint::new(m.info_x - TEXT_INSET_X, cy),
-                    NSSize::new(m.info_w + TEXT_INSET_X, 18.0),
-                ));
-            }
+            let line = NSRect::new(NSPoint::new(m.info_x, cy), NSSize::new(m.info_w, 18.0));
+            self.meta_line.set(line);
+            place_meta_line(&self.album_btn, &self.quality_label, line);
             cy += 18.0;
         }
 

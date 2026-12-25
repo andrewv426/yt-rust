@@ -1751,6 +1751,37 @@ impl SelfTestRunner {
         appkit::wait_until("room reopened before clear", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
         })?;
+
+        // a message takes over the album line, then gives it back without covering the album
+        let lg = (self.load_gen)();
+        (self.dispatch)(Message::PlayerStreamResolved {
+            load_gen: lg,
+            label: "Opus 256 kbps".to_string(),
+        });
+        (self.dispatch)(Message::AddSongsToPlaylist {
+            playlist_id: crate::model::PlaylistId("PL_DRIVE_001".to_string()),
+            songs: vec![fixture_song()],
+        });
+        appkit::wait_until("message shown in the room", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "toast").is_some()
+        })?;
+        appkit::wait_until("message left the room", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.quality").is_some()
+        })?;
+        let album = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.album")
+            .ok_or("missing player.album after the message")?
+            .frame();
+        let quality = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.quality")
+            .ok_or("missing player.quality after the message")?
+            .frame();
+        let album_right = album.origin.x + album.size.width;
+        if quality.origin.x < album_right - 3.0 {
+            return Err(format!(
+                "quality text at {:.0} covers the album, which ends at {album_right:.0}",
+                quality.origin.x
+            ));
+        }
+
         appkit::invoke_menu_item_by_title(self.mtm, &["Clear Queue"])?;
         appkit::wait_until("Clear Queue closed room and showed empty queue", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()

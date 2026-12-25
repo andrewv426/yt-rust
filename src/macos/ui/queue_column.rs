@@ -1192,7 +1192,7 @@ pub struct QueueColumn {
     header_group: Retained<NSView>,
     header_title: Retained<NSTextField>,
     header_count: Retained<NSTextField>,
-    clear_btn: Retained<ActionButton>,
+    pub clear_btn: Retained<ActionButton>,
     empty_label: Retained<NSTextField>,
     scroll_view: Retained<NSScrollView>,
     pub queue_table: Retained<QueueTableView>,
@@ -1518,19 +1518,18 @@ impl QueueColumn {
             NSPoint::new(20.0, 0.0),
             NSSize::new(header_w, QUEUE_HEADER_H),
         ));
-        let title_w = self
-            .header_title
-            .sizeThatFits(NSSize::new(header_w, 18.0))
-            .width
-            .ceil();
+        let title_sz = self.header_title.sizeThatFits(NSSize::new(header_w, 18.0));
+        let title_w = title_sz.width.ceil();
+        let title_h = title_sz.height.ceil();
+        let title_y = ((QUEUE_HEADER_H - title_h) * 0.5).round();
         self.header_title.setFrame(NSRect::new(
-            NSPoint::new(0.0, (QUEUE_HEADER_H - 18.0) * 0.5),
-            NSSize::new(title_w, 18.0),
+            NSPoint::new(0.0, title_y),
+            NSSize::new(title_w, title_h),
         ));
-        let count_x = (title_w + 4.0).max(0.0);
+        let count_x = title_w + 4.0;
         self.header_count.setFrame(NSRect::new(
-            NSPoint::new(count_x, (QUEUE_HEADER_H - 18.0) * 0.5),
-            NSSize::new((header_w - count_x).max(0.0), 18.0),
+            NSPoint::new(count_x, title_y),
+            NSSize::new((header_w - count_x).max(0.0), title_h),
         ));
 
         self.empty_label.setFrame(NSRect::new(
