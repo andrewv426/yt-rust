@@ -106,9 +106,13 @@ The source-test archive includes build inputs and fixtures. It excludes the deve
 
 ### Release decision
 
-**Accepted for personal use on Apple silicon.** The release targets macOS 14 or later. Open the disk image, drag the app into Applications, and launch it. Public Songs search and playback work while signed out. Run `Scripts/dmg.sh` to rebuild the ad-hoc-signed disk image. [Release image](dist/yt-rust.dmg)
+**Accepted for personal use on Apple silicon.** The release targets macOS 14 or later. Open the disk image, drag the app into Applications, and launch it. Public Songs search and playback work while signed out. Run `Scripts/dmg.sh` to rebuild the disk image. [Release image](dist/yt-rust.dmg)
+
+`Scripts/bundle.sh` signs with the first Apple Development certificate in the login keychain, so Keychain access carries over between builds. Without a certificate it falls back to ad-hoc signing, and macOS asks for the keychain password again after each rebuild. The certificate name, which includes the Apple ID email, is readable in the signed app. Set `YTRUST_CODESIGN_IDENTITY=-` to sign ad hoc before sharing a build.
 
 **Connect Google Account** opens the system browser. A configured installation goes directly to Google consent. On a fresh installation without a registered client, the browser opens Google Cloud's client setup. Enable YouTube Data API v3 in the project, configure its OAuth audience (add your Google account as a test user for an external app in testing), and create a **Desktop app** client. Download its JSON, return to yt-rust, and choose **Import Downloaded JSON…**. The app saves this registration and opens the browser for consent. To ship future builds with that one-time setup already complete, place the app's own desktop client file at `resources/google-client.json` before packaging. [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
+
+Google expires the sign-in after 7 days while an external project's publishing status is **Testing**. To stay signed in, choose **Publish app** on the project's Audience page, then connect once more. [Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 | Check on the macOS 26.6.2 Tart guest | Observed result |
 |---|---|
@@ -119,4 +123,4 @@ The source-test archive includes build inputs and fixtures. It excludes the deve
 
 During review, playback progress updates moved the transport over the search field, and the video host painted over the Now Playing header. The transport now preserves its origin and the video host clips painting to its own bounds. The guest screenshot shows both controls during playback. [Now Playing](.build/vm-selftest/yt-rust.WQUE2Va1/03-now-playing.png)
 
-Production Google consent and playlist writes still need a configured account. The guest ran without audio output. Listening on hardware, release latency and power measurements, and runtime compatibility on macOS 14 remain unverified. This personal build uses ad-hoc signing and has no Apple notarization ticket.
+Production Google consent and playlist writes still need a configured account. The guest ran without audio output. Listening on hardware, release latency and power measurements, and runtime compatibility on macOS 14 remain unverified. This personal build has no Apple notarization ticket.
