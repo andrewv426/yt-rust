@@ -109,14 +109,14 @@ impl SelfTestRunner {
     fn check_browser_sign_in(&mut self) -> Result<String, String> {
         let account = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
             .ok_or("missing Connect button")?;
-        if !appkit::extract_text(&account).contains("Connect Google Account") {
+        if !appkit::extract_text(&account).contains("Connect") {
             return Err("expected to start signed out".into());
         }
         appkit::click_control(&account)?;
         appkit::wait_until("browser denial returned to the app", Duration::from_secs(45), || {
             let denied = appkit::find_visible_view_by_id(self.mtm, &self.window, "banner")
                 .is_some_and(|banner| appkit::extract_text(&banner).contains("access_denied"));
-            denied && appkit::extract_text(&account).contains("Connect Google Account")
+            denied && appkit::extract_text(&account).contains("Connect")
         })?;
         Ok("signed out after the loopback callback".into())
     }
@@ -143,14 +143,21 @@ impl SelfTestRunner {
             return Err(format!("unexpected first Trending row: '{row_text}'"));
         }
 
-        let lib_connect = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
-            .ok_or("missing library.connect")?;
-        let top_account = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
-            .ok_or("missing topbar.account")?;
-        if !appkit::extract_text(&lib_connect).contains("Connect Google Account")
-            || !appkit::extract_text(&top_account).contains("Connect Google Account")
-        {
-            return Err("signed-out account buttons do not read 'Connect Google Account'".to_string());
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect").is_some() {
+            return Err("expected a single signed-out Connect button".to_string());
+        }
+        let account_buttons: Vec<_> = appkit::find_views_by_id(self.mtm, &self.window, "topbar.account")
+            .into_iter()
+            .filter(|v| appkit::is_view_effectively_visible(v))
+            .collect();
+        if account_buttons.len() != 1 {
+            return Err(format!("expected 1 visible topbar.account button, got {}", account_buttons.len()));
+        }
+        if !appkit::extract_text(&account_buttons[0]).contains("Connect") {
+            return Err("signed-out account button does not read 'Connect'".to_string());
+        }
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.home").is_none() {
+            return Err("missing visible topbar.home".to_string());
         }
 
         if appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some() {
@@ -637,25 +644,25 @@ impl SelfTestRunner {
         if let Some(close) = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.close") {
             appkit::click_control(&close)?;
         }
-        // A-2 step 1: Click library.connect -> SigningIn -> Cancel.
-        let connect_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
-            .ok_or("missing library.connect")?;
+        // A-2 step 1: Click topbar.account -> SigningIn -> Cancel.
+        let connect_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account")?;
         appkit::click_control(&connect_btn)?;
         appkit::wait_until("signing-in cancel state", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
                 .is_some_and(|v| appkit::extract_text(&v).contains("Cancel"))
         })?;
-        let cancel_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
-            .ok_or("missing Cancel button library.connect")?;
+        let cancel_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing Cancel button topbar.account")?;
         appkit::click_control(&cancel_btn)?;
         appkit::wait_until("returned to signed-out card", Duration::from_secs(3), || {
-            appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
-                .is_some_and(|v| appkit::extract_text(&v).contains("Connect Google Account"))
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Connect"))
         })?;
 
         // A-2 step 2: Connect for real against fixture account.
-        let connect_btn2 = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.connect")
-            .ok_or("missing library.connect")?;
+        let connect_btn2 = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account")?;
         appkit::click_control(&connect_btn2)?;
         appkit::wait_until("connected library playlists loaded", Duration::from_secs(5), || {
             appkit::find_visible_view_by_id(
@@ -878,7 +885,7 @@ impl SelfTestRunner {
         let lib_width = library_panel.frame().size.width;
         if lib_width > 80.0 {
             return Err(format!(
-                "library.panel did not collapse to 72pt rail at minimum width (width={lib_width:.1})"
+                "library.panel did not collapse to 76pt rail at minimum width (width={lib_width:.1})"
             ));
         }
 

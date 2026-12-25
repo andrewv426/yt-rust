@@ -21,10 +21,10 @@ use objc2_app_kit::{
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAppearance,
     NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
+    NSBackingStoreType, NSBezierPath, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
     NSMenuItem, NSMenuItemValidation, NSResponder, NSSplitView, NSSplitViewDelegate, NSText,
-    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSView, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
     NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge,
@@ -45,18 +45,18 @@ use main_panel::{ContinuationHookState, MainPanel};
 use now_playing::NowPlayingPanel;
 use player_bar::PlayerBar;
 use sheets::{AddToPlaylistPopover, LocalModalState, MainPanelModalHost, RemoveConfirmState};
-use theme::{SurfaceView, color_base};
-use topbar::TopBar;
+use theme::{SurfaceView, color_base, color_divider};
+use topbar::{TOOLBAR_H, TopBar};
 
 const DEFAULT_WIN_W: f64 = 1180.0;
 const DEFAULT_WIN_H: f64 = 740.0;
 const MIN_WIN_W: f64 = 860.0;
 const MIN_WIN_H: f64 = 640.0;
 
-const DEFAULT_LIB_W: f64 = 280.0;
-const MIN_LIB_W: f64 = 240.0;
-const MAX_LIB_W: f64 = 400.0;
-const RAIL_LIB_W: f64 = 72.0;
+const DEFAULT_LIB_W: f64 = 208.0;
+const MIN_LIB_W: f64 = 180.0;
+const MAX_LIB_W: f64 = 320.0;
+const RAIL_LIB_W: f64 = 76.0;
 
 const MIN_MAIN_W: f64 = 360.0;
 
@@ -64,9 +64,9 @@ const DEFAULT_PLAYER_W: f64 = 420.0;
 const MIN_PLAYER_W: f64 = 392.0;
 const MAX_PLAYER_W: f64 = 560.0;
 
-const TOP_BAR_H: f64 = 64.0;
 const PLAYER_BAR_H: f64 = 72.0;
-const DIVIDER_W: f64 = 8.0;
+const DIVIDER_W: f64 = 1.0;
+const DIVIDER_DRAG_W: f64 = 8.0;
 
 pub(crate) fn compute_split_widths(
     split_w: f64,
@@ -166,9 +166,61 @@ fn progress_changed(
     last != Some(progress_key(position_secs, duration_secs))
 }
 
-const PREF_LIB_WIDTH: &str = "yt-rust.libraryWidth";
+const PREF_LIB_WIDTH: &str = "yt-rust.sidebarWidth";
 const PREF_LIB_COLLAPSED: &str = "yt-rust.libraryCollapsed";
 const PREF_PLAYER_WIDTH: &str = "yt-rust.playerWidth";
+
+fn sanitize_library_width(saved: f64) -> f64 {
+    if (MIN_LIB_W..=MAX_LIB_W).contains(&saved) {
+        saved
+    } else {
+        DEFAULT_LIB_W
+    }
+}
+
+fn position_traffic_lights(window: &NSWindow, rail: bool) {
+    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return;
+    }
+    let buttons = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ];
+    let Some(first) = window.standardWindowButton(buttons[0]) else {
+        return;
+    };
+    let Some(superview) = (unsafe { first.superview() }) else {
+        return;
+    };
+    let super_h = superview.bounds().size.height;
+    let btn_size = first.frame().size;
+    let step = 20.0;
+    let total_w = step * 2.0 + btn_size.width;
+    let start_x = if rail {
+        ((RAIL_LIB_W - total_w) * 0.5).round()
+    } else {
+        20.0
+    };
+    let target_y = if superview.isFlipped() {
+        (TOOLBAR_H * 0.5 - btn_size.height * 0.5)
+            .min((super_h - btn_size.height).max(0.0))
+            .max(0.0)
+    } else {
+        (super_h - TOOLBAR_H * 0.5 - btn_size.height * 0.5)
+            .max(0.0)
+            .min((super_h - btn_size.height).max(0.0))
+    };
+    for (i, kind) in buttons.into_iter().enumerate() {
+        if let Some(btn) = window.standardWindowButton(kind) {
+            let next = NSPoint::new(start_x + (i as f64) * step, target_y.round());
+            let cur = btn.frame().origin;
+            if (cur.x - next.x).abs() > 0.25 || (cur.y - next.y).abs() > 0.25 {
+                btn.setFrameOrigin(next);
+            }
+        }
+    }
+}
 
 struct LayoutPreferences {
     library_width: f64,
@@ -186,11 +238,7 @@ impl LayoutPreferences {
         let pw = defaults.doubleForKey(ns_string!(PREF_PLAYER_WIDTH));
         let collapsed = defaults.boolForKey(ns_string!(PREF_LIB_COLLAPSED));
         Self {
-            library_width: if (MIN_LIB_W..=MAX_LIB_W).contains(&lw) {
-                lw
-            } else {
-                DEFAULT_LIB_W
-            },
+            library_width: sanitize_library_width(lw),
             library_collapsed: collapsed,
             player_width: if (MIN_PLAYER_W..=MAX_PLAYER_W).contains(&pw) {
                 pw
@@ -227,9 +275,11 @@ define_class!(
             DIVIDER_W
         }
 
-        // The gaps between panel frames expose the window background.
         #[unsafe(method(drawDividerInRect:))]
-        fn draw_divider(&self, _rect: NSRect) {}
+        fn draw_divider(&self, rect: NSRect) {
+            color_divider().setFill();
+            NSBezierPath::fillRect(rect);
+        }
 
         #[unsafe(method(resizeSubviewsWithOldSize:))]
         fn resize_subviews_with_old_size(&self, _old_size: NSSize) {
@@ -278,6 +328,7 @@ pub struct WindowCoordinatorIvars {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     on_resize: RefCell<Option<Box<dyn Fn()>>>,
+    on_reposition_lights: RefCell<Option<Box<dyn Fn(&NSWindow)>>>,
     on_split_dragged: RefCell<Option<Box<dyn Fn()>>>,
     on_appearance_changed: RefCell<Option<Box<dyn Fn()>>>,
     on_position_sheet: RefCell<Option<Box<dyn Fn(&NSWindow, NSRect) -> NSRect>>>,
@@ -310,6 +361,39 @@ define_class!(
         fn window_did_resize(&self, _notification: &NSNotification) {
             if let Some(cb) = self.ivars().on_resize.borrow().as_ref() {
                 cb();
+            }
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, notification: &NSNotification) {
+            if let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+                && let Some(cb) = self.ivars().on_reposition_lights.borrow().as_ref()
+            {
+                cb(&win);
+            }
+        }
+
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, notification: &NSNotification) {
+            if let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+                && let Some(cb) = self.ivars().on_reposition_lights.borrow().as_ref()
+            {
+                cb(&win);
+            }
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, notification: &NSNotification) {
+            if let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+                && let Some(cb) = self.ivars().on_reposition_lights.borrow().as_ref()
+            {
+                cb(&win);
             }
         }
 
@@ -362,6 +446,26 @@ define_class!(
             divider_index: isize,
         ) -> f64 {
             constrain_split_max(split_view, proposed_maximum_position, divider_index)
+        }
+
+        #[unsafe(method(splitView:effectiveRect:forDrawnRect:ofDividerAtIndex:))]
+        fn split_view_effective_rect_for_drawn_rect_of_divider_at_index(
+            &self,
+            _split_view: &NSSplitView,
+            proposed_effective_rect: NSRect,
+            drawn_rect: NSRect,
+            _divider_index: isize,
+        ) -> NSRect {
+            let pad = (DIVIDER_DRAG_W - drawn_rect.size.width).max(0.0) * 0.5;
+            let want_x = drawn_rect.origin.x - pad;
+            let want_max = drawn_rect.origin.x + drawn_rect.size.width + pad;
+            let x = proposed_effective_rect.origin.x.min(want_x);
+            let max_x = (proposed_effective_rect.origin.x + proposed_effective_rect.size.width)
+                .max(want_max);
+            NSRect::new(
+                NSPoint::new(x, drawn_rect.origin.y),
+                NSSize::new((max_x - x).max(DIVIDER_DRAG_W), drawn_rect.size.height),
+            )
         }
 
         #[unsafe(method(splitViewDidResizeSubviews:))]
@@ -602,6 +706,7 @@ pub struct Ui {
     window: Retained<MainWindow>,
     root_view: Retained<SurfaceView>,
     split_view: Retained<AppSplitView>,
+    main_col: Retained<SurfaceView>,
     topbar: Rc<TopBar>,
     library: Rc<LibraryPanel>,
     main_panel: Rc<MainPanel>,
@@ -691,6 +796,7 @@ impl Ui {
                     mtm,
                     send: send.clone(),
                     on_resize: RefCell::new(None),
+                    on_reposition_lights: RefCell::new(None),
                     on_split_dragged: RefCell::new(None),
                     on_appearance_changed: RefCell::new(None),
                     on_position_sheet: RefCell::new(None),
@@ -778,6 +884,8 @@ impl Ui {
             on_toast.clone(),
             on_request_remove.clone(),
         ));
+        main_panel.view.set_background(None);
+        main_panel.view.set_corner_radius(0.0);
         main_panel.install_scroll_continuation_hook(&cont_hook);
         *main_panel_holder.borrow_mut() = Some(main_panel.clone());
 
@@ -796,8 +904,14 @@ impl Ui {
                 let mp = main_panel.clone();
                 move || mp.focus_table_and_select_first()
             },
-            on_request_disconnect.clone(),
         ));
+
+        let main_col = SurfaceView::new(mtm);
+        main_col.set_background(None);
+        main_col.set_corner_radius(0.0);
+        main_col.set_blocks_window_drag(true);
+        main_col.addSubview(&topbar.view);
+        main_col.addSubview(&main_panel.view);
 
         let on_add_to_playlist: Rc<dyn Fn(Vec<Song>, &NSView)> = {
             let pop = popover.clone();
@@ -828,6 +942,8 @@ impl Ui {
             on_add_to_playlist.clone(),
             on_toast.clone(),
         ));
+        now_playing.view.set_background(None);
+        now_playing.view.set_corner_radius(0.0);
 
         let player_bar = Rc::new(PlayerBar::new(
             mtm,
@@ -868,18 +984,18 @@ impl Ui {
                 let cb = on_toggle_collapse.clone();
                 move || cb()
             },
+            on_request_disconnect.clone(),
         ));
         *library_holder.borrow_mut() = Some(library.clone());
 
         split_view.addSubview(&library.view);
-        split_view.addSubview(&main_panel.view);
+        split_view.addSubview(&main_col);
         split_view.addSubview(&now_playing.view);
         now_playing.view.setHidden(true);
         let split_del: &ProtocolObject<dyn NSSplitViewDelegate> =
             ProtocolObject::from_ref(&*coordinator);
         split_view.setDelegate(Some(split_del));
 
-        root_view.addSubview(&topbar.view);
         root_view.addSubview(&split_view);
         root_view.addSubview(&player_bar.view);
 
@@ -891,6 +1007,7 @@ impl Ui {
             window,
             root_view,
             split_view,
+            main_col,
             topbar,
             library,
             main_panel,
@@ -932,6 +1049,7 @@ impl Ui {
         let win_w = Weak::from_retained(&self.window);
         let root_w = Weak::from_retained(&self.root_view);
         let sv_w = Weak::from_retained(&self.split_view);
+        let mc_w = Weak::from_retained(&self.main_col);
         let tb = self.topbar.clone();
         let lib = self.library.clone();
         let mp = self.main_panel.clone();
@@ -941,79 +1059,89 @@ impl Ui {
         let lp = self.layout_prefs.clone();
 
         let in_layout = Rc::new(Cell::new(false));
-        let apply_layout: Rc<dyn Fn()> = Rc::new(move || {
-            if in_layout.get() {
-                return;
-            }
-            in_layout.set(true);
-            let (Some(root), Some(sv)) = (root_w.load(), sv_w.load()) else {
-                in_layout.set(false);
-                return;
-            };
-            let bounds = root.bounds();
-            let w = bounds.size.width;
-            let h = bounds.size.height;
-            if w <= 0.0 || h <= 0.0 {
-                in_layout.set(false);
-                return;
-            }
-            tb.layout(w);
-            pb.layout(w);
-            pb.view.setFrame(NSRect::new(
-                NSPoint::new(0.0, (h - PLAYER_BAR_H).max(0.0)),
-                NSSize::new(w, PLAYER_BAR_H),
-            ));
-
-            let split_h = (h - TOP_BAR_H - PLAYER_BAR_H).max(0.0);
-            let split_w = (w - 16.0).max(0.0);
-            sv.setFrame(NSRect::new(
-                NSPoint::new(8.0, TOP_BAR_H),
-                NSSize::new(split_w, split_h),
-            ));
-
-            let (lib_w, main_w, player_w, rail, p_vis) = {
-                let mut prefs = lp.borrow_mut();
-                prefs.is_programmatic_layout = true;
-                let p_vis = prefs.player_visible;
-                let (lw, mw, pw, rail) = compute_split_widths(
-                    split_w,
-                    prefs.library_collapsed,
-                    prefs.library_width,
-                    p_vis,
-                    prefs.player_width,
-                );
-                prefs.effective_rail = rail;
-                (lw, mw, pw, rail, p_vis)
-            };
-
-            lib.set_rail_mode(rail);
-            lib.view.setFrame(NSRect::new(
-                NSPoint::ZERO,
-                NSSize::new(lib_w, split_h),
-            ));
-            mp.view.setFrame(NSRect::new(
-                NSPoint::new(lib_w + DIVIDER_W, 0.0),
-                NSSize::new(main_w, split_h),
-            ));
-            if p_vis {
-                np.view.setHidden(false);
-                np.view.setFrame(NSRect::new(
-                    NSPoint::new(lib_w + DIVIDER_W + main_w + DIVIDER_W, 0.0),
-                    NSSize::new(player_w, split_h),
+        let apply_layout: Rc<dyn Fn()> = {
+            let win_l = win_w.clone();
+            Rc::new(move || {
+                if in_layout.get() {
+                    return;
+                }
+                in_layout.set(true);
+                let (Some(root), Some(sv), Some(mc)) = (root_w.load(), sv_w.load(), mc_w.load()) else {
+                    in_layout.set(false);
+                    return;
+                };
+                let bounds = root.bounds();
+                let w = bounds.size.width;
+                let h = bounds.size.height;
+                if w <= 0.0 || h <= 0.0 {
+                    in_layout.set(false);
+                    return;
+                }
+                pb.layout(w);
+                pb.view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, (h - PLAYER_BAR_H).max(0.0)),
+                    NSSize::new(w, PLAYER_BAR_H),
                 ));
-            } else {
-                np.view.setHidden(true);
-            }
 
-            lib.layout();
-            mp.layout();
-            if p_vis {
-                np.layout();
-            }
-            mh.layout();
-            lp.borrow_mut().is_programmatic_layout = false;
-            in_layout.set(false);
-        });
+                let split_h = (h - PLAYER_BAR_H).max(0.0);
+                let split_w = w;
+                sv.setFrame(NSRect::new(
+                    NSPoint::ZERO,
+                    NSSize::new(split_w, split_h),
+                ));
+
+                let (lib_w, main_w, player_w, rail, p_vis) = {
+                    let mut prefs = lp.borrow_mut();
+                    prefs.is_programmatic_layout = true;
+                    let p_vis = prefs.player_visible;
+                    let (lw, mw, pw, rail) = compute_split_widths(
+                        split_w,
+                        prefs.library_collapsed,
+                        prefs.library_width,
+                        p_vis,
+                        prefs.player_width,
+                    );
+                    prefs.effective_rail = rail;
+                    (lw, mw, pw, rail, p_vis)
+                };
+
+                lib.set_rail_mode(rail);
+                lib.view.setFrame(NSRect::new(
+                    NSPoint::ZERO,
+                    NSSize::new(lib_w, split_h),
+                ));
+                mc.setFrame(NSRect::new(
+                    NSPoint::new(lib_w + DIVIDER_W, 0.0),
+                    NSSize::new(main_w, split_h),
+                ));
+                tb.layout(main_w);
+                mp.view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, TOOLBAR_H),
+                    NSSize::new(main_w, (split_h - TOOLBAR_H).max(0.0)),
+                ));
+                if p_vis {
+                    np.view.setHidden(false);
+                    np.view.setFrame(NSRect::new(
+                        NSPoint::new(lib_w + DIVIDER_W + main_w + DIVIDER_W, 0.0),
+                        NSSize::new(player_w, split_h),
+                    ));
+                } else {
+                    np.view.setHidden(true);
+                }
+
+                lib.layout();
+                mp.layout();
+                if p_vis {
+                    np.layout();
+                }
+                mh.layout();
+                if let Some(win) = win_l.load() {
+                    position_traffic_lights(&win, rail);
+                }
+                lp.borrow_mut().is_programmatic_layout = false;
+                in_layout.set(false);
+            })
+        };
 
         *split_relayout_holder.borrow_mut() = Some(apply_layout.clone());
         {
@@ -1024,6 +1152,13 @@ impl Ui {
         {
             let cb = apply_layout.clone();
             *self.coordinator.ivars().on_resize.borrow_mut() = Some(Box::new(move || cb()));
+        }
+        {
+            let lp_l = self.layout_prefs.clone();
+            *self.coordinator.ivars().on_reposition_lights.borrow_mut() =
+                Some(Box::new(move |win| {
+                    position_traffic_lights(win, lp_l.borrow().effective_rail);
+                }));
         }
         {
             let mp_pos = self.main_panel.clone();
@@ -1053,9 +1188,12 @@ impl Ui {
         {
             let lp_d = self.layout_prefs.clone();
             let lib_d = self.library.clone();
+            let mc_d = Weak::from_retained(&self.main_col);
+            let tb_d = self.topbar.clone();
             let mp_d = self.main_panel.clone();
             let np_d = self.now_playing.clone();
             let mh_d = self.modal_host.clone();
+            let win_d = win_w.clone();
             let mtm = self.mtm;
             *self.coordinator.ivars().on_split_dragged.borrow_mut() = Some(Box::new(move || {
                 if !NSApplication::sharedApplication(mtm).currentEvent().is_some_and(|e|
@@ -1068,7 +1206,7 @@ impl Ui {
                     return;
                 }
                 let lw = lib_d.view.frame().size.width;
-                if lw < 150.0 {
+                if lw < 128.0 {
                     prefs.library_collapsed = true;
                     prefs.effective_rail = true;
                 } else {
@@ -1087,15 +1225,29 @@ impl Ui {
                 drop(prefs);
                 lib_d.set_rail_mode(rail);
                 lib_d.layout();
+                if let Some(mc) = mc_d.load() {
+                    let main_w = mc.bounds().size.width;
+                    let main_h = mc.bounds().size.height;
+                    tb_d.layout(main_w);
+                    mp_d.view.setFrame(NSRect::new(
+                        NSPoint::new(0.0, TOOLBAR_H),
+                        NSSize::new(main_w, (main_h - TOOLBAR_H).max(0.0)),
+                    ));
+                }
                 mp_d.layout();
                 np_d.layout();
                 mh_d.layout();
+                if let Some(w) = win_d.load() {
+                    position_traffic_lights(&w, rail);
+                }
             }));
         }
 
         // Accessibility display options observer (Increase Contrast / Reduce Motion)
         {
             let app_ref = app.clone();
+            let sv_a = Weak::from_retained(&self.split_view);
+            let tb_a = self.topbar.clone();
             let lib_a = self.library.clone();
             let mp_a = self.main_panel.clone();
             let np_a = self.now_playing.clone();
@@ -1104,6 +1256,10 @@ impl Ui {
             *self.coordinator.ivars().on_appearance_changed.borrow_mut() =
                 Some(Box::new(move || {
                     let app = app_ref.borrow();
+                    if let Some(sv) = sv_a.load() {
+                        sv.setNeedsDisplay(true);
+                    }
+                    tb_a.render(&app);
                     lib_a.render(&app);
                     mp_a.render(&app, &ch_a);
                     np_a.render(&app);
@@ -1483,12 +1639,14 @@ impl Ui {
 
     fn setup_tab_order(&self) {
         let chain: &[&NSView] = &[
-            &self.topbar.search_field,
-            &self.topbar.account_button,
             &self.library.toggle_btn,
+            &self.library.home_btn,
             &self.library.new_btn,
             &self.library.table_view,
             &self.library.card_button,
+            &self.library.account_btn,
+            &self.topbar.back_btn,
+            &self.topbar.search_field,
             &self.main_panel.banner_action_btn,
             &self.main_panel.banner_close_btn,
             &self.main_panel.play_playlist_btn,
@@ -1513,7 +1671,7 @@ impl Ui {
         unsafe {
             self.player_bar
                 .volume_slider
-                .setNextKeyView(Some(&self.topbar.search_field));
+                .setNextKeyView(Some(&self.library.toggle_btn));
         }
         self.window
             .setInitialFirstResponder(Some(&self.topbar.search_field));
@@ -2217,43 +2375,55 @@ mod tests {
 
     #[test]
     fn split_widths_default_without_player_preserves_library_and_expands_main() {
-        let split_w = 1180.0 - 16.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 280.0, false, 420.0);
+        let split_w = 1180.0;
+        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 208.0, false, 420.0);
         assert!(!rail);
-        assert_eq!(lw, 280.0);
+        assert_eq!(lw, 208.0);
         assert_eq!(pw, 0.0);
-        assert_eq!(mw, split_w - 8.0 - 280.0);
+        assert_eq!(mw, split_w - DIVIDER_W - 208.0);
     }
 
     #[test]
     fn split_widths_default_with_player_shows_all_three_panes() {
-        let split_w = 1180.0 - 16.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 280.0, true, 420.0);
+        let split_w = 1180.0;
+        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 208.0, true, 420.0);
         assert!(!rail);
-        assert_eq!(lw, 280.0);
+        assert_eq!(lw, 208.0);
         assert_eq!(pw, 420.0);
         assert!(mw >= MIN_MAIN_W);
-        assert_eq!(mw, split_w - 16.0 - 280.0 - 420.0);
+        assert_eq!(mw, split_w - DIVIDER_W * 2.0 - 208.0 - 420.0);
     }
 
     #[test]
     fn split_widths_min_window_with_player_auto_collapses_library_to_rail() {
-        let split_w = 860.0 - 16.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 280.0, true, 420.0);
+        let split_w = 860.0;
+        let (lw, mw, pw, rail) = compute_split_widths(split_w, false, 208.0, true, 420.0);
         assert!(rail);
-        assert_eq!(lw, 72.0);
+        assert_eq!(lw, 76.0);
         assert!(mw >= MIN_MAIN_W);
         assert!(pw >= MIN_PLAYER_W);
     }
 
     #[test]
     fn split_widths_respects_user_collapsed_rail() {
-        let split_w = 1180.0 - 16.0;
-        let (lw, mw, pw, rail) = compute_split_widths(split_w, true, 280.0, false, 420.0);
+        let split_w = 1180.0;
+        let (lw, mw, pw, rail) = compute_split_widths(split_w, true, 208.0, false, 420.0);
         assert!(rail);
-        assert_eq!(lw, 72.0);
+        assert_eq!(lw, 76.0);
         assert_eq!(pw, 0.0);
-        assert_eq!(mw, split_w - 8.0 - 72.0);
+        assert_eq!(mw, split_w - DIVIDER_W - 76.0);
+    }
+
+    #[test]
+    fn sanitize_library_width_rejects_old_and_invalid_values() {
+        assert_eq!(sanitize_library_width(0.0), DEFAULT_LIB_W);
+        assert_eq!(sanitize_library_width(100.0), DEFAULT_LIB_W);
+        assert_eq!(sanitize_library_width(400.0), DEFAULT_LIB_W);
+        assert_eq!(sanitize_library_width(f64::NAN), DEFAULT_LIB_W);
+        assert_eq!(sanitize_library_width(240.0), 240.0);
+        assert_eq!(sanitize_library_width(180.0), 180.0);
+        assert_eq!(sanitize_library_width(320.0), 320.0);
+        assert_ne!(PREF_LIB_WIDTH, "yt-rust.libraryWidth");
     }
 
     #[test]
