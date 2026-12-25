@@ -181,7 +181,12 @@ impl Engine {
     fn run(mut self, rx: mpsc::Receiver<EngineMsg>) {
         self.handle(EngineMsg::WarmUp);
         loop {
-            match rx.recv_timeout(TICK) {
+            let next = if self.has_active_track() {
+                rx.recv_timeout(TICK)
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match next {
                 Ok(EngineMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(msg) => self.handle(msg),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -213,6 +218,10 @@ impl Engine {
             }
             EngineMsg::Shutdown => {}
         }
+    }
+
+    fn has_active_track(&self) -> bool {
+        self.track.as_ref().is_some_and(|t| !t.done)
     }
 
     fn is_current(&self, generation: PlayerGeneration) -> bool {
@@ -719,6 +728,40 @@ impl Source for PcmSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_track_predicate_tracks_load_done_seek_and_stop() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = Client::new();
+        let resolver = Arc::new(StreamResolver::new(
+            http.clone(), crate::audio::resolver::AudioAuth::new(), Default::default(),
+        ));
+        let (tx, _) = mpsc::channel();
+        let mut engine = Engine {
+            rt, http, resolver, tx, volume: 1.0, output: None, track: None, preload: None,
+            on_event: Arc::new(|event| panic!("unexpected event: {event:?}")),
+        };
+
+        assert!(!engine.has_active_track());
+
+        let generation = PlayerGeneration(1);
+        engine.command(PlayerCommand::Load {
+            generation,
+            video_id: VideoId("track".into()),
+            start_seconds: 0.0,
+            autoplay: true,
+        });
+        assert!(engine.has_active_track());
+
+        engine.track.as_mut().unwrap().done = true;
+        assert!(!engine.has_active_track());
+
+        engine.command(PlayerCommand::Seek { generation, seconds: 10.0 });
+        assert!(engine.has_active_track());
+
+        engine.command(PlayerCommand::Stop { generation });
+        assert!(!engine.has_active_track());
+    }
 
     #[test]
     fn superseding_a_load_cancels_its_inflight_preload_and_ignores_late_results() {
