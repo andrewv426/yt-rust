@@ -24,7 +24,15 @@ use crate::queue::RepeatMode;
 
 use super::accent::{LitKey, RoomFill, current_accent_color, lit_key};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
-use super::motion::{resolved_color, set_layer_background_color, without_implicit_actions};
+use super::flight::{
+    CoverSlideHost, CoverSlideStyle, TrackSnapshot, TrackTransition, decide_track_transition,
+    track_snapshot,
+};
+use super::motion::{
+    CONTENT_DURATION, REDUCE_MOTION_FADE_DURATION, STRIP_META_SHIFT_PT, add_basic_f64,
+    add_basic_opacity, content_timing, ease_out_timing, resolved_color,
+    set_layer_background_color, without_implicit_actions,
+};
 use super::theme::{
     ActionButton, ButtonStyle, FocusRing, SurfaceView, canvas, font_medium, font_mono_digits,
     font_regular, format_time_f64, hairline, increase_contrast, ink, ink2, inset_rect,
@@ -309,8 +317,9 @@ impl StripView {
 
 pub struct StripArtworkButtonIvars {
     ring: FocusRing,
-    art: Retained<ArtView>,
+    pub slide: CoverSlideHost,
     peek: Retained<SurfaceView>,
+    flying: Cell<bool>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -357,12 +366,16 @@ define_class!(
                 NSTrackingAreaOptions::MouseEnteredAndExited
                     | NSTrackingAreaOptions::ActiveInKeyWindow,
             );
-            self.ivars().peek.setHidden(!is_pointer_in_view(self));
+            self.ivars()
+                .peek
+                .setHidden(self.ivars().flying.get() || !is_pointer_in_view(self));
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
-            self.ivars().peek.setHidden(false);
+            if !self.ivars().flying.get() {
+                self.ivars().peek.setHidden(false);
+            }
         }
 
         #[unsafe(method(mouseExited:))]
@@ -416,8 +429,8 @@ define_class!(
 
 impl StripArtworkButton {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let art = ArtView::new(mtm, 3.0);
-        art.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(40.0, 40.0)));
+        let slide = CoverSlideHost::new(mtm, 3.0);
+        slide.set_frame(NSRect::new(NSPoint::ZERO, NSSize::new(40.0, 40.0)));
 
         let peek = SurfaceView::new(mtm);
         peek.set_background(Some(rgba(0.0, 0.0, 0.0, 0.5)));
@@ -442,8 +455,9 @@ impl StripArtworkButton {
 
         let this = Self::alloc(mtm).set_ivars(StripArtworkButtonIvars {
             ring: FocusRing::new(2.0, 3.0),
-            art: art.clone(),
+            slide: slide.clone(),
             peek: peek.clone(),
+            flying: Cell::new(false),
             tracking_area: RefCell::new(None),
             on_click: RefCell::new(None),
         });
@@ -456,13 +470,25 @@ impl StripArtworkButton {
         btn.setAccessibilityIdentifier(Some(ns_string!("bar.artwork")));
         btn.setAccessibilityLabel(Some(ns_string!("Open listening room")));
         btn.setToolTip(Some(ns_string!("Open listening room")));
-        btn.addSubview(&art);
+        btn.addSubview(&slide.clip_view);
         btn.addSubview(&peek);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
         }
         btn
+    }
+
+    pub fn art(&self) -> &ArtView {
+        &self.ivars().slide.art
+    }
+
+    pub fn set_flying_hidden(&self, hidden: bool) {
+        self.ivars().flying.set(hidden);
+        if hidden {
+            self.ivars().peek.setHidden(true);
+        }
+        self.ivars().slide.set_flying_hidden(hidden);
     }
 }
 
@@ -1582,6 +1608,7 @@ pub struct PlayerBar {
     room_open_flag: Rc<Cell<bool>>,
     last_increase_contrast: Cell<bool>,
     last_seam_input: Cell<Option<SeamState>>,
+    last_track: Cell<Option<TrackSnapshot>>,
     observer: Retained<PlayerBarObserver>,
 }
 
@@ -1604,10 +1631,12 @@ impl PlayerBar {
         }
 
         let track_title = make_label(mtm, "", &font_medium(13.0), &ink());
+        track_title.setWantsLayer(true);
         track_title.setAccessibilityIdentifier(Some(ns_string!("bar.title")));
         track_title.setHidden(true);
 
         let track_subtitle = make_label(mtm, "", &font_regular(12.0), &ink2());
+        track_subtitle.setWantsLayer(true);
         track_subtitle.setAccessibilityIdentifier(Some(ns_string!("bar.subtitle")));
         track_subtitle.setHidden(true);
 
@@ -1942,6 +1971,7 @@ impl PlayerBar {
             room_open_flag: Rc::new(Cell::new(false)),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_seam_input: Cell::new(None),
+            last_track: Cell::new(None),
             observer,
         };
 
@@ -2222,11 +2252,19 @@ impl PlayerBar {
         *self.notice_video_id.borrow_mut() = notice_vid;
 
         let toast = self.toast_text.borrow().clone();
+        let old_img = self.artwork_button.art().image();
+        let cur_track = track_snapshot(app);
+        let prev_track = self.last_track.replace(cur_track);
+        let transition = if !room_open {
+            decide_track_transition(prev_track, cur_track)
+        } else {
+            TrackTransition::None
+        };
 
         if let Some(entry) = now {
             *self.current_song.borrow_mut() = Some(entry.song.clone());
             self.art_cache.bind_art(
-                &self.artwork_button.ivars().art,
+                self.artwork_button.art(),
                 entry.song.thumbnail_url.as_deref(),
                 ArtFallbackKind::Song,
             );
@@ -2426,6 +2464,21 @@ impl PlayerBar {
         self.sync_accent();
         self.sync_seam(app);
         self.layout(self.view.bounds().size.width);
+
+        if transition != TrackTransition::None {
+            let scale = self
+                .view
+                .window()
+                .map(|w| w.backingScaleFactor())
+                .unwrap_or(2.0);
+            self.artwork_button.ivars().slide.transition(
+                old_img.as_deref(),
+                transition,
+                CoverSlideStyle::Strip,
+                scale,
+            );
+            animate_strip_meta(&self.track_title, &self.track_subtitle, transition);
+        }
     }
 
     pub fn sync_accent(&self) {
@@ -2519,6 +2572,55 @@ fn apply_left_line(
         subtitle.setHidden(false);
     } else {
         subtitle.setHidden(true);
+    }
+}
+
+fn animate_strip_meta(title: &NSTextField, subtitle: &NSTextField, transition: TrackTransition) {
+    let still = reduce_motion();
+    let shift = match (still, transition) {
+        (false, TrackTransition::Slide(dir)) => Some(dir.offset_sign() * STRIP_META_SHIFT_PT),
+        _ => None,
+    };
+    for view in [title, subtitle] {
+        let Some(layer) = view.layer() else {
+            continue;
+        };
+        without_implicit_actions(|| {
+            layer.removeAnimationForKey(ns_string!("slide.opacity"));
+            layer.removeAnimationForKey(ns_string!("slide.x"));
+            layer.setOpacity(1.0);
+            if let Some(dx) = shift {
+                add_basic_opacity(
+                    &layer,
+                    ns_string!("slide.opacity"),
+                    0.0,
+                    1.0,
+                    CONTENT_DURATION,
+                    0.0,
+                    &content_timing(),
+                );
+                add_basic_f64(
+                    &layer,
+                    ns_string!("transform.translation.x"),
+                    ns_string!("slide.x"),
+                    dx,
+                    0.0,
+                    CONTENT_DURATION,
+                    0.0,
+                    &content_timing(),
+                );
+            } else {
+                add_basic_opacity(
+                    &layer,
+                    ns_string!("slide.opacity"),
+                    0.0,
+                    1.0,
+                    REDUCE_MOTION_FADE_DURATION,
+                    0.0,
+                    &ease_out_timing(),
+                );
+            }
+        });
     }
 }
 

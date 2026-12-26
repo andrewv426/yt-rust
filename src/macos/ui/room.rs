@@ -18,6 +18,14 @@ use crate::model::{CatalogRequest, EntryId, Song};
 
 use super::accent::RoomFill;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::flight::{
+    CoverSlideHost, CoverSlideStyle, TrackSnapshot, TrackTransition, decide_track_transition,
+    track_snapshot,
+};
+use super::motion::{
+    CONTENT_DURATION, REDUCE_MOTION_FADE_DURATION, ROOM_TITLE_RISE_PT, add_basic_f64,
+    add_basic_opacity, content_timing, ease_out_timing, reduce_motion, without_implicit_actions,
+};
 use super::theme::{
     ActionButton, ButtonStyle, FocusRing, font_mono_digits, font_regular, font_semibold,
     format_duration, hairline, increase_contrast, ink, ink2, install_tracking_area,
@@ -276,9 +284,36 @@ impl RoomView {
     }
 }
 
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    pub struct RoomGroupView;
+
+    impl RoomGroupView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl RoomGroupView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let view: Retained<Self> =
+            unsafe { msg_send![super(Self::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO] };
+        view.setWantsLayer(true);
+        view
+    }
+}
+
 pub struct RoomCoverButtonIvars {
     ring: FocusRing,
-    art: Retained<ArtView>,
+    pub slide: CoverSlideHost,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
 
@@ -347,10 +382,10 @@ define_class!(
 
 impl RoomCoverButton {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let art = ArtView::new(mtm, 4.0);
+        let slide = CoverSlideHost::new(mtm, 4.0);
         let this = Self::alloc(mtm).set_ivars(RoomCoverButtonIvars {
             ring: FocusRing::new(2.0, 4.0),
-            art: art.clone(),
+            slide: slide.clone(),
             on_click: RefCell::new(None),
         });
         let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -360,7 +395,7 @@ impl RoomCoverButton {
         btn.setAccessibilityIdentifier(Some(ns_string!("player.artwork")));
         btn.setAccessibilityLabel(Some(ns_string!("Close listening room")));
         btn.setToolTip(Some(ns_string!("Close listening room")));
-        btn.addSubview(&art);
+        btn.addSubview(&slide.clip_view);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
@@ -368,14 +403,20 @@ impl RoomCoverButton {
         btn
     }
 
+    pub fn art(&self) -> &ArtView {
+        &self.ivars().slide.art
+    }
+
+    pub fn set_flying_hidden(&self, hidden: bool) {
+        self.ivars().slide.set_flying_hidden(hidden);
+    }
+
     fn set_size(&self, frame: NSRect) {
         if self.frame() != frame {
             self.setFrame(frame);
         }
         let inner = NSRect::new(NSPoint::ZERO, frame.size);
-        if self.ivars().art.frame() != inner {
-            self.ivars().art.setFrame(inner);
-        }
+        self.ivars().slide.set_frame(inner);
     }
 }
 
@@ -767,6 +808,8 @@ pub struct RoomPanel {
     pub view: Retained<RoomView>,
     pub close_btn: Retained<ActionButton>,
     pub artwork_btn: Retained<RoomCoverButton>,
+    pub info_view: Retained<RoomGroupView>,
+    title_block: Retained<RoomGroupView>,
     title_label: Retained<NSTextField>,
     pub artist_btn: Retained<RoomLinkButton>,
     pub album_btn: Retained<RoomLinkButton>,
@@ -790,6 +833,7 @@ pub struct RoomPanel {
     last_visible: Cell<bool>,
     last_cov_px: Cell<u32>,
     last_art_url: RefCell<Option<String>>,
+    last_track: Cell<Option<TrackSnapshot>>,
 }
 
 impl RoomPanel {
@@ -888,6 +932,10 @@ impl RoomPanel {
         let next_empty = make_label(mtm, "Nothing after this song.", &font_regular(13.0), &ink2());
         next_empty.setHidden(true);
 
+        let info_view = RoomGroupView::new(mtm);
+        let title_block = RoomGroupView::new(mtm);
+        info_view.addSubview(&title_block);
+
         let mut next_rows = Vec::with_capacity(MAX_NEXT_ROWS);
         for _ in 0..MAX_NEXT_ROWS {
             let row = RoomNextRowButton::new(mtm);
@@ -896,7 +944,7 @@ impl RoomPanel {
                 send(Message::PlayQueueEntry(id));
             }));
             row.setHidden(true);
-            view.addSubview(&row);
+            info_view.addSubview(&row);
             next_rows.push(row);
         }
 
@@ -909,18 +957,21 @@ impl RoomPanel {
 
         view.addSubview(&close_btn);
         view.addSubview(&artwork_btn);
-        view.addSubview(&title_label);
-        view.addSubview(&artist_btn);
-        view.addSubview(&album_btn);
-        view.addSubview(&quality_label);
-        view.addSubview(&add_btn);
-        view.addSubview(&next_header);
-        view.addSubview(&next_empty);
+        view.addSubview(&info_view);
+        title_block.addSubview(&title_label);
+        title_block.addSubview(&artist_btn);
+        title_block.addSubview(&album_btn);
+        title_block.addSubview(&quality_label);
+        title_block.addSubview(&add_btn);
+        info_view.addSubview(&next_header);
+        info_view.addSubview(&next_empty);
 
         let panel = Self {
             view,
             close_btn,
             artwork_btn,
+            info_view,
+            title_block,
             title_label,
             artist_btn,
             album_btn,
@@ -944,6 +995,7 @@ impl RoomPanel {
             last_visible: Cell::new(false),
             last_cov_px: Cell::new(0),
             last_art_url: RefCell::new(None),
+            last_track: Cell::new(None),
         };
 
         {
@@ -1019,9 +1071,9 @@ impl RoomPanel {
             .unwrap_or(2.0);
         let px = fitted_art_px(cov_pt, scale);
         let url = self.last_art_url.borrow().clone();
-        if self.last_cov_px.replace(px) != px || self.artwork_btn.ivars().art.represented_url().is_none() {
+        if self.last_cov_px.replace(px) != px || self.artwork_btn.art().represented_url().is_none() {
             self.art_cache.bind_art_sized(
-                &self.artwork_btn.ivars().art,
+                self.artwork_btn.art(),
                 url.as_deref(),
                 px,
                 ArtFallbackKind::Song,
@@ -1035,6 +1087,13 @@ impl RoomPanel {
         let h = bounds.size.height;
         if w <= 0.0 || h <= 0.0 {
             return;
+        }
+
+        if self.info_view.frame() != bounds {
+            self.info_view.setFrame(bounds);
+        }
+        if self.title_block.frame() != bounds {
+            self.title_block.setFrame(bounds);
         }
 
         self.close_btn.setFrame(NSRect::new(
@@ -1165,13 +1224,24 @@ impl RoomPanel {
         }
 
         if !visible {
+            self.last_track.set(None);
+            self.artwork_btn.ivars().slide.cancel_animations();
             if was_visible {
-                self.artwork_btn.ivars().art.set_represented_url(None);
-                self.artwork_btn.ivars().art.set_image(None);
+                self.artwork_btn.art().set_represented_url(None);
+                self.artwork_btn.art().set_image(None);
                 self.last_cov_px.set(0);
             }
             return;
         }
+
+        let old_img = self.artwork_btn.art().image();
+        let cur_track = track_snapshot(app);
+        let prev_track = self.last_track.replace(cur_track);
+        let transition = if was_visible {
+            decide_track_transition(prev_track, cur_track)
+        } else {
+            TrackTransition::None
+        };
 
         let Some(entry) = app.now_playing() else {
             *self.current_song.borrow_mut() = None;
@@ -1232,7 +1302,65 @@ impl RoomPanel {
         }
 
         self.layout();
+
+        if transition != TrackTransition::None {
+            let scale = self
+                .view
+                .window()
+                .map(|w| w.backingScaleFactor())
+                .unwrap_or(2.0);
+            self.artwork_btn.ivars().slide.transition(
+                old_img.as_deref(),
+                transition,
+                CoverSlideStyle::Room,
+                scale,
+            );
+            animate_room_title(&self.title_block, transition);
+        }
     }
+}
+
+fn animate_room_title(title_block: &RoomGroupView, transition: TrackTransition) {
+    let Some(layer) = title_block.layer() else {
+        return;
+    };
+    let still = reduce_motion() || matches!(transition, TrackTransition::Fade);
+    without_implicit_actions(|| {
+        layer.removeAnimationForKey(ns_string!("slide.opacity"));
+        layer.removeAnimationForKey(ns_string!("slide.rise"));
+        layer.setOpacity(1.0);
+        if still {
+            add_basic_opacity(
+                &layer,
+                ns_string!("slide.opacity"),
+                0.0,
+                1.0,
+                REDUCE_MOTION_FADE_DURATION,
+                0.0,
+                &ease_out_timing(),
+            );
+        } else {
+            add_basic_opacity(
+                &layer,
+                ns_string!("slide.opacity"),
+                0.0,
+                1.0,
+                CONTENT_DURATION,
+                0.0,
+                &content_timing(),
+            );
+            add_basic_f64(
+                &layer,
+                ns_string!("transform.translation.y"),
+                ns_string!("slide.rise"),
+                ROOM_TITLE_RISE_PT,
+                0.0,
+                CONTENT_DURATION,
+                0.0,
+                &content_timing(),
+            );
+        }
+    });
 }
 
 #[cfg(test)]
