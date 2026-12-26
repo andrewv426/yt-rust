@@ -1,15 +1,19 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ptr::NonNull;
 use std::rc::Rc;
+use std::time::Instant;
 
+use block2::StackBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityCustomAction, NSAppearance, NSAppearanceNameDarkAqua,
-    NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSFocusRingType, NSMenu, NSMenuItem, NSResponder,
-    NSScrollView, NSTableColumn, NSTableRowView, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSAccessibility, NSAccessibilityCustomAction, NSAnimationContext, NSAppearance,
+    NSAppearanceNameDarkAqua, NSBezierPath, NSClipView, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSFocusRingType, NSMenu, NSMenuItem, NSResponder, NSScrollView, NSTableColumn,
+    NSTableRowView, NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView,
     NSViewBoundsDidChangeNotification,
@@ -26,7 +30,9 @@ use crate::queue::QueueEntry;
 use super::accent::{RoomFill, current_accent_color};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
-use super::motion::{highlight_spring, presented_position, reduce_motion, without_implicit_actions};
+use super::motion::{
+    HOVER_DURATION, highlight_spring, presented_position, reduce_motion, without_implicit_actions,
+};
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_row_selected,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
@@ -41,13 +47,133 @@ const QUEUE_PAD_X: f64 = 10.0;
 const QUEUE_ART_SZ: f64 = 32.0;
 const QUEUE_REMOVE_SZ: f64 = 28.0;
 const DRAG_THRESHOLD: f64 = 4.0;
+const AUTO_SCROLL_ZONE: f64 = 48.0;
+const AUTO_SCROLL_MAX_SPEED: f64 = 420.0;
 
-fn drag_target_index(from: usize, dy: f64, row_count: usize) -> usize {
+fn drag_target_index_at(top_y: f64, row_count: usize) -> usize {
     if row_count == 0 {
         return 0;
     }
-    let delta = (dy / QUEUE_ROW_H).round() as isize;
-    (from as isize + delta).clamp(0, (row_count - 1) as isize) as usize
+    (top_y / QUEUE_ROW_H)
+        .round()
+        .clamp(0.0, (row_count - 1) as f64) as usize
+}
+
+fn auto_scroll_speed(pointer_y: f64, visible_height: f64) -> f64 {
+    if visible_height <= 0.0 {
+        return 0.0;
+    }
+    let zone = AUTO_SCROLL_ZONE.min(visible_height * 0.4);
+    if zone <= 0.0 {
+        return 0.0;
+    }
+    if pointer_y < zone {
+        let frac = ((zone - pointer_y) / zone).clamp(0.0, 1.0);
+        -AUTO_SCROLL_MAX_SPEED * frac * frac
+    } else if pointer_y > visible_height - zone {
+        let frac = ((pointer_y - (visible_height - zone)) / zone).clamp(0.0, 1.0);
+        AUTO_SCROLL_MAX_SPEED * frac * frac
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DragSession {
+    entry_id: EntryId,
+    from_index: usize,
+    to_index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DragUpdate {
+    Keep(DragSession),
+    Cancel,
+}
+
+fn reconcile_drag(session: &DragSession, new_ids: &[EntryId], pointer_row: usize) -> DragUpdate {
+    let Some(new_from) = new_ids.iter().position(|&id| id == session.entry_id) else {
+        return DragUpdate::Cancel;
+    };
+    let max_idx = new_ids.len().saturating_sub(1);
+    DragUpdate::Keep(DragSession {
+        entry_id: session.entry_id,
+        from_index: new_from,
+        to_index: pointer_row.min(max_idx),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueueUpdatePlan {
+    None,
+    FullReload,
+    Move { from: usize, to: usize },
+    Diff {
+        removed: Vec<usize>,
+        inserted: Vec<usize>,
+    },
+}
+
+fn plan_queue_update(old_ids: &[EntryId], new_ids: &[EntryId]) -> QueueUpdatePlan {
+    if old_ids == new_ids {
+        return QueueUpdatePlan::None;
+    }
+    if old_ids.is_empty() || new_ids.is_empty() {
+        return QueueUpdatePlan::FullReload;
+    }
+    let old_set: HashSet<EntryId> = old_ids.iter().copied().collect();
+    let new_set: HashSet<EntryId> = new_ids.iter().copied().collect();
+    if old_set.is_disjoint(&new_set) {
+        return QueueUpdatePlan::FullReload;
+    }
+    if old_ids.len() == new_ids.len() && old_set == new_set {
+        let lo = old_ids
+            .iter()
+            .zip(new_ids)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        let hi = old_ids
+            .iter()
+            .zip(new_ids)
+            .rposition(|(a, b)| a != b)
+            .unwrap_or(lo);
+        if lo < hi {
+            if old_ids[hi] == new_ids[lo] && old_ids[lo..hi] == new_ids[lo + 1..=hi] {
+                return QueueUpdatePlan::Move { from: hi, to: lo };
+            }
+            if old_ids[lo] == new_ids[hi] && old_ids[lo + 1..=hi] == new_ids[lo..hi] {
+                return QueueUpdatePlan::Move { from: lo, to: hi };
+            }
+        }
+        return QueueUpdatePlan::FullReload;
+    }
+    let removed: Vec<usize> = old_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| !new_set.contains(id))
+        .map(|(i, _)| i)
+        .collect();
+    let inserted: Vec<usize> = new_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| !old_set.contains(id))
+        .map(|(i, _)| i)
+        .collect();
+    let kept_old = old_ids.iter().filter(|id| new_set.contains(id));
+    let kept_new = new_ids.iter().filter(|id| old_set.contains(id));
+    if kept_old.eq(kept_new) {
+        QueueUpdatePlan::Diff { removed, inserted }
+    } else {
+        QueueUpdatePlan::FullReload
+    }
+}
+
+fn index_set(indices: &[usize]) -> Retained<NSIndexSet> {
+    let set = NSMutableIndexSet::indexSet();
+    for &idx in indices {
+        set.addIndex(idx);
+    }
+    set.into_super()
 }
 
 fn row_shift_for_drag(row: usize, from: usize, to: usize) -> f64 {
@@ -62,12 +188,31 @@ fn row_shift_for_drag(row: usize, from: usize, to: usize) -> f64 {
     }
 }
 
-fn animate_row_y(row_view: &QueueRowView, target_y: f64) {
+fn row_layer_anchor_y(row_view: &QueueRowView) -> f64 {
+    row_view.layer().map(|l| l.anchorPoint().y).unwrap_or(0.0)
+}
+
+fn row_resting_pos_y(table: &NSTableView, row: usize, row_view: &QueueRowView) -> f64 {
+    let frame = table.rectOfRow(row as isize);
+    frame.origin.y + row_layer_anchor_y(row_view) * frame.size.height
+}
+
+fn set_row_pos_y_instant(row_view: &QueueRowView, target_y: f64) {
+    let Some(layer) = row_view.layer() else {
+        return;
+    };
+    let pos = layer.position();
+    without_implicit_actions(|| {
+        layer.removeAnimationForKey(ns_string!("position.y"));
+        layer.setPosition(NSPoint::new(pos.x, target_y));
+    });
+}
+
+fn animate_row_y_from(row_view: &QueueRowView, from_y: f64, target_y: f64) {
     let Some(layer) = row_view.layer() else {
         return;
     };
     let key = ns_string!("position.y");
-    let from_y = presented_position(&layer).y;
     let pos = layer.position();
     without_implicit_actions(|| {
         layer.setPosition(NSPoint::new(pos.x, target_y));
@@ -82,6 +227,14 @@ fn animate_row_y(row_view: &QueueRowView, target_y: f64) {
         anim.setToValue(Some(&NSNumber::new_f64(target_y)));
     }
     layer.addAnimation_forKey(&anim, Some(key));
+}
+
+fn animate_row_y(row_view: &QueueRowView, target_y: f64) {
+    let Some(layer) = row_view.layer() else {
+        return;
+    };
+    let from_y = presented_position(&layer).y;
+    animate_row_y_from(row_view, from_y, target_y);
 }
 
 fn move_announcement(title: &str, new_index: usize, total: usize) -> String {
@@ -528,6 +681,9 @@ define_class!(
                 row_view.downcast_ref::<QueueRowView>(),
             ) {
                 rv.sync_hovered(tv.ivars().highlight.hovered_row() == Some(row));
+                if row >= 0 {
+                    tv.apply_drag_to_new_row_view(row as usize, rv);
+                }
             }
         }
 
@@ -594,16 +750,29 @@ impl QueueTableDelegate {
 }
 
 type MoveRowCb = RefCell<Option<Box<dyn Fn(usize, isize) -> bool>>>;
-type DropRowCb = RefCell<Option<Box<dyn Fn(usize, usize)>>>;
+type EntryIdCb = RefCell<Option<Box<dyn Fn(usize) -> Option<EntryId>>>>;
+type DropEntryCb = RefCell<Option<Box<dyn Fn(EntryId, usize)>>>;
 type ContextMenuCb = RefCell<Option<Box<dyn Fn(isize) -> Option<Retained<NSMenu>>>>>;
+
+struct ActiveDrag {
+    session: DragSession,
+    grab_offset_y: f64,
+    last_win_pt: NSPoint,
+    dragged_top_y: f64,
+    last_shift: HashMap<usize, f64>,
+    cancelled_externally: bool,
+}
 
 pub struct QueueTableIvars {
     on_activate: RefCell<Option<Box<dyn Fn()>>>,
     on_delete: RefCell<Option<Box<dyn Fn()>>>,
     on_space: RefCell<Option<Box<dyn Fn()>>>,
     on_move_row: MoveRowCb,
-    on_drop_row: DropRowCb,
+    on_entry_id: EntryIdCb,
+    on_drop_entry: DropEntryCb,
     on_context_menu: ContextMenuCb,
+    active_drag: RefCell<Option<ActiveDrag>>,
+    pending_drop_settle: Cell<Option<(EntryId, f64)>>,
     highlight: RowHighlight,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
@@ -615,8 +784,11 @@ impl Default for QueueTableIvars {
             on_delete: RefCell::new(None),
             on_space: RefCell::new(None),
             on_move_row: RefCell::new(None),
-            on_drop_row: RefCell::new(None),
+            on_entry_id: RefCell::new(None),
+            on_drop_entry: RefCell::new(None),
             on_context_menu: RefCell::new(None),
+            active_drag: RefCell::new(None),
+            pending_drop_settle: Cell::new(None),
             highlight: RowHighlight::new(0.0, 0.0, 6.0),
             tracking_area: RefCell::new(None),
         }
@@ -743,30 +915,65 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), mouseDown: event] };
                 return;
             };
-
             let from = from_row as usize;
-            let row_count = count as usize;
+            let entry_id = self
+                .ivars()
+                .on_entry_id
+                .borrow()
+                .as_ref()
+                .and_then(|cb| cb(from));
+            let Some(entry_id) = entry_id else {
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+                return;
+            };
+
+            let grab_offset_y = start_pt.y - self.rectOfRow(from_row).origin.y;
             let mut dragging = false;
             let mut cancelled = false;
-            let mut to = from;
-            let mut base_y: HashMap<usize, f64> = HashMap::new();
-            let mut last_shift: HashMap<usize, f64> = HashMap::new();
-            let mut row_views: Vec<(usize, Retained<QueueRowView>)> = Vec::new();
+            let mut last_win_pt = event.locationInWindow();
+            let mut last_tick = Instant::now();
             let mask =
                 NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp | NSEventMask::KeyDown;
 
             loop {
+                if dragging
+                    && self
+                        .ivars()
+                        .active_drag
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|d| d.cancelled_externally)
+                {
+                    cancelled = true;
+                    break;
+                }
+                let scroll_speed = if dragging {
+                    self.current_auto_scroll_speed(last_win_pt)
+                } else {
+                    0.0
+                };
+                let wait = if scroll_speed != 0.0 {
+                    1.0 / 60.0
+                } else {
+                    0.05
+                };
                 let next = unsafe {
                     win.nextEventMatchingMask_untilDate_inMode_dequeue(
                         mask,
-                        Some(&NSDate::distantFuture()),
+                        Some(&NSDate::dateWithTimeIntervalSinceNow(wait)),
                         NSDefaultRunLoopMode,
                         true,
                     )
                 };
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last_tick).as_secs_f64().min(0.05);
+                last_tick = now;
+
                 let Some(ev) = next else {
-                    cancelled = true;
-                    break;
+                    if dragging && self.step_auto_scroll(last_win_pt, dt) {
+                        self.update_drag_from_win_pt(last_win_pt);
+                    }
+                    continue;
                 };
                 match ev.r#type() {
                     NSEventType::KeyDown => {
@@ -776,7 +983,8 @@ define_class!(
                         }
                     }
                     NSEventType::LeftMouseDragged => {
-                        let cur_pt = self.convertPoint_fromView(ev.locationInWindow(), None);
+                        last_win_pt = ev.locationInWindow();
+                        let cur_pt = self.convertPoint_fromView(last_win_pt, None);
                         let dy = cur_pt.y - start_pt.y;
                         if !dragging && dy.abs() < DRAG_THRESHOLD {
                             continue;
@@ -784,43 +992,25 @@ define_class!(
                         if !dragging {
                             dragging = true;
                             self.clear_hover();
-                            for r in 0..row_count {
-                                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r as isize, false)
-                                    && let Ok(qrv) = rv.downcast::<QueueRowView>()
-                                {
-                                    let y = qrv
-                                        .layer()
-                                        .map(|l| l.position().y)
-                                        .unwrap_or_else(|| qrv.frame().origin.y);
-                                    base_y.insert(r, y);
-                                    last_shift.insert(r, 0.0);
-                                    if r == from {
-                                        qrv.set_lifted(true);
-                                    }
-                                    row_views.push((r, qrv));
-                                }
-                            }
+                            let row_count = self.numberOfRows().max(0) as usize;
+                            let dragged_top_y = (cur_pt.y - grab_offset_y)
+                                .clamp(0.0, (row_count.saturating_sub(1) as f64) * QUEUE_ROW_H);
+                            let to = drag_target_index_at(dragged_top_y, row_count);
+                            *self.ivars().active_drag.borrow_mut() = Some(ActiveDrag {
+                                session: DragSession {
+                                    entry_id,
+                                    from_index: from,
+                                    to_index: to,
+                                },
+                                grab_offset_y,
+                                last_win_pt,
+                                dragged_top_y,
+                                last_shift: HashMap::new(),
+                                cancelled_externally: false,
+                            });
                         }
-                        to = drag_target_index(from, dy, row_count);
-                        for (r, qrv) in &row_views {
-                            let Some(&origin_y) = base_y.get(r) else {
-                                continue;
-                            };
-                            if *r == from {
-                                if let Some(layer) = qrv.layer() {
-                                    let pos = layer.position();
-                                    without_implicit_actions(|| {
-                                        layer.setPosition(NSPoint::new(pos.x, origin_y + dy));
-                                    });
-                                }
-                            } else {
-                                let shift = row_shift_for_drag(*r, from, to);
-                                if last_shift.get(r).copied().unwrap_or(0.0) != shift {
-                                    last_shift.insert(*r, shift);
-                                    animate_row_y(qrv, origin_y + shift);
-                                }
-                            }
-                        }
+                        self.update_drag_from_win_pt(last_win_pt);
+                        let _ = self.step_auto_scroll(last_win_pt, dt);
                     }
                     NSEventType::LeftMouseUp => {
                         break;
@@ -829,22 +1019,44 @@ define_class!(
                 }
             }
 
-            if dragging {
-                for (r, qrv) in &row_views {
-                    qrv.set_lifted(false);
-                    if let (Some(&origin_y), Some(layer)) = (base_y.get(r), qrv.layer()) {
-                        layer.removeAnimationForKey(ns_string!("position.y"));
-                        let pos = layer.position();
-                        without_implicit_actions(|| {
-                            layer.setPosition(NSPoint::new(pos.x, origin_y));
-                        });
+            let finished = self.ivars().active_drag.borrow_mut().take();
+            if dragging && let Some(drag) = finished {
+                let cancelled = cancelled || drag.cancelled_externally;
+                let row_count = self.numberOfRows().max(0) as usize;
+                if cancelled {
+                    self.reset_all_row_views(row_count);
+                    self.refresh_hover();
+                } else if drag.session.to_index != drag.session.from_index {
+                    self.unlift_all_row_views(row_count);
+                    self.ivars()
+                        .pending_drop_settle
+                        .set(Some((drag.session.entry_id, drag.dragged_top_y)));
+                    if let Some(cb) = self.ivars().on_drop_entry.borrow().as_ref() {
+                        cb(drag.session.entry_id, drag.session.to_index);
                     }
-                }
-                if !cancelled && to != from {
-                    if let Some(cb) = self.ivars().on_drop_row.borrow().as_ref() {
-                        cb(from, to);
+                    // settle locally if the move did not apply synchronously
+                    if let Some((pending_id, drop_top_y)) =
+                        self.ivars().pending_drop_settle.take()
+                        && pending_id == drag.session.entry_id
+                        && let Some(rv) =
+                            self.rowViewAtRow_makeIfNecessary(drag.session.from_index as isize, false)
+                        && let Ok(qrv) = rv.downcast::<QueueRowView>()
+                    {
+                        let from_y = drop_top_y + row_layer_anchor_y(&qrv) * QUEUE_ROW_H;
+                        let target_y = row_resting_pos_y(self, drag.session.from_index, &qrv);
+                        animate_row_y_from(&qrv, from_y, target_y);
                     }
+                    self.refresh_hover();
                 } else {
+                    self.reset_all_row_views(row_count);
+                    if let Some(rv) =
+                        self.rowViewAtRow_makeIfNecessary(drag.session.from_index as isize, false)
+                        && let Ok(qrv) = rv.downcast::<QueueRowView>()
+                    {
+                        let from_y = drag.dragged_top_y + row_layer_anchor_y(&qrv) * QUEUE_ROW_H;
+                        let target_y = row_resting_pos_y(self, drag.session.from_index, &qrv);
+                        animate_row_y_from(&qrv, from_y, target_y);
+                    }
                     self.refresh_hover();
                 }
             } else if !cancelled {
@@ -1000,6 +1212,197 @@ impl QueueTableView {
                 rv.setNeedsDisplay(true);
             }
             cur = indices.indexGreaterThanIndex(cur);
+        }
+    }
+
+    fn clip_view(&self) -> Option<Retained<NSClipView>> {
+        unsafe { self.superview() }?.downcast::<NSClipView>().ok()
+    }
+
+    fn current_auto_scroll_speed(&self, win_pt: NSPoint) -> f64 {
+        let Some(clip) = self.clip_view() else {
+            return 0.0;
+        };
+        let bounds = clip.bounds();
+        let pt = clip.convertPoint_fromView(win_pt, None);
+        auto_scroll_speed(pt.y - bounds.origin.y, bounds.size.height)
+    }
+
+    fn step_auto_scroll(&self, win_pt: NSPoint, dt: f64) -> bool {
+        let speed = self.current_auto_scroll_speed(win_pt);
+        if speed == 0.0 || dt <= 0.0 {
+            return false;
+        }
+        let Some(clip) = self.clip_view() else {
+            return false;
+        };
+        let scroll = self.enclosingScrollView();
+        let bounds = clip.bounds();
+        let doc_h = self.bounds().size.height;
+        let max_y = (doc_h - bounds.size.height).max(0.0);
+        let next_y = (bounds.origin.y + speed * dt).clamp(0.0, max_y);
+        if (next_y - bounds.origin.y).abs() <= 0.05 {
+            return false;
+        }
+        clip.scrollToPoint(NSPoint::new(bounds.origin.x, next_y));
+        if let Some(sv) = scroll {
+            sv.reflectScrolledClipView(&clip);
+        }
+        true
+    }
+
+    fn update_drag_from_win_pt(&self, win_pt: NSPoint) {
+        let row_count = self.numberOfRows().max(0) as usize;
+        if row_count == 0 {
+            return;
+        }
+        let cur_pt = self.convertPoint_fromView(win_pt, None);
+        let (from, to, dragged_top_y, updates) = {
+            let mut guard = self.ivars().active_drag.borrow_mut();
+            let Some(drag) = guard.as_mut() else {
+                return;
+            };
+            if drag.cancelled_externally {
+                return;
+            }
+            drag.last_win_pt = win_pt;
+            let max_top = row_count.saturating_sub(1) as f64 * QUEUE_ROW_H;
+            let top = (cur_pt.y - drag.grab_offset_y).clamp(0.0, max_top);
+            let to = drag_target_index_at(top, row_count);
+            drag.dragged_top_y = top;
+            drag.session.to_index = to;
+            let from = drag.session.from_index;
+            let mut updates = Vec::new();
+            for r in 0..row_count {
+                if r == from {
+                    continue;
+                }
+                let shift = row_shift_for_drag(r, from, to);
+                if drag.last_shift.get(&r).copied().unwrap_or(0.0) != shift {
+                    drag.last_shift.insert(r, shift);
+                    updates.push((r, shift));
+                }
+            }
+            (from, to, top, updates)
+        };
+        if let Some(rv) = self.rowViewAtRow_makeIfNecessary(from as isize, false)
+            && let Ok(qrv) = rv.downcast::<QueueRowView>()
+        {
+            qrv.set_lifted(true);
+            set_row_pos_y_instant(&qrv, dragged_top_y + row_layer_anchor_y(&qrv) * QUEUE_ROW_H);
+        }
+        for (r, shift) in updates {
+            if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r as isize, false)
+                && let Ok(qrv) = rv.downcast::<QueueRowView>()
+            {
+                let resting = row_resting_pos_y(self, r, &qrv);
+                animate_row_y(&qrv, resting + shift);
+            }
+        }
+        let _ = to;
+    }
+
+    fn apply_drag_to_new_row_view(&self, row: usize, rv: &QueueRowView) {
+        let mut guard = self.ivars().active_drag.borrow_mut();
+        let Some(drag) = guard.as_mut() else {
+            return;
+        };
+        if drag.cancelled_externally {
+            return;
+        }
+        if row == drag.session.from_index {
+            rv.set_lifted(true);
+            set_row_pos_y_instant(rv, drag.dragged_top_y + row_layer_anchor_y(rv) * QUEUE_ROW_H);
+        } else {
+            rv.set_lifted(false);
+            let shift = row_shift_for_drag(row, drag.session.from_index, drag.session.to_index);
+            drag.last_shift.insert(row, shift);
+            if shift != 0.0 {
+                let resting = row_resting_pos_y(self, row, rv);
+                set_row_pos_y_instant(rv, resting + shift);
+            }
+        }
+    }
+
+    fn reconcile_active_drag(&self, new_ids: &[EntryId]) {
+        let Some((session, grab_offset_y, last_win_pt)) = self
+            .ivars()
+            .active_drag
+            .borrow()
+            .as_ref()
+            .filter(|d| !d.cancelled_externally)
+            .map(|d| (d.session.clone(), d.grab_offset_y, d.last_win_pt))
+        else {
+            return;
+        };
+        let cur_pt = self.convertPoint_fromView(last_win_pt, None);
+        let max_top = new_ids.len().saturating_sub(1) as f64 * QUEUE_ROW_H;
+        let top = (cur_pt.y - grab_offset_y).clamp(0.0, max_top);
+        let pointer_row = drag_target_index_at(top, new_ids.len());
+        match reconcile_drag(&session, new_ids, pointer_row) {
+            DragUpdate::Cancel => {
+                if let Some(drag) = self.ivars().active_drag.borrow_mut().as_mut() {
+                    drag.cancelled_externally = true;
+                }
+                self.reset_all_row_views(self.numberOfRows().max(0) as usize);
+            }
+            DragUpdate::Keep(updated) => {
+                {
+                    let mut guard = self.ivars().active_drag.borrow_mut();
+                    if let Some(drag) = guard.as_mut() {
+                        drag.session = updated.clone();
+                        drag.dragged_top_y = top;
+                        drag.last_shift.clear();
+                        for r in 0..new_ids.len() {
+                            if r != updated.from_index {
+                                let shift = row_shift_for_drag(r, updated.from_index, updated.to_index);
+                                drag.last_shift.insert(r, shift);
+                            }
+                        }
+                    }
+                }
+                for r in 0..new_ids.len() {
+                    if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r as isize, false)
+                        && let Ok(qrv) = rv.downcast::<QueueRowView>()
+                    {
+                        if r == updated.from_index {
+                            qrv.set_lifted(true);
+                            set_row_pos_y_instant(
+                                &qrv,
+                                top + row_layer_anchor_y(&qrv) * QUEUE_ROW_H,
+                            );
+                        } else {
+                            qrv.set_lifted(false);
+                            let shift =
+                                row_shift_for_drag(r, updated.from_index, updated.to_index);
+                            let resting = row_resting_pos_y(self, r, &qrv);
+                            set_row_pos_y_instant(&qrv, resting + shift);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn unlift_all_row_views(&self, row_count: usize) {
+        for r in 0..row_count {
+            if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r as isize, false)
+                && let Ok(qrv) = rv.downcast::<QueueRowView>()
+            {
+                qrv.set_lifted(false);
+            }
+        }
+    }
+
+    fn reset_all_row_views(&self, row_count: usize) {
+        for r in 0..row_count {
+            if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r as isize, false)
+                && let Ok(qrv) = rv.downcast::<QueueRowView>()
+            {
+                qrv.set_lifted(false);
+                let resting = row_resting_pos_y(self, r, &qrv);
+                set_row_pos_y_instant(&qrv, resting);
+            }
         }
     }
 }
@@ -1196,6 +1599,10 @@ impl QueueColumn {
     ) -> Self {
         let view = SurfaceView::new(mtm);
         view.set_blocks_window_drag(true);
+        view.setClipsToBounds(true);
+        if let Some(layer) = view.layer() {
+            layer.setMasksToBounds(true);
+        }
         view.setAccessibilityIdentifier(Some(ns_string!("queue.pane")));
 
         let header_group = NSView::new(mtm);
@@ -1353,22 +1760,33 @@ impl QueueColumn {
         }
         {
             let qd_weak = Weak::from_retained(&queue_delegate);
+            *queue_table.ivars().on_entry_id.borrow_mut() = Some(Box::new(move |idx| {
+                let qd = qd_weak.load()?;
+                qd.ivars().rows.borrow().get(idx).map(|m| m.entry.id)
+            }));
+        }
+        {
+            let qd_weak = Weak::from_retained(&queue_delegate);
             let send_drop = send;
             let ann = on_announce;
-            *queue_table.ivars().on_drop_row.borrow_mut() = Some(Box::new(move |from, to| {
+            *queue_table.ivars().on_drop_entry.borrow_mut() = Some(Box::new(move |id, to| {
                 let Some(qd) = qd_weak.load() else {
                     return;
                 };
-                let (id, title, total) = {
+                let (from, title, total) = {
                     let rows = qd.ivars().rows.borrow();
-                    let Some(m) = rows.get(from) else {
+                    let Some(pos) = rows.iter().position(|m| m.entry.id == id) else {
                         return;
                     };
-                    (m.entry.id, m.entry.song.title.clone(), rows.len())
+                    (pos, rows[pos].entry.song.title.clone(), rows.len())
                 };
-                if to != from {
-                    send_drop(Message::MoveQueueEntry { id, to_index: to });
-                    ann(&move_announcement(&title, to, total));
+                let target = to.min(total.saturating_sub(1));
+                if target != from {
+                    send_drop(Message::MoveQueueEntry {
+                        id,
+                        to_index: target,
+                    });
+                    ann(&move_announcement(&title, target, total));
                 }
             }));
         }
@@ -1482,9 +1900,10 @@ impl QueueColumn {
 
     pub fn layout(&self) {
         let bounds = self.view.bounds();
-        let w = bounds.size.width;
+        // keep queue content at full column width so the moving edge uncovers instead of squeezing it
+        let w = QUEUE_COL_W;
         let h = bounds.size.height;
-        if w <= 0.0 || h <= 0.0 {
+        if h <= 0.0 {
             return;
         }
 
@@ -1623,38 +2042,171 @@ impl QueueColumn {
         }
 
         let rows_changed = *self.last_rows.borrow() != models;
+        let new_ids: Vec<EntryId> = models.iter().map(|m| m.entry.id).collect();
         if rows_changed || ax_opts_changed {
-            let selected_ids: Vec<EntryId> = {
-                let prev_rows = self.queue_delegate.ivars().rows.borrow();
-                let indices = self.queue_table.selectedRowIndexes();
-                let mut ids = Vec::new();
-                let mut cur = indices.firstIndex();
-                while cur != objc2_foundation::NSNotFound as usize {
-                    if let Some(m) = prev_rows.get(cur) {
-                        ids.push(m.entry.id);
-                    }
-                    cur = indices.indexGreaterThanIndex(cur);
-                }
-                ids
+            let old_ids: Vec<EntryId> = self
+                .queue_delegate
+                .ivars()
+                .rows
+                .borrow()
+                .iter()
+                .map(|m| m.entry.id)
+                .collect();
+            let plan = if ax_opts_changed {
+                QueueUpdatePlan::FullReload
+            } else {
+                plan_queue_update(&old_ids, &new_ids)
             };
 
-            self.stop_visible_equalizers();
-            *self.last_rows.borrow_mut() = models.clone();
-            *self.queue_delegate.ivars().rows.borrow_mut() = models.clone();
-            self.queue_table.reloadData();
-
-            if !selected_ids.is_empty() {
-                let restore = NSMutableIndexSet::indexSet();
-                for (idx, m) in models.iter().enumerate() {
-                    if selected_ids.contains(&m.entry.id) {
-                        restore.addIndex(idx);
+            match plan {
+                QueueUpdatePlan::None => {
+                    let prev_rows = self.last_rows.borrow().clone();
+                    *self.last_rows.borrow_mut() = models.clone();
+                    *self.queue_delegate.ivars().rows.borrow_mut() = models.clone();
+                    let hovered = self.queue_table.ivars().highlight.hovered_row();
+                    for (idx, model) in models.iter().enumerate() {
+                        if prev_rows.get(idx) != Some(model)
+                            && let Some(view) =
+                                self.queue_table.viewAtColumn_row_makeIfNecessary(0, idx as isize, false)
+                            && let Ok(cell) = view.downcast::<QueueCellView>()
+                        {
+                            cell.bind(
+                                model,
+                                self.queue_table.isRowSelected(idx as isize),
+                                hovered == Some(idx as isize),
+                                &self.art_cache,
+                            );
+                        }
                     }
                 }
-                if restore.count() > 0 {
-                    self.queue_table
-                        .selectRowIndexes_byExtendingSelection(&restore, false);
+                QueueUpdatePlan::Move { from, to } => {
+                    let moved_id = new_ids[to];
+                    let pending_settle = self.queue_table.ivars().pending_drop_settle.take();
+                    let lo = from.min(to);
+                    let hi = from.max(to);
+                    let prev_pos_y: HashMap<EntryId, f64> = if pending_settle.is_none() {
+                        let mut map = HashMap::new();
+                        for (r, &old_id) in old_ids.iter().enumerate().take(hi + 1).skip(lo) {
+                            if let Some(rv) =
+                                self.queue_table.rowViewAtRow_makeIfNecessary(r as isize, false)
+                                && let Ok(qrv) = rv.downcast::<QueueRowView>()
+                            {
+                                let y = qrv
+                                    .layer()
+                                    .map(|l| presented_position(&l).y)
+                                    .unwrap_or_else(|| row_resting_pos_y(&self.queue_table, r, &qrv));
+                                map.insert(old_id, y);
+                            }
+                        }
+                        map
+                    } else {
+                        HashMap::new()
+                    };
+
+                    *self.last_rows.borrow_mut() = models.clone();
+                    *self.queue_delegate.ivars().rows.borrow_mut() = models.clone();
+
+                    let tv = &self.queue_table;
+                    let move_block = StackBlock::new(|ctx: NonNull<NSAnimationContext>| {
+                        unsafe { ctx.as_ref() }.setDuration(0.0);
+                        tv.beginUpdates();
+                        tv.moveRowAtIndex_toIndex(from as isize, to as isize);
+                        tv.endUpdates();
+                    });
+                    NSAnimationContext::runAnimationGroup(&move_block);
+                    self.rebind_visible_cells();
+
+                    if let Some((pid, drop_top_y)) = pending_settle
+                        && pid == moved_id
+                    {
+                        // neighbors were already shifted during drag, only settle the dropped row
+                        self.queue_table.reset_all_row_views(models.len());
+                        if let Some(rv) =
+                            self.queue_table.rowViewAtRow_makeIfNecessary(to as isize, false)
+                            && let Ok(qrv) = rv.downcast::<QueueRowView>()
+                        {
+                            let from_y = drop_top_y + row_layer_anchor_y(&qrv) * QUEUE_ROW_H;
+                            let target_y = row_resting_pos_y(&self.queue_table, to, &qrv);
+                            animate_row_y_from(&qrv, from_y, target_y);
+                        }
+                    } else if !reduce_motion() {
+                        for (r, new_id) in new_ids.iter().enumerate().take(hi + 1).skip(lo) {
+                            if let Some(&from_y) = prev_pos_y.get(new_id)
+                                && let Some(rv) =
+                                    self.queue_table.rowViewAtRow_makeIfNecessary(r as isize, false)
+                                && let Ok(qrv) = rv.downcast::<QueueRowView>()
+                            {
+                                let target_y = row_resting_pos_y(&self.queue_table, r, &qrv);
+                                animate_row_y_from(&qrv, from_y, target_y);
+                            }
+                        }
+                    }
+                    self.queue_table.refresh_hover();
+                }
+                QueueUpdatePlan::Diff { removed, inserted } => {
+                    self.queue_table.clear_hover();
+                    *self.last_rows.borrow_mut() = models.clone();
+                    *self.queue_delegate.ivars().rows.borrow_mut() = models.clone();
+                    let still = reduce_motion();
+                    let dur = if still { 0.0 } else { HOVER_DURATION };
+                    let opts = if still {
+                        NSTableViewAnimationOptions::empty()
+                    } else {
+                        NSTableViewAnimationOptions::EffectFade
+                    };
+                    let tv = &self.queue_table;
+                    let removed_set = (!removed.is_empty()).then(|| index_set(&removed));
+                    let inserted_set = (!inserted.is_empty()).then(|| index_set(&inserted));
+                    let diff_block = StackBlock::new(|ctx: NonNull<NSAnimationContext>| {
+                        unsafe { ctx.as_ref() }.setDuration(dur);
+                        tv.beginUpdates();
+                        if let Some(ref set) = removed_set {
+                            tv.removeRowsAtIndexes_withAnimation(set, opts);
+                        }
+                        if let Some(ref set) = inserted_set {
+                            tv.insertRowsAtIndexes_withAnimation(set, opts);
+                        }
+                        tv.endUpdates();
+                    });
+                    NSAnimationContext::runAnimationGroup(&diff_block);
+                    self.rebind_visible_cells();
+                    self.queue_table.refresh_hover();
+                }
+                QueueUpdatePlan::FullReload => {
+                    let selected_ids: Vec<EntryId> = {
+                        let prev_rows = self.queue_delegate.ivars().rows.borrow();
+                        let indices = self.queue_table.selectedRowIndexes();
+                        let mut ids = Vec::new();
+                        let mut cur = indices.firstIndex();
+                        while cur != objc2_foundation::NSNotFound as usize {
+                            if let Some(m) = prev_rows.get(cur) {
+                                ids.push(m.entry.id);
+                            }
+                            cur = indices.indexGreaterThanIndex(cur);
+                        }
+                        ids
+                    };
+
+                    self.stop_visible_equalizers();
+                    *self.last_rows.borrow_mut() = models.clone();
+                    *self.queue_delegate.ivars().rows.borrow_mut() = models.clone();
+                    self.queue_table.reloadData();
+
+                    if !selected_ids.is_empty() {
+                        let restore = NSMutableIndexSet::indexSet();
+                        for (idx, m) in models.iter().enumerate() {
+                            if selected_ids.contains(&m.entry.id) {
+                                restore.addIndex(idx);
+                            }
+                        }
+                        if restore.count() > 0 {
+                            self.queue_table
+                                .selectRowIndexes_byExtendingSelection(&restore, false);
+                        }
+                    }
                 }
             }
+            self.queue_table.reconcile_active_drag(&new_ids);
             if visible {
                 self.was_hidden.set(false);
             }
@@ -1664,7 +2216,8 @@ impl QueueColumn {
 
         if cur_id != self.last_current_id.get() {
             self.last_current_id.set(cur_id);
-            if let Some(cid) = cur_id
+            if self.queue_table.ivars().active_drag.borrow().is_none()
+                && let Some(cid) = cur_id
                 && let Some(row_idx) = entries.iter().position(|e| e.id == cid)
             {
                 self.queue_table.scrollRowToVisible(row_idx as isize);
@@ -1681,10 +2234,10 @@ mod tests {
 
     #[test]
     fn drag_target_clamps_to_row_bounds_and_shifts_neighbors() {
-        assert_eq!(drag_target_index(1, 0.0, 4), 1);
-        assert_eq!(drag_target_index(1, 46.0, 4), 2);
-        assert_eq!(drag_target_index(1, -500.0, 4), 0);
-        assert_eq!(drag_target_index(1, 500.0, 4), 3);
+        assert_eq!(drag_target_index_at(QUEUE_ROW_H, 4), 1);
+        assert_eq!(drag_target_index_at(QUEUE_ROW_H * 2.0, 4), 2);
+        assert_eq!(drag_target_index_at(-500.0, 4), 0);
+        assert_eq!(drag_target_index_at(500.0, 4), 3);
 
         // moving down from 1 to 3 shifts 2 and 3 up by one row
         assert_eq!(row_shift_for_drag(0, 1, 3), 0.0);
@@ -1704,6 +2257,113 @@ mod tests {
         assert_eq!(
             move_announcement("Back In Black", 0, 5),
             "Moved Back In Black to position 1 of 5"
+        );
+    }
+
+    #[test]
+    fn auto_scroll_speed_ramps_toward_edges_and_clamps() {
+        assert_eq!(auto_scroll_speed(150.0, 300.0), 0.0);
+        assert_eq!(auto_scroll_speed(0.0, 0.0), 0.0);
+
+        let top_gentle = auto_scroll_speed(36.0, 300.0);
+        let top_fast = auto_scroll_speed(8.0, 300.0);
+        let top_edge = auto_scroll_speed(-20.0, 300.0);
+        assert!(top_gentle < 0.0);
+        assert!(top_fast < top_gentle);
+        assert_eq!(top_edge, -AUTO_SCROLL_MAX_SPEED);
+
+        let bot_gentle = auto_scroll_speed(264.0, 300.0);
+        let bot_fast = auto_scroll_speed(292.0, 300.0);
+        let bot_edge = auto_scroll_speed(340.0, 300.0);
+        assert!(bot_gentle > 0.0);
+        assert!(bot_fast > bot_gentle);
+        assert_eq!(bot_edge, AUTO_SCROLL_MAX_SPEED);
+    }
+
+    #[test]
+    fn reconcile_drag_tracks_entry_id_across_queue_changes() {
+        let session = DragSession {
+            entry_id: EntryId(20),
+            from_index: 1,
+            to_index: 3,
+        };
+
+        // song change without reorder keeps the drag unchanged
+        assert_eq!(
+            reconcile_drag(&session, &[EntryId(10), EntryId(20), EntryId(30), EntryId(40)], 3),
+            DragUpdate::Keep(session.clone())
+        );
+
+        // row inserted above shifts from_index down, drop stays at pointer_row
+        assert_eq!(
+            reconcile_drag(
+                &session,
+                &[EntryId(99), EntryId(10), EntryId(20), EntryId(30), EntryId(40)],
+                3
+            ),
+            DragUpdate::Keep(DragSession {
+                entry_id: EntryId(20),
+                from_index: 2,
+                to_index: 3,
+            })
+        );
+
+        // rows removed below clamp pointer_row to the last valid index
+        assert_eq!(
+            reconcile_drag(&session, &[EntryId(20), EntryId(30)], 5),
+            DragUpdate::Keep(DragSession {
+                entry_id: EntryId(20),
+                from_index: 0,
+                to_index: 1,
+            })
+        );
+
+        // dragged row removed cancels quietly
+        assert_eq!(
+            reconcile_drag(&session, &[EntryId(10), EntryId(30), EntryId(40)], 2),
+            DragUpdate::Cancel
+        );
+        assert_eq!(reconcile_drag(&session, &[], 0), DragUpdate::Cancel);
+    }
+
+    #[test]
+    fn plan_queue_update_picks_move_diff_or_full_reload() {
+        let ids = |xs: &[u64]| xs.iter().copied().map(EntryId).collect::<Vec<_>>();
+
+        assert_eq!(plan_queue_update(&ids(&[1, 2, 3]), &ids(&[1, 2, 3])), QueueUpdatePlan::None);
+        assert_eq!(
+            plan_queue_update(&ids(&[1, 2, 3]), &ids(&[4, 5, 6])),
+            QueueUpdatePlan::FullReload
+        );
+        assert_eq!(
+            plan_queue_update(&[], &ids(&[1, 2])),
+            QueueUpdatePlan::FullReload
+        );
+        assert_eq!(
+            plan_queue_update(&ids(&[1, 2, 3, 4]), &ids(&[1, 3, 4, 2])),
+            QueueUpdatePlan::Move { from: 1, to: 3 }
+        );
+        assert_eq!(
+            plan_queue_update(&ids(&[1, 2, 3, 4]), &ids(&[1, 4, 2, 3])),
+            QueueUpdatePlan::Move { from: 3, to: 1 }
+        );
+        assert_eq!(
+            plan_queue_update(&ids(&[1, 2, 3, 4]), &ids(&[1, 3, 4])),
+            QueueUpdatePlan::Diff {
+                removed: vec![1],
+                inserted: vec![],
+            }
+        );
+        assert_eq!(
+            plan_queue_update(&ids(&[1, 2, 3]), &ids(&[1, 9, 2, 3])),
+            QueueUpdatePlan::Diff {
+                removed: vec![],
+                inserted: vec![1],
+            }
+        );
+        assert_eq!(
+            plan_queue_update(&ids(&[1, 2, 3, 4]), &ids(&[4, 3, 2, 1])),
+            QueueUpdatePlan::FullReload
         );
     }
 }
