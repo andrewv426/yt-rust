@@ -137,6 +137,7 @@ impl SelfTestRunner {
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
         self.run_step("player strip states", Self::check_player_strip_states);
         self.run_step("listening room, queue column, and keyboard reorder", Self::check_room_and_queue_ui);
+        self.run_step("room flight, mid-flight reversal, resize, and track slides", Self::check_room_motion);
         self.run_step("cover accent, paused drain, morph flight, focus ring, and selection", Self::check_accent_and_focus);
         // ends with an expired account, so nothing that edits playlists can follow it
         self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
@@ -1807,6 +1808,215 @@ impl SelfTestRunner {
         let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
 
         Ok(format!("{room_shot}, {room_q_shot}, {queue_shot}, {min_q_shot}, {min_room_q_shot}"))
+    }
+
+    fn check_room_motion(&mut self) -> Result<String, String> {
+        use crate::macos::ui::accent::{Lit, current_lit};
+        use crate::macos::ui::flight::FLIGHT_COVER_LAYER;
+
+        let find_flight_layer = |win: &NSWindow, name: &str| -> Option<Retained<CALayer>> {
+            let root = win.contentView()?.layer()?;
+            let subs = unsafe { root.sublayers() }?;
+            subs.iter().find(|l| l.name().is_some_and(|n| n.to_string() == name))
+        };
+        let has_any_flight_layer = |win: &NSWindow| -> bool {
+            let Some(root) = win.contentView().and_then(|v| v.layer()) else {
+                return false;
+            };
+            let Some(subs) = (unsafe { root.sublayers() }) else {
+                return false;
+            };
+            subs.iter()
+                .any(|l| l.name().is_some_and(|n| n.to_string().starts_with("yt-rust.flight.")))
+        };
+        let cover_art_opacity = |view: &objc2_app_kit::NSView| -> Option<f32> {
+            // CoverSlideHost puts PassiveClipView directly inside the button, and ArtView inside that
+            let clip = view.subviews().firstObject()?;
+            let art = clip.subviews().firstObject()?;
+            art.layer().map(|l| l.opacity())
+        };
+
+        let red_path = write_solid_png(&self.out_dir.join("fixture-motion-red.png"), [220, 40, 40, 255])?;
+        let blue_path = write_solid_png(&self.out_dir.join("fixture-motion-blue.png"), [40, 100, 225, 255])?;
+        let red_song = Song {
+            video_id: VideoId("FIXTURE_MOTION_RED".to_string()),
+            title: "Motion Study".to_string(),
+            thumbnail_url: Some(red_path),
+            artists: vec![Credit::unlinked("Daft Punk")],
+            album: Some(Credit::unlinked("Discovery")),
+            duration_secs: Some(243),
+        };
+        let blue_song = Song {
+            video_id: VideoId("FIXTURE_MOTION_BLUE".to_string()),
+            title: "Blue Horizon".to_string(),
+            thumbnail_url: Some(blue_path),
+            artists: vec![Credit::unlinked("Air")],
+            album: Some(Credit::unlinked("Moon Safari")),
+            duration_secs: Some(210),
+        };
+
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        (self.dispatch)(Message::SetRoomOpen(false));
+        (self.dispatch)(Message::SetQueueOpen(false));
+        (self.dispatch)(Message::SetRepeat(RepeatMode::Off));
+        (self.dispatch)(Message::SetShuffle(false));
+
+        // preload blue first so both covers are cached when we slide next/prev
+        self.set_player_state(blue_song.clone(), FixturePlayback::Playing, 10.0, 210.0);
+        appkit::wait_until("blue cover loaded for motion", Duration::from_secs(5), || {
+            matches!(current_lit(), Lit::Cover(a) if a.lit_dark.b > a.lit_dark.r)
+        })?;
+        self.set_player_state(red_song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        (self.dispatch)(Message::AddToQueue(vec![blue_song]));
+        appkit::wait_until("red cover loaded for motion", Duration::from_secs(5), || {
+            matches!(current_lit(), Lit::Cover(a) if a.lit_dark.r > a.lit_dark.g)
+        })?;
+        appkit::wait_until("no stale flight layer before start", Duration::from_secs(2), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+
+        // 1. Opening flight: screenshot mid-flight, check presented geometry at 150 ms, then after landing.
+        (self.dispatch)(Message::SetRoomOpen(true));
+        appkit::pump_run_loop(0.02);
+        let open_mid_shot = appkit::capture_and_verify_screenshot_now(
+            &self.window,
+            &self.out_dir,
+            "40-room-flight-open-mid.png",
+        )?;
+        appkit::wait_until("opening flight finished", Duration::from_secs(3), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+        let open_landed_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "41-room-flight-open-landed.png",
+        )?;
+
+        // Check mid-flight presentation state on a clean open at 150 ms.
+        (self.dispatch)(Message::SetRoomOpen(false));
+        appkit::wait_until("close before 150ms check finished", Duration::from_secs(3), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+        (self.dispatch)(Message::SetRoomOpen(true));
+        appkit::pump_run_loop(0.15);
+        let mid_layer = find_flight_layer(&self.window, FLIGHT_COVER_LAYER)
+            .ok_or("flight cover layer missing 150 ms into opening flight")?;
+        if unsafe { mid_layer.animationForKey(ns_string!("position")) }.is_none()
+            || unsafe { mid_layer.animationForKey(ns_string!("bounds")) }.is_none()
+            || unsafe { mid_layer.animationForKey(ns_string!("cornerRadius")) }.is_none()
+        {
+            return Err("flight cover layer lost position/bounds/cornerRadius animation mid-flight".into());
+        }
+        let mid_w = unsafe { mid_layer.presentationLayer() }
+            .map(|p| p.bounds().size.width)
+            .unwrap_or_else(|| mid_layer.bounds().size.width);
+        if !(mid_w > 45.0 && mid_w < 415.0) {
+            return Err(format!(
+                "expected flight cover width between 45 and 415 at 150 ms, got {mid_w:.1}"
+            ));
+        }
+        let bar_mid = appkit::find_view_by_id(self.mtm, &self.window, "bar.artwork")
+            .ok_or("bar.artwork missing during opening flight")?;
+        let room_mid = appkit::find_view_by_id(self.mtm, &self.window, "player.artwork")
+            .ok_or("player.artwork missing during opening flight")?;
+        if cover_art_opacity(&bar_mid).unwrap_or(1.0) > 0.01
+            || cover_art_opacity(&room_mid).unwrap_or(1.0) > 0.01
+        {
+            return Err("real covers must be hidden via layer opacity while flying".into());
+        }
+        appkit::wait_until("150ms check flight finished", Duration::from_secs(3), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+
+        // 2. Slide to next song inside the room.
+        (self.dispatch)(Message::Next);
+        appkit::pump_run_loop(0.02);
+        let big_art = appkit::find_view_by_id(self.mtm, &self.window, "player.artwork")
+            .ok_or("missing player.artwork for slide")?;
+        if !has_sublayer_animation(&big_art, "transform.translation.x") {
+            return Err("room cover did not start slide animation on Next".into());
+        }
+        let slide_shot = appkit::capture_and_verify_screenshot_now(
+            &self.window,
+            &self.out_dir,
+            "42-room-slide-next.png",
+        )?;
+        appkit::pump_run_loop(0.65);
+
+        // 3. Resize by 1 pt and back mid-flight keeps the flight animation alive.
+        (self.dispatch)(Message::SetRoomOpen(false));
+        appkit::wait_until("close before resize test finished", Duration::from_secs(3), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+        (self.dispatch)(Message::SetRoomOpen(true));
+        appkit::pump_run_loop(0.05);
+        self.window.setContentSize(NSSize::new(1181.0, 740.0));
+        self.window.layoutIfNeeded();
+        self.window.setContentSize(NSSize::new(1180.0, 740.0));
+        self.window.layoutIfNeeded();
+        let resized_layer = find_flight_layer(&self.window, FLIGHT_COVER_LAYER)
+            .ok_or("flight layer vanished on 1 pt resize and back")?;
+        if unsafe { resized_layer.animationForKey(ns_string!("position")) }.is_none()
+            || unsafe { resized_layer.animationForKey(ns_string!("bounds")) }.is_none()
+        {
+            return Err("1 pt resize and back cancelled flight animations".into());
+        }
+        appkit::wait_until("retargeted flight finished", Duration::from_secs(3), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+
+        // 4. Esc in mid-flight turns round and ends closed with both covers visible.
+        (self.dispatch)(Message::SetRoomOpen(false));
+        appkit::wait_until("close before esc test finished", Duration::from_secs(3), || {
+            !has_any_flight_layer(&self.window)
+        })?;
+        (self.dispatch)(Message::SetRoomOpen(true));
+        appkit::pump_run_loop(0.15);
+        if find_flight_layer(&self.window, FLIGHT_COVER_LAYER).is_none() {
+            return Err("flight cover layer missing before mid-flight Esc".into());
+        }
+        appkit::send_key_event(&self.window, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::pump_run_loop(0.02);
+        let close_mid_shot = appkit::capture_and_verify_screenshot_now(
+            &self.window,
+            &self.out_dir,
+            "43-room-flight-close-mid.png",
+        )?;
+        appkit::wait_until("mid-flight Esc landed closed", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+                && !has_any_flight_layer(&self.window)
+        })?;
+        let bar_art = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.artwork")
+            .ok_or("bar.artwork not visible after mid-flight Esc")?;
+        let room_art = appkit::find_view_by_id(self.mtm, &self.window, "player.artwork")
+            .ok_or("player.artwork missing after mid-flight Esc")?;
+        if cover_art_opacity(&bar_art).unwrap_or(0.0) < 0.99 {
+            return Err("bar.artwork cover layer opacity not restored after Esc".into());
+        }
+        if cover_art_opacity(&room_art).unwrap_or(0.0) < 0.99 {
+            return Err("player.artwork cover layer opacity not restored after Esc".into());
+        }
+
+        // 5. Ten fast open and close messages leave no flight layer behind.
+        for _ in 0..5 {
+            (self.dispatch)(Message::SetRoomOpen(true));
+            appkit::pump_run_loop(0.03);
+            (self.dispatch)(Message::SetRoomOpen(false));
+            appkit::pump_run_loop(0.03);
+        }
+        appkit::wait_until("fast toggles left no flight layers", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
+                && !has_any_flight_layer(&self.window)
+        })?;
+        if cover_art_opacity(&bar_art).unwrap_or(0.0) < 0.99
+            || cover_art_opacity(&room_art).unwrap_or(0.0) < 0.99
+        {
+            return Err("cover opacity stuck hidden after ten fast toggles".into());
+        }
+
+        (self.dispatch)(Message::ClearQueue);
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        Ok(format!("{open_mid_shot}, {open_landed_shot}, {slide_shot}, {close_mid_shot}"))
     }
 
     fn seam_layers(&self) -> Result<(Retained<CALayer>, Retained<CALayer>), String> {

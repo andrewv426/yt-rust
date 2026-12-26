@@ -753,7 +753,16 @@ pub fn capture_and_verify_screenshot(
     out_dir: &Path,
     filename: &str,
 ) -> Result<String, String> {
-    capture_and_verify_window(window, out_dir, filename, 400, 300)
+    capture_and_verify_window(window, out_dir, filename, 400, 300, true)
+}
+
+/// Capture the window without the pre-capture settle delay, for mid-flight checks.
+pub fn capture_and_verify_screenshot_now(
+    window: &NSWindow,
+    out_dir: &Path,
+    filename: &str,
+) -> Result<String, String> {
+    capture_and_verify_window(window, out_dir, filename, 400, 300, false)
 }
 
 /// Capture a sheet or popover window with smaller minimum dimensions.
@@ -762,7 +771,7 @@ pub fn capture_and_verify_overlay_screenshot(
     out_dir: &Path,
     filename: &str,
 ) -> Result<String, String> {
-    capture_and_verify_window(window, out_dir, filename, 180, 100)
+    capture_and_verify_window(window, out_dir, filename, 180, 100, true)
 }
 
 fn capture_and_verify_window(
@@ -771,8 +780,11 @@ fn capture_and_verify_window(
     filename: &str,
     min_w: isize,
     min_h: isize,
+    settle: bool,
 ) -> Result<String, String> {
-    pump_run_loop(0.2);
+    if settle {
+        pump_run_loop(0.2);
+    }
     let path = out_dir.join(filename);
     let win_id = window.windowNumber();
     if win_id <= 0 {
