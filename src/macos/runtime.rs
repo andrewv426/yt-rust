@@ -17,9 +17,8 @@ use objc2_app_kit::{
     NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
     NSAccessibilityNotificationUserInfoKey, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn,
-    NSAlertStyle, NSAppearance, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSModalResponseOK,
-    NSOpenPanel, NSWorkspace,
+    NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSModalResponseOK, NSOpenPanel, NSWorkspace,
 };
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSDictionary, NSNotification, NSNumber,
@@ -628,12 +627,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mtm = MainThreadMarker::new().ok_or("AppKit requires the main thread")?;
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        ns_app.setAppearance(Some(&dark));
-    }
 
     #[cfg(debug_assertions)]
     let selftest_active = std::env::var_os("YTRUST_SELFTEST").is_some_and(|v| !v.is_empty());
+    #[cfg(debug_assertions)]
+    if selftest_active {
+        let name = match std::env::var("YTRUST_SELFTEST_APPEARANCE").as_deref() {
+            Ok("light") => Some(unsafe { objc2_app_kit::NSAppearanceNameAqua }),
+            Ok("dark") => Some(unsafe { objc2_app_kit::NSAppearanceNameDarkAqua }),
+            _ => None,
+        };
+        if let Some(name) = name
+            && let Some(look) = objc2_app_kit::NSAppearance::appearanceNamed(name)
+        {
+            ns_app.setAppearance(Some(&look));
+        }
+    }
 
     let write_enabled = !is_readonly_env();
 

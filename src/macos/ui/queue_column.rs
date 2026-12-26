@@ -9,8 +9,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityCustomAction, NSAnimationContext, NSAppearance,
-    NSAppearanceNameDarkAqua, NSBezierPath, NSClipView, NSColor, NSControl,
+    NSAccessibility, NSAccessibilityCustomAction, NSAnimationContext, NSBezierPath, NSClipView,
+    NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSFocusRingType, NSMenu, NSMenuItem, NSResponder, NSScrollView, NSTableColumn,
     NSTableRowView, NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle,
@@ -27,7 +27,7 @@ use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlaylistSummar
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::QueueEntry;
 
-use super::accent::{RoomFill, current_accent_color};
+use super::accent::{RoomFill, current_accent_color, is_view_dark};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::motion::{
@@ -331,6 +331,18 @@ define_class!(
             border.stroke();
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            if self.ivars().lifted.get()
+                && let Some(layer) = self.layer()
+            {
+                let opacity = if is_view_dark(self) { 0.35 } else { 0.13 };
+                without_implicit_actions(|| layer.setShadowOpacity(opacity));
+            }
+            self.setNeedsDisplay(true);
+        }
+
         #[unsafe(method(accessibilityPerformMoveUp:))]
         fn accessibility_perform_move_up(&self, _sender: Option<&NSObject>) -> bool {
             self.request_move(-1)
@@ -399,7 +411,7 @@ impl QueueRowView {
             without_implicit_actions(|| {
                 if lifted {
                     layer.setZPosition(10.0);
-                    layer.setShadowOpacity(0.35);
+                    layer.setShadowOpacity(if is_view_dark(self) { 0.35 } else { 0.13 });
                     layer.setShadowRadius(10.0);
                     layer.setShadowOffset(NSSize::new(0.0, -4.0));
                 } else {
@@ -1477,9 +1489,6 @@ define_class!(
 fn build_queue_context_menu(mtm: MainThreadMarker, target: &QueueMenuTarget) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-    }
 
     let play = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1506,9 +1515,6 @@ fn build_queue_context_menu(mtm: MainThreadMarker, target: &QueueMenuTarget) -> 
         if can_write {
             let sub = NSMenu::new(mtm);
             sub.setAutoenablesItems(false);
-            if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-                let _: () = unsafe { msg_send![&*sub, setAppearance: Some(&*dark)] };
-            }
             let playlists = target.ivars().writable_playlists.borrow();
             for (idx, pl) in playlists.iter().enumerate() {
                 let pitem = unsafe {
@@ -1585,8 +1591,8 @@ pub struct QueueColumn {
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
     was_hidden: Cell<bool>,
-    in_room: Cell<bool>,
-    fill: RoomFill,
+    in_room: Rc<Cell<bool>>,
+    fill: Rc<RoomFill>,
 }
 
 impl QueueColumn {
@@ -1825,6 +1831,19 @@ impl QueueColumn {
             }));
         }
 
+        let in_room = Rc::new(Cell::new(false));
+        let fill = Rc::new(RoomFill::default());
+        {
+            let v_w = Weak::from_retained(&view);
+            let in_room_r = in_room.clone();
+            let fill_r = fill.clone();
+            view.set_on_appearance_changed(Some(Box::new(move || {
+                if let Some(v) = v_w.load() {
+                    fill_r.sync(&v, in_room_r.get());
+                }
+            })));
+        }
+
         view.addSubview(&header_group);
         view.addSubview(&clear_btn);
         view.addSubview(&empty_label);
@@ -1846,8 +1865,8 @@ impl QueueColumn {
             last_rows: RefCell::new(Vec::new()),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
-            in_room: Cell::new(false),
-            fill: RoomFill::default(),
+            in_room,
+            fill,
             was_hidden: Cell::new(true),
         }
     }

@@ -9,7 +9,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message a
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityListRole, NSAccessibilityPostNotification,
     NSAccessibilityRowRole, NSAccessibilitySelectedRowsChangedNotification,
-    NSAppearanceCustomization, NSBezierPath, NSColor, NSEvent, NSEventMask,
+    NSBezierPath, NSColor, NSEvent, NSEventMask,
     NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightRegular,
     NSForegroundColorAttributeName, NSImageView, NSResponder, NSText, NSTextAlignment, NSTextField,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
@@ -24,6 +24,7 @@ use crate::app::{App, Message, SidebarSelection};
 use crate::model::{PlaylistId, Song};
 use crate::suggest;
 
+use super::accent::is_view_dark;
 use super::announce_text;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::motion::{
@@ -32,7 +33,7 @@ use super::motion::{
 };
 use super::theme::{
     font_regular, hairline, ink, ink2, inset_rect, install_tracking_area, is_pointer_in_view,
-    make_label, raised, selection, symbol_with_color,
+    make_label, raised, selection, set_tinted_symbol,
 };
 
 const POP_PAD: f64 = 6.0;
@@ -104,6 +105,13 @@ define_class!(
             true
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.sync_shadow();
+            self.setNeedsDisplay(true);
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
@@ -122,10 +130,7 @@ define_class!(
             border.setLineWidth(1.0);
             border.stroke();
 
-            if let Some(layer) = self.layer() {
-                let dark = self.effectiveAppearance().name().to_string().contains("Dark");
-                layer.setShadowOpacity(if dark { 0.45 } else { 0.13 });
-            }
+            self.sync_shadow();
         }
 
         #[unsafe(method_id(accessibilityRows))]
@@ -151,16 +156,22 @@ impl SuggestionsView {
             layer.setMasksToBounds(false);
             let black = NSColor::blackColor().CGColor();
             layer.setShadowColor(Some(&black));
-            layer.setShadowOpacity(0.45);
             layer.setShadowRadius(16.0);
             layer.setShadowOffset(NSSize::new(0.0, 8.0));
         }
+        view.sync_shadow();
         view.setAccessibilityElement(false);
         view.setAccessibilityRole(Some(unsafe { NSAccessibilityListRole }));
         view.setAccessibilityIdentifier(Some(ns_string!("search.suggestions")));
         view.setAccessibilityLabel(Some(ns_string!("Search suggestions")));
         view.setHidden(true);
         view
+    }
+
+    fn sync_shadow(&self) {
+        if let Some(layer) = self.layer() {
+            layer.setShadowOpacity(if is_view_dark(self) { 0.45 } else { 0.13 });
+        }
     }
 
     fn set_rows(&self, rows: Vec<Retained<SuggestionRowView>>) {
@@ -412,6 +423,29 @@ impl SuggestionsOverlay {
         self.open.get()
     }
 
+    pub fn refresh_appearance(&self) {
+        self.view.sync_shadow();
+        self.view.setNeedsDisplay(true);
+        for slot in self.slots.borrow().iter() {
+            match slot {
+                LayoutSlot::Header(label) => {
+                    label.setTextColor(Some(&ink2()));
+                    NSView::setNeedsDisplay(label, true);
+                }
+                LayoutSlot::Row(row) => {
+                    NSView::setNeedsDisplay(&row.ivars().title, true);
+                    if let Some(tr) = &row.ivars().trailing {
+                        NSView::setNeedsDisplay(tr, true);
+                    }
+                    if let Some(iv) = row.ivars().icon_view.downcast_ref::<NSImageView>() {
+                        iv.setContentTintColor(Some(&ink2()));
+                    }
+                    row.setNeedsDisplay(true);
+                }
+            }
+        }
+    }
+
     fn clear_ghost(&self) -> Option<f32> {
         self.ghost_gen.set(self.ghost_gen.get().wrapping_add(1));
         if let Some(timer) = self.ghost_timer.borrow_mut().take() {
@@ -457,7 +491,7 @@ impl SuggestionsOverlay {
             return;
         };
         let ghost = CALayer::new();
-        let dark = self.view.effectiveAppearance().name().to_string().contains("Dark");
+        let dark = is_view_dark(&self.view);
         let black = NSColor::blackColor().CGColor();
         without_implicit_actions(|| {
             ghost.setFrame(frame);
@@ -814,14 +848,13 @@ impl SuggestionsOverlay {
             let row = match item {
                 SuggestionItem::Search { query: q } => {
                     let icon = NSImageView::new(self.mtm);
-                    if let Some(img) = symbol_with_color(
+                    set_tinted_symbol(
+                        &icon,
                         "magnifyingglass",
                         14.0,
                         unsafe { NSFontWeightRegular },
                         &color_ink2,
-                    ) {
-                        icon.setImage(Some(&img));
-                    }
+                    );
                     let title = make_label(
                         self.mtm,
                         &format!("Search YouTube Music for \"{q}\""),

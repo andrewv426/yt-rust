@@ -120,6 +120,7 @@ define_class!(
         fn view_did_change_effective_appearance(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
             self.ivars().ring.sync(self);
+            self.setNeedsDisplay(true);
         }
 
         #[unsafe(method(updateTrackingAreas))]

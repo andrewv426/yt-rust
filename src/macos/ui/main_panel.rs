@@ -7,7 +7,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath, NSButton,
+    NSAccessibility, NSBezierPath, NSButton,
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
     NSEventModifierFlags, NSFocusRingType, NSFontWeightRegular,
     NSImageView, NSLineBreakMode, NSMenu,
@@ -42,7 +42,7 @@ use super::theme::{
     color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
-    make_label, make_spinner, make_wrapping_label, reduce_motion, symbol_with_color,
+    make_label, make_spinner, make_wrapping_label, reduce_motion, set_tinted_symbol,
     table_shows_focus_ring, 
 };
 
@@ -2194,14 +2194,13 @@ impl MainPanel {
         banner_bottom_line.set_background(Some(color_divider()));
 
         let banner_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
+        set_tinted_symbol(
+            &banner_icon,
             "exclamationmark.triangle",
             14.0,
             unsafe { NSFontWeightRegular },
             &color_text(),
-        ) {
-            banner_icon.setImage(Some(&img));
-        }
+        );
         banner_icon.setAccessibilityElement(false);
 
         let banner_label = make_label(mtm, "", &font_regular(13.0), &color_text());
@@ -2521,11 +2520,6 @@ impl MainPanel {
 
                 let menu = NSMenu::new(mtm);
                 menu.setAutoenablesItems(false);
-                if let Some(dark) =
-                    NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua })
-                {
-                    let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-                }
 
                 let add_q = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -3344,14 +3338,13 @@ impl MainPanel {
                     "exclamationmark.triangle"
                 };
                 let color = if is_info { color_subdued() } else { color_text() };
-                if let Some(img) = symbol_with_color(
+                set_tinted_symbol(
+                    &self.banner_icon,
                     sym,
                     14.0,
                     unsafe { NSFontWeightRegular },
                     &color,
-                ) {
-                    self.banner_icon.setImage(Some(&img));
-                }
+                );
             }
             self.banner_top_line.set_background(Some(color_divider()));
             self.banner_bottom_line.set_background(Some(color_divider()));
@@ -4301,9 +4294,6 @@ fn build_song_menu(
 
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-    }
 
     let has_playable = !songs.is_empty();
 
@@ -4357,9 +4347,6 @@ fn build_song_menu(
         if can_add {
             let sub = NSMenu::new(mtm);
             sub.setAutoenablesItems(false);
-            if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-                let _: () = unsafe { msg_send![&*sub, setAppearance: Some(&*dark)] };
-            }
             let playlists = target.ivars().writable_playlists.borrow();
             for (idx, pl) in playlists.iter().enumerate() {
                 let pitem = unsafe {

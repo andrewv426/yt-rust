@@ -14,9 +14,9 @@ use objc2_app_kit::{
     NSAppearanceNameDarkAqua, NSBezierPath, NSButton, NSColor, NSControl,
     NSCompositingOperation, NSControlSize, NSEvent, NSEventType, NSFocusRingType, NSFont,
     NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
-    NSImageSymbolConfiguration, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSResponder, NSTableView, NSTextAlignment, NSTextField, NSTextView, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWorkspace,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSResponder, NSTableView, NSTextAlignment, NSTextField, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
 };
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -424,6 +424,19 @@ pub fn symbol_with_color(
     raw.imageWithSymbolConfiguration(&combined)
 }
 
+pub fn set_tinted_symbol(
+    view: &NSImageView,
+    name: &str,
+    point_size: f64,
+    weight: NSFontWeight,
+    color: &NSColor,
+) {
+    if let Some(img) = symbol_image(name, point_size, weight) {
+        view.setImage(Some(&img));
+        view.setContentTintColor(Some(color));
+    }
+}
+
 pub fn format_duration(secs: Option<u64>) -> String {
     match secs {
         Some(total) => format_time_secs(total),
@@ -739,6 +752,7 @@ pub struct SurfaceViewIvars {
     focus_ring: Cell<bool>,
     blocks_drag: Cell<bool>,
     on_mouse_down: RefCell<Option<Box<dyn Fn()>>>,
+    on_appearance_changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Default for SurfaceViewIvars {
@@ -751,6 +765,7 @@ impl Default for SurfaceViewIvars {
             focus_ring: Cell::new(false),
             blocks_drag: Cell::new(true),
             on_mouse_down: RefCell::new(None),
+            on_appearance_changed: RefCell::new(None),
         }
     }
 }
@@ -785,6 +800,15 @@ define_class!(
                 }
             }
             let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.setNeedsDisplay(true);
+            if let Some(cb) = self.ivars().on_appearance_changed.borrow().as_ref() {
+                cb();
+            }
         }
 
         #[unsafe(method(drawRect:))]
@@ -872,6 +896,10 @@ impl SurfaceView {
 
     pub fn set_on_mouse_down(&self, cb: Option<Box<dyn Fn()>>) {
         *self.ivars().on_mouse_down.borrow_mut() = cb;
+    }
+
+    pub fn set_on_appearance_changed(&self, cb: Option<Box<dyn Fn()>>) {
+        *self.ivars().on_appearance_changed.borrow_mut() = cb;
     }
 }
 
@@ -1028,6 +1056,7 @@ define_class!(
             self.sync_accent();
             self.sync_morph_color();
             self.ivars().ring.sync(self);
+            NSView::setNeedsDisplay(self, true);
         }
 
         #[unsafe(method(drawRect:))]
@@ -1398,7 +1427,8 @@ impl ActionButton {
             return;
         }
         self.ivars().last_dot_key.set(Some(next_key));
-        set_layer_background_color(&dot, self, &current_accent_color(), prev_key.is_some());
+        let animate = prev_key.is_some_and(|p| p.lit() != next_key.lit());
+        set_layer_background_color(&dot, self, &current_accent_color(), animate);
     }
 
     fn sync_morph_color(&self) {
@@ -1655,7 +1685,7 @@ impl EqualizerView {
         }
         self.ivars().last_color_key.set(Some(next_key));
         let color = self.accent_color();
-        let animate = prev_key.is_some();
+        let animate = prev_key.is_some_and(|p| p.lit() != next_key.lit());
         for bar in &self.ivars().bars {
             set_layer_background_color(bar, self, &color, animate);
         }
@@ -1805,6 +1835,8 @@ mod tests {
             assert_hex_alpha(resolve_srgb(&color, dark), d.0, d.1, &format!("{name} dark"));
             assert_hex_alpha(resolve_srgb(&color, light), l.0, l.1, &format!("{name} light"));
         }
+        assert_hex_alpha(resolve_srgb(&tint(0.22), dark), INK_DARK, 0.22, "tint dark");
+        assert_hex_alpha(resolve_srgb(&tint(0.22), light), INK_LIGHT, 0.22, "tint light");
     }
 
     #[test]

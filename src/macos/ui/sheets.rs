@@ -8,8 +8,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
-    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType,
+    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSApplication, NSBackingStoreType,
     NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventType,
     NSFocusRingType, NSFontWeightRegular, NSImageView, NSModalResponse, NSPopover,
     NSPopoverBehavior, NSPopoverDelegate, NSResponder, NSScrollView, NSTableColumn,
@@ -25,12 +24,13 @@ use objc2_foundation::{
 use crate::app::{App, Message, NewPlaylistSource, PlaylistSummary};
 use crate::model::{PlaylistId, PlaylistItemId, Song};
 
+use super::accent::is_view_dark;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_control_bg,
     color_dialog_bg, color_divider, color_popover_bg, color_row_selected, color_subdued,
-    color_text, font_regular, font_semibold, inset_rect, make_label, make_wrapping_label, rgba,
-    symbol_with_color,
+    color_text, font_regular, font_semibold, hex_color, inset_rect, make_label,
+    make_wrapping_label, rgba, set_tinted_symbol,
 };
 
 const DIALOG_WIDTH: f64 = 360.0;
@@ -251,7 +251,12 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            rgba(0.0, 0.0, 0.0, 0.50).setFill();
+            let veil = if is_view_dark(self) {
+                rgba(0.0, 0.0, 0.0, 0.50)
+            } else {
+                hex_color(0x171715, 0.22)
+            };
+            veil.setFill();
             NSBezierPath::bezierPathWithRect(self.bounds()).fill();
         }
 
@@ -599,14 +604,13 @@ impl MainPanelModalHost {
         let error_row = SurfaceView::new(mtm);
         error_row.setHidden(true);
         let error_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
+        set_tinted_symbol(
+            &error_icon,
             "exclamationmark.triangle",
             13.0,
             unsafe { NSFontWeightRegular },
             &color_text(),
-        ) {
-            error_icon.setImage(Some(&img));
-        }
+        );
         error_icon.setAccessibilityElement(false);
         let error_label = make_wrapping_label(
             mtm,
@@ -890,6 +894,26 @@ impl MainPanelModalHost {
         }
     }
 
+    pub fn refresh_appearance(&self) {
+        self.scrim.setNeedsDisplay(true);
+        self.dialog.set_background(Some(color_dialog_bg()));
+        self.dialog.set_border(Some(color_divider()), 1.0);
+        self.name_box.set_background(Some(color_control_bg()));
+        self.title_label.setTextColor(Some(&color_text()));
+        self.privacy_label.setTextColor(Some(&color_subdued()));
+        self.body_label.setTextColor(Some(&color_subdued()));
+        self.error_label.setTextColor(Some(&color_text()));
+        set_tinted_symbol(
+            &self.error_icon,
+            "exclamationmark.triangle",
+            13.0,
+            unsafe { NSFontWeightRegular },
+            &color_text(),
+        );
+        NSView::setNeedsDisplay(&self.cancel_btn, true);
+        NSView::setNeedsDisplay(&self.primary_btn, true);
+    }
+
     pub fn layout(&self) {
         let Some(parent) = (unsafe { self.scrim.superview() }) else {
             return;
@@ -1076,9 +1100,6 @@ impl MainPanelModalHost {
         };
         unsafe { sheet_win.setReleasedWhenClosed(false) };
         sheet_win.setBackgroundColor(Some(&color_dialog_bg()));
-        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-            sheet_win.setAppearance(Some(&dark));
-        }
         sheet_win.setContentView(Some(&content));
         sheet_win.setInitialFirstResponder(Some(&cancel_btn));
 
@@ -1710,14 +1731,13 @@ impl AddToPlaylistPopover {
         new_row.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(inner_w, PICKER_ROW_HEIGHT)));
         new_row.setAccessibilityElement(false);
         let plus_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
+        set_tinted_symbol(
+            &plus_icon,
             "plus",
             13.0,
             unsafe { NSFontWeightRegular },
             &color_subdued(),
-        ) {
-            plus_icon.setImage(Some(&img));
-        }
+        );
         plus_icon.setAccessibilityElement(false);
         plus_icon.setFrame(NSRect::new(NSPoint::new(10.0, 9.0), NSSize::new(16.0, 16.0)));
         let new_label = make_label(mtm, NEW_PLAYLIST_ITEM_TITLE, &font_regular(13.0), &color_text());
@@ -1802,9 +1822,6 @@ impl AddToPlaylistPopover {
 
         let popover = NSPopover::new(mtm);
         popover.setBehavior(NSPopoverBehavior::Transient);
-        if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-            popover.setAppearance(Some(&dark));
-        }
         let vc = NSViewController::new(mtm);
         vc.setView(&container);
         popover.setContentViewController(Some(&vc));

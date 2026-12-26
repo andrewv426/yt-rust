@@ -24,8 +24,8 @@ use crate::model::CatalogKind;
 
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_row_hover,
-    color_subdued, color_text, font_regular, font_semibold, inset_rect, install_tracking_area,
-    is_pointer_in_view, make_label, reduce_motion, symbol_with_color,
+    color_subdued, color_text, font_regular, font_semibold, increase_contrast, inset_rect,
+    install_tracking_area, is_pointer_in_view, make_label, reduce_motion, set_tinted_symbol,
 };
 
 pub const TOOLBAR_H: f64 = 48.0;
@@ -95,6 +95,12 @@ define_class!(
             if let Some(cb) = self.ivars().on_click.borrow().as_ref() {
                 cb();
             }
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.setNeedsDisplay(true);
         }
 
         #[unsafe(method(drawRect:))]
@@ -393,16 +399,34 @@ impl SearchFieldDelegate {
     }
 }
 
+fn search_placeholder(font: &objc2_app_kit::NSFont) -> Retained<NSAttributedString> {
+    let placeholder_color = color_subdued();
+    let placeholder_attrs = unsafe {
+        let keys: [&NSAttributedStringKey; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
+        let vals: [&objc2::runtime::AnyObject; 2] = [
+            &*(font as *const objc2_app_kit::NSFont as *const objc2::runtime::AnyObject),
+            &*(&*placeholder_color as *const objc2_app_kit::NSColor as *const objc2::runtime::AnyObject),
+        ];
+        NSDictionary::from_slices(&keys, &vals)
+    };
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            ns_string!("Search songs, artists, albums"),
+            Some(&placeholder_attrs),
+        )
+    }
+}
+
 fn set_search_icon_focused(icon: &NSImageView, focused: bool) {
     let color = if focused { color_text() } else { color_subdued() };
-    if let Some(img) = symbol_with_color(
+    set_tinted_symbol(
+        icon,
         "magnifyingglass",
         14.0,
         unsafe { NSFontWeightRegular },
         &color,
-    ) {
-        icon.setImage(Some(&img));
-    }
+    );
 }
 
 pub struct TopBar {
@@ -423,6 +447,7 @@ pub struct TopBar {
     cond_anim_gen: Rc<Cell<u64>>,
     cond_is_catalog: Rc<Cell<bool>>,
     cond_title: RefCell<String>,
+    last_increase_contrast: Cell<bool>,
 }
 
 impl TopBar {
@@ -572,6 +597,7 @@ impl TopBar {
             cond_anim_gen: Rc::new(Cell::new(0)),
             cond_is_catalog,
             cond_title: RefCell::new(String::new()),
+            last_increase_contrast: Cell::new(increase_contrast()),
         }
     }
 
@@ -746,6 +772,17 @@ impl TopBar {
     }
 
     pub fn render(&self, app: &App) {
+        let cur_contrast = increase_contrast();
+        if cur_contrast != self.last_increase_contrast.replace(cur_contrast) {
+            self.search_box.setNeedsDisplay(true);
+            set_search_icon_focused(&self.search_icon, self.is_search_focused());
+            self.search_field
+                .setPlaceholderAttributedString(Some(&search_placeholder(&font_regular(13.0))));
+            self.title_label.setTextColor(Some(&color_text()));
+            NSView::setNeedsDisplay(&self.back_btn, true);
+            NSView::setNeedsDisplay(&self.play_btn, true);
+        }
+
         // Sync search field text without disrupting active typing
         let current_ui = self.search_field.stringValue().to_string();
         if current_ui != app.search_input {
