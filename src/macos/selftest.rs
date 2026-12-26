@@ -2068,7 +2068,7 @@ impl SelfTestRunner {
     }
 
     fn check_panels_motion(&mut self) -> Result<String, String> {
-        use crate::macos::ui::{panel_link_running, take_panel_tick_max_us};
+        use crate::macos::ui::panel_link_running;
         use objc2_app_kit::{NSEvent, NSEventType};
         use objc2_foundation::NSProcessInfo;
 
@@ -2104,7 +2104,6 @@ impl SelfTestRunner {
         appkit::pump_run_loop(0.1);
 
         // toggle queue open and sample width at ~100 ms and ~1 s
-        let _ = take_panel_tick_max_us();
         (self.dispatch)(Message::SetQueueOpen(true));
         appkit::pump_run_loop(0.10);
         let mid_w = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
@@ -2242,11 +2241,10 @@ impl SelfTestRunner {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane").is_none()
                 && !panel_link_running()
         })?;
-        let tick_max_ms = take_panel_tick_max_us() as f64 / 1000.0;
         (self.dispatch)(Message::ClearQueue);
 
         Ok(format!(
-            "mid_w={mid_w:.1}, end_w={end_w:.1}, tick_max={tick_max_ms:.2}ms, scroll={before_y:.1}->{after_y:.1}, {mid_shot}, {scrolled_shot}"
+            "mid_w={mid_w:.1}, end_w={end_w:.1}, scroll={before_y:.1}->{after_y:.1}, {mid_shot}, {scrolled_shot}"
         ))
     }
 

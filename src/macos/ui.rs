@@ -17,7 +17,7 @@ pub mod topbar;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
@@ -72,14 +72,10 @@ const RAIL_LIB_W: f64 = 76.0;
 const RAIL_SWITCH_W: f64 = 128.0;
 
 static PANEL_LINK_RUNNING: AtomicBool = AtomicBool::new(false);
-static PANEL_TICK_MAX_US: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(debug_assertions)]
 pub(crate) fn panel_link_running() -> bool {
     PANEL_LINK_RUNNING.load(Ordering::Relaxed)
-}
-
-pub(crate) fn take_panel_tick_max_us() -> u64 {
-    PANEL_TICK_MAX_US.swap(0, Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1350,7 +1346,6 @@ impl Ui {
                 if in_layout.get() {
                     return;
                 }
-                let tick_start = (mode == LayoutMode::Tick).then(Instant::now);
                 in_layout.set(true);
                 let (Some(root), Some(sv), Some(mc)) = (root_w.load(), sv_w.load(), mc_w.load()) else {
                     in_layout.set(false);
@@ -1573,10 +1568,6 @@ impl Ui {
 
                 lp.borrow_mut().is_programmatic_layout = false;
                 in_layout.set(false);
-                if let Some(start) = tick_start {
-                    let us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                    PANEL_TICK_MAX_US.fetch_max(us, Ordering::Relaxed);
-                }
             })
         };
 
