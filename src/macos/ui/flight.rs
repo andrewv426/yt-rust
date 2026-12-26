@@ -26,7 +26,7 @@ use super::motion::{
     without_implicit_actions,
 };
 use super::queue_column::QUEUE_COL_W;
-use super::theme::color_tile_bg;
+use super::theme::hover;
 
 pub const FLIGHT_COVER_LAYER: &str = "yt-rust.flight.cover";
 pub const FLIGHT_LEAVING_LAYER: &str = "yt-rust.flight.leaving";
@@ -743,7 +743,7 @@ impl FlightController {
             layer.setName(Some(ns_string!(FLIGHT_COVER_LAYER)));
             layer.setZPosition(1000.0);
             layer.setMasksToBounds(true);
-            let bg = resolved_color(&root, &color_tile_bg()).CGColor();
+            let bg = resolved_color(&root, &hover()).CGColor();
             layer.setBackgroundColor(Some(&bg));
             without_implicit_actions(|| {
                 root_layer.addSublayer(&layer);

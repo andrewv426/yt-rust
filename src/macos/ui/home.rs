@@ -18,10 +18,10 @@ use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
 use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, color_row_hover,
-    color_subdued, color_text, font_medium, font_mono_digits, font_regular, font_semibold,
-    format_accessible_duration, format_duration, hex_color, install_tracking_area,
-    is_pointer_in_view, make_label, rgba, symbol_with_color, 
+    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, hover, ink2, ink,
+    font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
+    format_duration, hex_color, install_tracking_area, is_pointer_in_view, make_label, rgba,
+    symbol_with_color,
 };
 
 const PAD_X: f64 = 24.0;
@@ -86,7 +86,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             if self.ivars().hovered.get() {
-                color_row_hover().setFill();
+                hover().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0)
                     .fill();
             }
@@ -192,11 +192,11 @@ define_class!(
 impl HomeItemView {
     fn new(mtm: MainThreadMarker, shape: ItemShape) -> Retained<Self> {
         let art = ArtView::new(mtm, 3.0);
-        let title = make_label(mtm, "", &font_medium(13.0), &color_text());
-        let subtitle = make_label(mtm, "", &font_regular(12.0), &color_subdued());
-        let rank = make_label(mtm, "", &font_mono_digits(13.0), &color_subdued());
+        let title = make_label(mtm, "", &font_medium(13.0), &ink());
+        let subtitle = make_label(mtm, "", &font_regular(12.0), &ink2());
+        let rank = make_label(mtm, "", &font_mono_digits(13.0), &ink2());
         rank.setAlignment(NSTextAlignment::Right);
-        let duration = make_label(mtm, "", &font_mono_digits(12.0), &color_subdued());
+        let duration = make_label(mtm, "", &font_mono_digits(12.0), &ink2());
         duration.setAlignment(NSTextAlignment::Right);
         let art_overlay = SurfaceView::new(mtm);
         art_overlay.set_background(Some(rgba(0.0, 0.0, 0.0, 0.5)));
@@ -305,11 +305,11 @@ impl HomeItemView {
         let changed = iv.current.replace(current) != current || iv.playing.replace(playing) != playing;
         if changed || (current && playing) {
             let color = if !current {
-                color_text()
+                ink()
             } else if playing {
                 current_accent_color()
             } else {
-                color_subdued()
+                ink2()
             };
             iv.title.setTextColor(Some(&color));
         }
@@ -538,7 +538,7 @@ impl HomeView {
                 HomeShelf::Ranked { .. } => ItemShape::Ranked,
                 HomeShelf::Picks { .. } => ItemShape::Pick,
             };
-            let title = make_label(self.mtm, shelf.title(), &font_semibold(15.0), &color_text());
+            let title = make_label(self.mtm, shelf.title(), &font_semibold(15.0), &ink());
             title.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("home.shelf.{index}"))));
             let toggle = ActionButton::new(self.mtm, ButtonStyle::Text);
             toggle.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(

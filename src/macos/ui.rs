@@ -57,7 +57,7 @@ use queue_column::{QUEUE_COL_W, QueueColumn};
 use room::RoomPanel;
 use sheets::{AddToPlaylistPopover, LocalModalState, MainPanelModalHost, RemoveConfirmState};
 use suggestions::SuggestionsOverlay;
-use theme::{SurfaceView, color_base, color_divider};
+use theme::{SurfaceView, canvas, hairline};
 use topbar::{SearchHandlers, TOOLBAR_H, TopBar};
 
 const DEFAULT_WIN_W: f64 = 1180.0;
@@ -418,7 +418,7 @@ define_class!(
 
         #[unsafe(method(drawDividerInRect:))]
         fn draw_divider(&self, rect: NSRect) {
-            color_divider().setFill();
+            hairline().setFill();
             NSBezierPath::fillRect(rect);
         }
 
@@ -938,12 +938,12 @@ impl Ui {
         window.setMinSize(NSSize::new(MIN_WIN_W, MIN_WIN_H));
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-        window.setBackgroundColor(Some(&color_base()));
+        window.setBackgroundColor(Some(&canvas()));
         unsafe { window.setReleasedWhenClosed(false) };
         window.setFrameAutosaveName(ns_string!("yt-rust.mainWindow"));
 
         let root_view = SurfaceView::new(mtm);
-        root_view.set_background(Some(color_base()));
+        root_view.set_background(Some(canvas()));
         root_view.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,

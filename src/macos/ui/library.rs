@@ -26,10 +26,10 @@ use crate::app::{AccountState, App, Message, NewPlaylistSource, PlaylistSummary,
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::theme::{
-    ActionButton, FocusRing, ButtonStyle, SurfaceView, canvas, color_row_hover, color_row_selected,
-    color_subdued, color_text, font_medium, font_regular, increase_contrast, inset_rect,
-    install_tracking_area, is_pointer_in_view, make_label, make_spinner, make_wrapping_label,
-    set_tinted_symbol, symbol_with_color, table_shows_focus_ring,
+    ActionButton, FocusRing, ButtonStyle, SurfaceView, canvas, hover, selection, ink2, ink,
+    font_medium, font_regular, increase_contrast, inset_rect, install_tracking_area,
+    is_pointer_in_view, make_label, make_spinner, make_wrapping_label, set_tinted_symbol,
+    symbol_with_color, table_shows_focus_ring,
 };
 
 pub struct AccountMenuTargetIvars {
@@ -173,13 +173,13 @@ define_class!(
             let active = self.ivars().active.get();
             if hovered {
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0);
-                color_row_hover().setFill();
+                hover().setFill();
                 path.fill();
             }
             let fg = if active || hovered {
-                color_text()
+                ink()
             } else {
-                color_subdued()
+                ink2()
             };
             let rail = self.ivars().rail.get();
             let sym = self.ivars().symbol_name.borrow();
@@ -212,7 +212,7 @@ define_class!(
                         "exclamationmark.triangle.fill",
                         9.0,
                         unsafe { NSFontWeightRegular },
-                        &color_text(),
+                        &ink(),
                     )
                 {
                     let bsz = badge.size();
@@ -382,13 +382,13 @@ define_class!(
                 .as_ref()
                 .is_some_and(|tv| row >= 0 && tv.ivars().highlight.owns_selection(row));
             if !skip_fill {
-                color_row_selected().setFill();
+                selection().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
                 && table_shows_focus_ring(tv)
             {
-                color_text().setStroke();
+                ink().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     inset_rect(bounds, 1.0, 1.0),
                     5.0,
@@ -447,8 +447,8 @@ define_class!(
 impl LibraryCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 3.0);
-        let title = make_label(mtm, "", &font_regular(13.0), &color_subdued());
-        let subtitle = make_label(mtm, "", &font_regular(12.0), &color_subdued());
+        let title = make_label(mtm, "", &font_regular(13.0), &ink2());
+        let subtitle = make_label(mtm, "", &font_regular(12.0), &ink2());
         subtitle.setHidden(true);
         let lock_icon = NSImageView::new(mtm);
         set_tinted_symbol(
@@ -456,7 +456,7 @@ impl LibraryCellView {
             "lock.fill",
             11.0,
             unsafe { NSFontWeightRegular },
-            &color_subdued(),
+            &ink2(),
         );
         lock_icon.setAccessibilityElement(false);
         lock_icon.setHidden(true);
@@ -501,17 +501,17 @@ impl LibraryCellView {
             .setStringValue(&NSString::from_str(&row.summary.title));
         if row.selected {
             self.ivars().title.setFont(Some(&font_medium(13.0)));
-            self.ivars().title.setTextColor(Some(&color_text()));
+            self.ivars().title.setTextColor(Some(&ink()));
         } else {
             self.ivars().title.setFont(Some(&font_regular(13.0)));
-            self.ivars().title.setTextColor(Some(&color_subdued()));
+            self.ivars().title.setTextColor(Some(&ink2()));
         }
         set_tinted_symbol(
             &self.ivars().lock_icon,
             "lock.fill",
             11.0,
             unsafe { NSFontWeightRegular },
-            &color_subdued(),
+            &ink2(),
         );
 
         let ax_id = format!("library.playlist.{}", row.summary.id.0);
@@ -930,7 +930,7 @@ impl LibraryPanel {
             home_btn.set_on_click(move || send_home(Message::SelectSidebar(SidebarSelection::Home)));
         }
 
-        let title_label = make_label(mtm, "Playlists", &font_regular(11.0), &color_subdued());
+        let title_label = make_label(mtm, "Playlists", &font_regular(11.0), &ink2());
 
         let new_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         new_btn.set_symbol("plus", 14.0, "New playlist");
@@ -1004,7 +1004,7 @@ impl LibraryPanel {
             mtm,
             "Connect Google to see your YouTube playlists here.",
             &font_regular(13.0),
-            &color_subdued(),
+            &ink2(),
             NSTextAlignment::Left,
         );
 
@@ -1039,10 +1039,10 @@ impl LibraryPanel {
         let mut skeleton_tiles = Vec::new();
         for _ in 0..3 {
             let tile = SurfaceView::new(mtm);
-            tile.set_background(Some(color_row_selected()));
+            tile.set_background(Some(selection()));
             tile.set_corner_radius(3.0);
             let line1 = SurfaceView::new(mtm);
-            line1.set_background(Some(color_row_selected()));
+            line1.set_background(Some(selection()));
             line1.set_corner_radius(3.0);
             skeleton_container.addSubview(&tile);
             skeleton_container.addSubview(&line1);
@@ -1282,8 +1282,8 @@ impl LibraryPanel {
             NSView::setNeedsDisplay(&self.toggle_btn, true);
             self.table_view.ivars().highlight.update_appearance(&self.table_view);
             for (tile, l1) in &self.skeleton_tiles {
-                tile.set_background(Some(color_row_selected()));
-                l1.set_background(Some(color_row_selected()));
+                tile.set_background(Some(selection()));
+                l1.set_background(Some(selection()));
             }
         }
 
@@ -1564,7 +1564,7 @@ impl LibraryPanel {
         self.card_view.setHidden(self.rail_mode.get());
         self.card_body.setHidden(false);
         self.card_body.setStringValue(&NSString::from_str(body));
-        self.card_body.setTextColor(Some(&color_subdued()));
+        self.card_body.setTextColor(Some(&ink2()));
         if let Some((btn_label, style, kind)) = action {
             self.card_btn_is_text.set(style == ButtonStyle::Text);
             self.card_button.setHidden(false);

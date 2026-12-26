@@ -27,9 +27,8 @@ use crate::model::{PlaylistId, PlaylistItemId, Song};
 use super::accent::is_view_dark;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_control_bg,
-    color_dialog_bg, color_divider, color_popover_bg, color_row_selected, color_subdued,
-    color_text, font_regular, font_semibold, hex_color, inset_rect, make_label,
+    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, hover, raised, hairline,
+    selection, ink2, ink, font_regular, font_semibold, hex_color, inset_rect, make_label,
     make_wrapping_label, rgba, set_tinted_symbol,
 };
 
@@ -144,7 +143,7 @@ fn picker_playlists(items: &[PickerItem]) -> Vec<PlaylistSummary> {
 }
 
 fn set_field_focus(surface: &SurfaceView, focused: bool) {
-    surface.set_border(focused.then(color_subdued), 1.0);
+    surface.set_border(focused.then(ink2), 1.0);
 }
 
 fn current_focus_view(win: &NSWindow) -> Option<Retained<NSView>> {
@@ -334,7 +333,7 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            color_dialog_bg().setFill();
+            raised().setFill();
             NSBezierPath::bezierPathWithRect(self.bounds()).fill();
         }
 
@@ -529,20 +528,20 @@ impl MainPanelModalHost {
         scrim.setHidden(true);
 
         let dialog = SurfaceView::new(mtm);
-        dialog.set_background(Some(color_dialog_bg()));
+        dialog.set_background(Some(raised()));
         dialog.set_corner_radius(DIALOG_RADIUS);
-        dialog.set_border(Some(color_divider()), 1.0);
+        dialog.set_border(Some(hairline()), 1.0);
 
         let title_label = make_wrapping_label(
             mtm,
             "New playlist",
             &font_semibold(15.0),
-            &color_text(),
+            &ink(),
             NSTextAlignment::Left,
         );
 
         let name_box = SurfaceView::new(mtm);
-        name_box.set_background(Some(color_control_bg()));
+        name_box.set_background(Some(hover()));
         name_box.set_corner_radius(6.0);
 
         let name_field = SheetTextField::new(mtm);
@@ -551,7 +550,7 @@ impl MainPanelModalHost {
         name_field.setDrawsBackground(false);
         name_field.setFocusRingType(NSFocusRingType::None);
         name_field.setFont(Some(&font_regular(13.0)));
-        name_field.setTextColor(Some(&color_text()));
+        name_field.setTextColor(Some(&ink()));
         name_field.setPlaceholderString(Some(ns_string!("Name")));
         name_field.setAccessibilityIdentifier(Some(ns_string!("sheet.newPlaylist.name")));
         name_field.setAccessibilityLabel(Some(ns_string!("Playlist name")));
@@ -588,7 +587,7 @@ impl MainPanelModalHost {
             mtm,
             "Private. Only you can see it.",
             &font_regular(13.0),
-            &color_subdued(),
+            &ink2(),
             NSTextAlignment::Left,
         );
 
@@ -596,7 +595,7 @@ impl MainPanelModalHost {
             mtm,
             "",
             &font_regular(13.0),
-            &color_subdued(),
+            &ink2(),
             NSTextAlignment::Left,
         );
         body_label.setHidden(true);
@@ -609,14 +608,14 @@ impl MainPanelModalHost {
             "exclamationmark.triangle",
             13.0,
             unsafe { NSFontWeightRegular },
-            &color_text(),
+            &ink(),
         );
         error_icon.setAccessibilityElement(false);
         let error_label = make_wrapping_label(
             mtm,
             "",
             &font_regular(13.0),
-            &color_text(),
+            &ink(),
             NSTextAlignment::Left,
         );
         error_row.addSubview(&error_icon);
@@ -896,19 +895,19 @@ impl MainPanelModalHost {
 
     pub fn refresh_appearance(&self) {
         self.scrim.setNeedsDisplay(true);
-        self.dialog.set_background(Some(color_dialog_bg()));
-        self.dialog.set_border(Some(color_divider()), 1.0);
-        self.name_box.set_background(Some(color_control_bg()));
-        self.title_label.setTextColor(Some(&color_text()));
-        self.privacy_label.setTextColor(Some(&color_subdued()));
-        self.body_label.setTextColor(Some(&color_subdued()));
-        self.error_label.setTextColor(Some(&color_text()));
+        self.dialog.set_background(Some(raised()));
+        self.dialog.set_border(Some(hairline()), 1.0);
+        self.name_box.set_background(Some(hover()));
+        self.title_label.setTextColor(Some(&ink()));
+        self.privacy_label.setTextColor(Some(&ink2()));
+        self.body_label.setTextColor(Some(&ink2()));
+        self.error_label.setTextColor(Some(&ink()));
         set_tinted_symbol(
             &self.error_icon,
             "exclamationmark.triangle",
             13.0,
             unsafe { NSFontWeightRegular },
-            &color_text(),
+            &ink(),
         );
         NSView::setNeedsDisplay(&self.cancel_btn, true);
         NSView::setNeedsDisplay(&self.primary_btn, true);
@@ -1028,7 +1027,7 @@ impl MainPanelModalHost {
             mtm,
             &title_text,
             &font_semibold(15.0),
-            &color_text(),
+            &ink(),
             NSTextAlignment::Left,
         );
         let tsz = title_lbl.sizeThatFits(NSSize::new(inner_w, 120.0));
@@ -1037,7 +1036,7 @@ impl MainPanelModalHost {
             mtm,
             "This changes the playlist on YouTube.",
             &font_regular(13.0),
-            &color_subdued(),
+            &ink2(),
             NSTextAlignment::Left,
         );
         let bsz = body_lbl.sizeThatFits(NSSize::new(inner_w, 80.0));
@@ -1099,7 +1098,7 @@ impl MainPanelModalHost {
             )
         };
         unsafe { sheet_win.setReleasedWhenClosed(false) };
-        sheet_win.setBackgroundColor(Some(&color_dialog_bg()));
+        sheet_win.setBackgroundColor(Some(&raised()));
         sheet_win.setContentView(Some(&content));
         sheet_win.setInitialFirstResponder(Some(&cancel_btn));
 
@@ -1166,7 +1165,7 @@ impl PickerCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 3.0);
         art.setFrame(NSRect::new(NSPoint::new(8.0, 7.0), NSSize::new(20.0, 20.0)));
-        let title = make_label(mtm, "", &font_regular(13.0), &color_text());
+        let title = make_label(mtm, "", &font_regular(13.0), &ink());
         title.setFrame(NSRect::new(NSPoint::new(38.0, 9.0), NSSize::new(158.0, 16.0)));
         let this = Self::alloc(mtm).set_ivars(PickerCellIvars {
             art: art.clone(),
@@ -1190,7 +1189,7 @@ define_class!(
         #[unsafe(method(drawSelectionInRect:))]
         fn draw_selection_in_rect(&self, _dirty_rect: NSRect) {
             let bounds = inset_rect(self.bounds(), 0.0, 0.0);
-            color_row_selected().setFill();
+            selection().setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 5.0, 5.0).fill();
         }
     }
@@ -1442,7 +1441,7 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            color_popover_bg().setFill();
+            raised().setFill();
             NSBezierPath::bezierPathWithRect(self.bounds()).fill();
         }
 
@@ -1699,7 +1698,7 @@ impl AddToPlaylistPopover {
                 "No playlists match."
             },
             &font_regular(12.5),
-            &color_subdued(),
+            &ink2(),
             NSTextAlignment::Left,
         );
         let empty_h = empty_label
@@ -1714,7 +1713,7 @@ impl AddToPlaylistPopover {
         empty_label.setHidden(!writable_playlists.is_empty());
 
         let sep = SurfaceView::new(mtm);
-        sep.set_background(Some(color_divider()));
+        sep.set_background(Some(hairline()));
         sep.setFrame(NSRect::new(
             NSPoint::new(PICKER_PADDING + 8.0, sep_y),
             NSSize::new(inner_w - 16.0, 1.0),
@@ -1736,11 +1735,11 @@ impl AddToPlaylistPopover {
             "plus",
             13.0,
             unsafe { NSFontWeightRegular },
-            &color_subdued(),
+            &ink2(),
         );
         plus_icon.setAccessibilityElement(false);
         plus_icon.setFrame(NSRect::new(NSPoint::new(10.0, 9.0), NSSize::new(16.0, 16.0)));
-        let new_label = make_label(mtm, NEW_PLAYLIST_ITEM_TITLE, &font_regular(13.0), &color_text());
+        let new_label = make_label(mtm, NEW_PLAYLIST_ITEM_TITLE, &font_regular(13.0), &ink());
         new_label.setAccessibilityElement(false);
         new_label.setFrame(NSRect::new(
             NSPoint::new(38.0, 9.0),
@@ -1752,7 +1751,7 @@ impl AddToPlaylistPopover {
 
         let filter_views = if show_filter {
             let search_box = SurfaceView::new(mtm);
-            search_box.set_background(Some(color_control_bg()));
+            search_box.set_background(Some(hover()));
             search_box.set_corner_radius(6.0);
             search_box.setFrame(NSRect::new(
                 NSPoint::new(PICKER_PADDING, PICKER_PADDING),
@@ -1765,7 +1764,7 @@ impl AddToPlaylistPopover {
             filter_field.setDrawsBackground(false);
             filter_field.setFocusRingType(NSFocusRingType::None);
             filter_field.setFont(Some(&font_regular(13.0)));
-            filter_field.setTextColor(Some(&color_text()));
+            filter_field.setTextColor(Some(&ink()));
             filter_field.setPlaceholderString(Some(ns_string!("Find a playlist")));
             filter_field.setAccessibilityIdentifier(Some(ns_string!("popover.addToPlaylist.search")));
             filter_field.setAccessibilityLabel(Some(ns_string!("Find a playlist")));
@@ -1795,7 +1794,7 @@ impl AddToPlaylistPopover {
             } else {
                 "Add to playlist".to_string()
             };
-            let title = make_label(mtm, &caption_text, &font_regular(11.0), &color_subdued());
+            let title = make_label(mtm, &caption_text, &font_regular(11.0), &ink2());
             title.setFrame(NSRect::new(
                 NSPoint::new(PICKER_PADDING + 8.0, PICKER_PADDING + 8.0),
                 NSSize::new(inner_w - 16.0, 14.0),

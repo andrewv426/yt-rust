@@ -23,9 +23,9 @@ use crate::app::{App, CatalogContent, Message, PlaylistContentState, PlaylistIte
 use crate::model::CatalogKind;
 
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_row_hover,
-    color_subdued, color_text, font_regular, font_semibold, increase_contrast, inset_rect,
-    install_tracking_area, is_pointer_in_view, make_label, reduce_motion, set_tinted_symbol,
+    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, hover, ink2, ink,
+    font_regular, font_semibold, increase_contrast, inset_rect, install_tracking_area,
+    is_pointer_in_view, make_label, reduce_motion, set_tinted_symbol,
 };
 
 pub const TOOLBAR_H: f64 = 48.0;
@@ -110,13 +110,13 @@ define_class!(
             let hovered = self.ivars().hovered.get();
             if focused || hovered {
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 7.0, 7.0);
-                color_row_hover().setFill();
+                hover().setFill();
                 path.fill();
             }
             if focused {
                 let inset = inset_rect(bounds, 0.75, 0.75);
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 6.25, 6.25);
-                color_text().setStroke();
+                ink().setStroke();
                 ring.setLineWidth(1.5);
                 ring.stroke();
             }
@@ -252,8 +252,8 @@ impl GlobalSearchField {
         field.setFocusRingType(NSFocusRingType::None);
         let font = font_regular(13.0);
         field.setFont(Some(&font));
-        field.setTextColor(Some(&color_text()));
-        let placeholder_color = color_subdued();
+        field.setTextColor(Some(&ink()));
+        let placeholder_color = ink2();
         let placeholder_attrs = unsafe {
             let keys: [&NSAttributedStringKey; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
             let vals: [&objc2::runtime::AnyObject; 2] = [
@@ -400,7 +400,7 @@ impl SearchFieldDelegate {
 }
 
 fn search_placeholder(font: &objc2_app_kit::NSFont) -> Retained<NSAttributedString> {
-    let placeholder_color = color_subdued();
+    let placeholder_color = ink2();
     let placeholder_attrs = unsafe {
         let keys: [&NSAttributedStringKey; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
         let vals: [&objc2::runtime::AnyObject; 2] = [
@@ -419,7 +419,7 @@ fn search_placeholder(font: &objc2_app_kit::NSFont) -> Retained<NSAttributedStri
 }
 
 fn set_search_icon_focused(icon: &NSImageView, focused: bool) {
-    let color = if focused { color_text() } else { color_subdued() };
+    let color = if focused { ink() } else { ink2() };
     set_tinted_symbol(
         icon,
         "magnifyingglass",
@@ -571,7 +571,7 @@ impl TopBar {
             });
         }
 
-        let title_label = make_label(mtm, "", &font_semibold(13.0), &color_text());
+        let title_label = make_label(mtm, "", &font_semibold(13.0), &ink());
         title_label.setMaximumNumberOfLines(1);
         title_label.setUsesSingleLineMode(true);
         title_label.setAccessibilityIdentifier(Some(ns_string!("toolbar.title")));
@@ -778,7 +778,7 @@ impl TopBar {
             set_search_icon_focused(&self.search_icon, self.is_search_focused());
             self.search_field
                 .setPlaceholderAttributedString(Some(&search_placeholder(&font_regular(13.0))));
-            self.title_label.setTextColor(Some(&color_text()));
+            self.title_label.setTextColor(Some(&ink()));
             NSView::setNeedsDisplay(&self.back_btn, true);
             NSView::setNeedsDisplay(&self.play_btn, true);
         }
@@ -802,7 +802,7 @@ impl TopBar {
                 || *self.cond_title.borrow() != title;
             *self.cond_title.borrow_mut() = title.clone();
             self.title_label.setStringValue(&NSString::from_str(&title));
-            self.title_label.setTextColor(Some(&color_text()));
+            self.title_label.setTextColor(Some(&ink()));
             self.play_btn.set_symbol("play.fill", 12.0, label);
             self.play_btn.setEnabled(can_play);
             changed
@@ -818,7 +818,7 @@ impl TopBar {
                 || *self.cond_title.borrow() != title;
             *self.cond_title.borrow_mut() = title.clone();
             self.title_label.setStringValue(&NSString::from_str(&title));
-            self.title_label.setTextColor(Some(&color_text()));
+            self.title_label.setTextColor(Some(&ink()));
             self.play_btn.set_symbol("play.fill", 12.0, "Play playlist");
             self.play_btn.setEnabled(can_play);
             changed

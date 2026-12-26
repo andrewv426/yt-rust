@@ -38,12 +38,11 @@ use super::home::HomeView;
 use super::motion::add_content_enter;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
-    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, color_divider,
-    color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
-    font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
-    format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
-    make_label, make_spinner, make_wrapping_label, reduce_motion, set_tinted_symbol,
-    table_shows_focus_ring, 
+    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, hairline, hover, selection,
+    ink2, canvas, ink, font_medium, font_mono_digits, font_regular, font_semibold,
+    format_accessible_duration, format_duration, increase_contrast, inset_rect,
+    install_tracking_area, is_pointer_in_view, make_label, make_spinner, make_wrapping_label,
+    reduce_motion, set_tinted_symbol, table_shows_focus_ring,
 };
 
 mod rows;
@@ -203,7 +202,7 @@ define_class!(
             }
             let bounds = self.bounds();
             let hovered = self.ivars().hovered.get() && self.isEnabled();
-            let fg = if hovered { color_text() } else { color_subdued() };
+            let fg = if hovered { ink() } else { ink2() };
             let font = font_regular(13.0);
             let attrs = link_text_attrs(&font, &fg);
             let measured: NSSize = unsafe { msg_send![&*ns_text, sizeWithAttributes: &*attrs] };
@@ -256,7 +255,7 @@ impl LinkButton {
 
     fn fitting_width(&self) -> f64 {
         let text = self.title();
-        let attrs = link_text_attrs(&font_regular(13.0), &color_text());
+        let attrs = link_text_attrs(&font_regular(13.0), &ink());
         let measured: NSSize = unsafe { msg_send![&*text, sizeWithAttributes: &*attrs] };
         measured.width.ceil()
     }
@@ -383,7 +382,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             if self.ivars().hovered.get() && self.isEnabled() {
-                color_row_hover().setFill();
+                hover().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0)
                     .fill();
             }
@@ -410,8 +409,8 @@ define_class!(
 impl SearchMatchView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 3.0);
-        let title_label = make_label(mtm, "", &font_medium(13.0), &color_text());
-        let subtitle_label = make_label(mtm, "", &font_regular(12.0), &color_subdued());
+        let title_label = make_label(mtm, "", &font_medium(13.0), &ink());
+        let subtitle_label = make_label(mtm, "", &font_regular(12.0), &ink2());
         title_label.setAccessibilityElement(false);
         subtitle_label.setAccessibilityElement(false);
         let this = Self::alloc(mtm).set_ivars(SearchMatchViewIvars {
@@ -450,10 +449,10 @@ impl SearchMatchView {
         };
         art_cache.bind_art_sized(&iv.art, target.thumbnail_url.as_deref(), 120, fallback);
         iv.title_label.setStringValue(&NSString::from_str(&target.title));
-        iv.title_label.setTextColor(Some(&color_text()));
+        iv.title_label.setTextColor(Some(&ink()));
         iv.subtitle_label
             .setStringValue(&NSString::from_str(target.kind.label()));
-        iv.subtitle_label.setTextColor(Some(&color_subdued()));
+        iv.subtitle_label.setTextColor(Some(&ink2()));
         self.setTitle(&NSString::from_str(&target.title));
         let ax = format!(
             "Go to {} {}",
@@ -493,7 +492,7 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            color_surface().setFill();
+            canvas().setFill();
             NSBezierPath::bezierPathWithRect(self.bounds()).fill();
         }
 
@@ -561,13 +560,13 @@ define_class!(
                 .as_ref()
                 .is_some_and(|tv| row >= 0 && tv.ivars().highlight.owns_selection(row));
             if !skip_fill {
-                color_row_selected().setFill();
+                selection().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
                 && table_shows_focus_ring(tv)
             {
-                color_text().setStroke();
+                ink().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     inset_rect(bounds, 1.0, 1.0),
                     5.0,
@@ -677,7 +676,7 @@ define_class!(
 
 impl IndexCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let num_label = make_label(mtm, "", &font_mono_digits(12.0), &color_subdued());
+        let num_label = make_label(mtm, "", &font_mono_digits(12.0), &ink2());
         num_label.setAlignment(NSTextAlignment::Right);
         let eq = EqualizerView::new(mtm);
         eq.setHidden(true);
@@ -775,7 +774,7 @@ define_class!(
 impl TitleCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 3.0);
-        let title = make_label(mtm, "", &font_medium(13.0), &color_text());
+        let title = make_label(mtm, "", &font_medium(13.0), &ink());
         let ivars = TitleCellIvars {
             bound_kind: RefCell::new(None),
             art: art.clone(),
@@ -829,15 +828,15 @@ impl TitleCellView {
 
     fn set_selected(&self, _selected: bool) {
         let color = if !self.ivars().is_playable.get() {
-            color_subdued()
+            ink2()
         } else if self.ivars().is_current.get() {
             if self.ivars().is_playing.get() {
                 current_accent_color()
             } else {
-                color_subdued()
+                ink2()
             }
         } else {
-            color_text()
+            ink()
         };
         self.ivars().title.setTextColor(Some(&color));
     }
@@ -1062,7 +1061,7 @@ impl DurationCellView {
         add_btn.set_symbol("plus", 14.0, "Add to playlist");
         add_btn.setAlphaValue(0.0);
 
-        let duration_label = make_label(mtm, "—", &font_mono_digits(12.0), &color_subdued());
+        let duration_label = make_label(mtm, "—", &font_mono_digits(12.0), &ink2());
         duration_label.setAlignment(NSTextAlignment::Right);
 
         let spinner = make_spinner(mtm, NSControlSize::Small);
@@ -1291,7 +1290,7 @@ impl TrackTableDelegate {
                 cell.ivars()
                     .num_label
                     .setStringValue(&NSString::from_str(&num_str));
-                cell.ivars().num_label.setTextColor(Some(&color_subdued()));
+                cell.ivars().num_label.setTextColor(Some(&ink2()));
 
                 let playable = model.song().is_some();
                 cell.ivars().is_playable.set(playable);
@@ -1431,7 +1430,7 @@ impl TrackTableDelegate {
                         .setStringValue(&NSString::from_str(&dur_str));
                     cell.ivars()
                         .duration_label
-                        .setTextColor(Some(&color_subdued()));
+                        .setTextColor(Some(&ink2()));
                 }
                 if let Some(song) = model.song().cloned() {
                     let ax_add = format!("Add {} to playlist", song.title);
@@ -1920,7 +1919,7 @@ define_class!(
                     };
                     let start_y = HEADER_TOP_PAD + HOME_HEADER_H + HOME_HEADER_GAP;
                     let count = (((h - start_y) / HOME_ROW_H).floor() as usize).clamp(1, 10);
-                    color_row_selected().setFill();
+                    selection().setFill();
                     let cols = if two_col { 2 } else { 1 };
                     for c in 0..cols {
                         let cx = MAIN_PAD_X + (c as f64) * (col_w + HOME_COL_GAP);
@@ -1955,7 +1954,7 @@ define_class!(
                     let scroll_w = (w - scroll_x * 2.0).max(200.0);
                     let (title_w, artist_w, album_w) =
                         track_flex_column_widths(scroll_w, hide_album);
-                    color_divider().setFill();
+                    hairline().setFill();
                     NSBezierPath::fillRect(NSRect::new(
                         NSPoint::new(scroll_x, COL_HEADER_H - 1.0),
                         NSSize::new(scroll_w, 1.0),
@@ -1969,7 +1968,7 @@ define_class!(
                     let artist_max = (artist_w - TRACK_GAP).max(20.0);
                     let album_max = (album_w - TRACK_GAP).max(20.0);
                     let dur_w = 26.0;
-                    color_row_selected().setFill();
+                    selection().setFill();
                     for i in 0..count {
                         let ry = start_y + (i as f64) * TRACK_ROW_H;
                         fill_rounded(
@@ -2018,8 +2017,8 @@ define_class!(
 
 impl SkeletonView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let left_heading = make_label(mtm, "Quick picks", &font_semibold(15.0), &color_text());
-        let right_heading = make_label(mtm, "Trending", &font_semibold(15.0), &color_text());
+        let left_heading = make_label(mtm, "Quick picks", &font_semibold(15.0), &ink());
+        let right_heading = make_label(mtm, "Trending", &font_semibold(15.0), &ink());
         let this = Self::alloc(mtm).set_ivars(SkeletonViewIvars {
             kind: Cell::new(SkeletonKind::Home),
             left_heading: left_heading.clone(),
@@ -2055,13 +2054,13 @@ impl SkeletonView {
         };
         let hy = HEADER_TOP_PAD + ((HOME_HEADER_H - 19.0) * 0.5).round();
         self.ivars().left_heading.setHidden(!show_home);
-        self.ivars().left_heading.setTextColor(Some(&color_text()));
+        self.ivars().left_heading.setTextColor(Some(&ink()));
         self.ivars().left_heading.setFrame(NSRect::new(
             NSPoint::new(MAIN_PAD_X, hy),
             NSSize::new(col_w, 19.0),
         ));
         self.ivars().right_heading.setHidden(!show_home || !two_col);
-        self.ivars().right_heading.setTextColor(Some(&color_text()));
+        self.ivars().right_heading.setTextColor(Some(&ink()));
         self.ivars().right_heading.setFrame(NSRect::new(
             NSPoint::new(MAIN_PAD_X + col_w + HOME_COL_GAP, hy),
             NSSize::new(col_w, 19.0),
@@ -2178,7 +2177,7 @@ impl MainPanel {
         on_request_remove: Rc<dyn Fn(RemoveConfirmState)>,
     ) -> Self {
         let view = SurfaceView::new(mtm);
-        view.set_background(Some(color_surface()));
+        view.set_background(Some(canvas()));
         view.set_corner_radius(8.0);
 
         // Banner
@@ -2189,9 +2188,9 @@ impl MainPanel {
         banner_view.setHidden(true);
 
         let banner_top_line = SurfaceView::new(mtm);
-        banner_top_line.set_background(Some(color_divider()));
+        banner_top_line.set_background(Some(hairline()));
         let banner_bottom_line = SurfaceView::new(mtm);
-        banner_bottom_line.set_background(Some(color_divider()));
+        banner_bottom_line.set_background(Some(hairline()));
 
         let banner_icon = NSImageView::new(mtm);
         set_tinted_symbol(
@@ -2199,11 +2198,11 @@ impl MainPanel {
             "exclamationmark.triangle",
             14.0,
             unsafe { NSFontWeightRegular },
-            &color_text(),
+            &ink(),
         );
         banner_icon.setAccessibilityElement(false);
 
-        let banner_label = make_label(mtm, "", &font_regular(13.0), &color_text());
+        let banner_label = make_label(mtm, "", &font_regular(13.0), &ink());
         banner_label.setMaximumNumberOfLines(1);
         banner_label.setUsesSingleLineMode(true);
         let banner_action_btn = ActionButton::new(mtm, ButtonStyle::Text);
@@ -2237,14 +2236,14 @@ impl MainPanel {
         header_view.setAccessibilityIdentifier(Some(ns_string!("content.header")));
         header_view.setHidden(true);
 
-        let search_title_label = make_label(mtm, "Songs", &font_semibold(22.0), &color_text());
-        let search_subtitle_label = make_label(mtm, "", &font_regular(14.0), &color_subdued());
+        let search_title_label = make_label(mtm, "Songs", &font_semibold(22.0), &ink());
+        let search_subtitle_label = make_label(mtm, "", &font_regular(14.0), &ink2());
 
         let playlist_cover = ArtView::new(mtm, 4.0);
-        let playlist_kind_label = make_label(mtm, "Playlist", &font_medium(12.0), &color_subdued());
+        let playlist_kind_label = make_label(mtm, "Playlist", &font_medium(12.0), &ink2());
         playlist_kind_label.setHidden(true);
-        let playlist_title_label = make_label(mtm, "", &font_semibold(32.0), &color_text());
-        let playlist_summary_label = make_label(mtm, "", &font_regular(13.0), &color_subdued());
+        let playlist_title_label = make_label(mtm, "", &font_semibold(32.0), &ink());
+        let playlist_summary_label = make_label(mtm, "", &font_regular(13.0), &ink2());
 
         let play_playlist_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         play_playlist_btn.set_label_text("Play");
@@ -2294,15 +2293,15 @@ impl MainPanel {
         let col_header_view = ScrollHeaderView::new(mtm);
         col_header_view.setHidden(true);
 
-        let col_hdr_num = make_label(mtm, "#", &font_regular(11.0), &color_subdued());
+        let col_hdr_num = make_label(mtm, "#", &font_regular(11.0), &ink2());
         col_hdr_num.setAlignment(NSTextAlignment::Right);
-        let col_hdr_title = make_label(mtm, "Title", &font_regular(11.0), &color_subdued());
-        let col_hdr_artist = make_label(mtm, "Artist", &font_regular(11.0), &color_subdued());
-        let col_hdr_album = make_label(mtm, "Album", &font_regular(11.0), &color_subdued());
-        let col_hdr_time = make_label(mtm, "Time", &font_regular(11.0), &color_subdued());
+        let col_hdr_title = make_label(mtm, "Title", &font_regular(11.0), &ink2());
+        let col_hdr_artist = make_label(mtm, "Artist", &font_regular(11.0), &ink2());
+        let col_hdr_album = make_label(mtm, "Album", &font_regular(11.0), &ink2());
+        let col_hdr_time = make_label(mtm, "Time", &font_regular(11.0), &ink2());
         col_hdr_time.setAlignment(NSTextAlignment::Right);
         let col_hdr_divider = SurfaceView::new(mtm);
-        col_hdr_divider.set_background(Some(color_divider()));
+        col_hdr_divider.set_background(Some(hairline()));
 
         col_header_view.addSubview(&col_hdr_num);
         col_header_view.addSubview(&col_hdr_title);
@@ -2586,7 +2585,7 @@ impl MainPanel {
         footer_view.setHidden(true);
 
         let footer_label =
-            make_label(mtm, "Couldn't load more.", &font_regular(13.0), &color_subdued());
+            make_label(mtm, "Couldn't load more.", &font_regular(13.0), &ink2());
         footer_label.setMaximumNumberOfLines(1);
         footer_label.setUsesSingleLineMode(true);
         let footer_retry_btn = ActionButton::new(mtm, ButtonStyle::Text);
@@ -2609,7 +2608,7 @@ impl MainPanel {
             mtm,
             "",
             &font_semibold(15.0),
-            &color_text(),
+            &ink(),
             NSTextAlignment::Left,
         );
         state_title.setAccessibilityIdentifier(Some(ns_string!("content.state.title")));
@@ -2618,7 +2617,7 @@ impl MainPanel {
             mtm,
             "",
             &font_regular(13.0),
-            &color_subdued(),
+            &ink2(),
             NSTextAlignment::Left,
         );
 
@@ -3291,16 +3290,16 @@ impl MainPanel {
         let ax_changed = self.last_increase_contrast.get() != cur_contrast
             || self.last_reduce_motion.get() != cur_reduce_motion;
         if self.last_increase_contrast.get() != cur_contrast {
-            self.col_hdr_num.setTextColor(Some(&color_subdued()));
-            self.col_hdr_title.setTextColor(Some(&color_subdued()));
-            self.col_hdr_artist.setTextColor(Some(&color_subdued()));
-            self.col_hdr_album.setTextColor(Some(&color_subdued()));
-            self.col_hdr_time.setTextColor(Some(&color_subdued()));
-            self.col_hdr_divider.set_background(Some(color_divider()));
-            self.banner_top_line.set_background(Some(color_divider()));
-            self.banner_bottom_line.set_background(Some(color_divider()));
-            self.playlist_kind_label.setTextColor(Some(&color_subdued()));
-            self.footer_label.setTextColor(Some(&color_subdued()));
+            self.col_hdr_num.setTextColor(Some(&ink2()));
+            self.col_hdr_title.setTextColor(Some(&ink2()));
+            self.col_hdr_artist.setTextColor(Some(&ink2()));
+            self.col_hdr_album.setTextColor(Some(&ink2()));
+            self.col_hdr_time.setTextColor(Some(&ink2()));
+            self.col_hdr_divider.set_background(Some(hairline()));
+            self.banner_top_line.set_background(Some(hairline()));
+            self.banner_bottom_line.set_background(Some(hairline()));
+            self.playlist_kind_label.setTextColor(Some(&ink2()));
+            self.footer_label.setTextColor(Some(&ink2()));
             self.playlist_cover.setNeedsDisplay(true);
             self.skeleton_view.layout_headings();
             self.skeleton_view.setNeedsDisplay(true);
@@ -3337,7 +3336,7 @@ impl MainPanel {
                 } else {
                     "exclamationmark.triangle"
                 };
-                let color = if is_info { color_subdued() } else { color_text() };
+                let color = if is_info { ink2() } else { ink() };
                 set_tinted_symbol(
                     &self.banner_icon,
                     sym,
@@ -3346,12 +3345,12 @@ impl MainPanel {
                     &color,
                 );
             }
-            self.banner_top_line.set_background(Some(color_divider()));
-            self.banner_bottom_line.set_background(Some(color_divider()));
+            self.banner_top_line.set_background(Some(hairline()));
+            self.banner_bottom_line.set_background(Some(hairline()));
             *self.banner_text.borrow_mut() = b.message.clone();
             self.banner_label
                 .setStringValue(&NSString::from_str(&b.message));
-            self.banner_label.setTextColor(Some(&color_text()));
+            self.banner_label.setTextColor(Some(&ink()));
 
             if let Some(act) = &b.action {
                 self.has_banner_action.set(true);
@@ -3448,11 +3447,11 @@ impl MainPanel {
                 self.art_cache.bind_art_sized(&self.playlist_cover, thumbnail, 544, ArtFallbackKind::Playlist);
                 self.playlist_kind_label.setStringValue(&NSString::from_str(kind.label()));
                 self.playlist_title_label.setStringValue(&NSString::from_str(view.title()));
-                self.playlist_title_label.setTextColor(Some(&color_text()));
+                self.playlist_title_label.setTextColor(Some(&ink()));
                 let summary = page.map(format_catalog_facts);
                 self.playlist_summary_label
                     .setStringValue(&NSString::from_str(summary.as_deref().unwrap_or("")));
-                self.playlist_summary_label.setTextColor(Some(&color_subdued()));
+                self.playlist_summary_label.setTextColor(Some(&ink2()));
                 let (play_label, shuffle_label) = match kind {
                     CatalogKind::Artist => ("Play artist", "Shuffle artist"),
                     CatalogKind::Album => ("Play album", "Shuffle album"),
@@ -3715,13 +3714,13 @@ impl MainPanel {
                 );
                 self.playlist_title_label
                     .setStringValue(&NSString::from_str(&title));
-                self.playlist_title_label.setTextColor(Some(&color_text()));
+                self.playlist_title_label.setTextColor(Some(&ink()));
                 let facts = summary
                     .map(|s| format_playlist_facts(s, app.playlist_content()))
                     .or(fallback_sub);
                 self.playlist_summary_label
                     .setStringValue(&NSString::from_str(facts.as_deref().unwrap_or("")));
-                self.playlist_summary_label.setTextColor(Some(&color_subdued()));
+                self.playlist_summary_label.setTextColor(Some(&ink2()));
 
                 match app.playlist_content() {
                     None | Some(PlaylistContentState::Loading) => {
@@ -4143,10 +4142,10 @@ impl MainPanel {
     ) {
         self.state_view.setHidden(false);
         self.state_title.setStringValue(&NSString::from_str(title));
-        self.state_title.setTextColor(Some(&color_text()));
+        self.state_title.setTextColor(Some(&ink()));
         self.state_subtitle
             .setStringValue(&NSString::from_str(subtitle));
-        self.state_subtitle.setTextColor(Some(&color_subdued()));
+        self.state_subtitle.setTextColor(Some(&ink2()));
 
         if let Some((btn_label, style, cb)) = action {
             self.state_action_is_text.set(style == ButtonStyle::Text);
@@ -4183,7 +4182,7 @@ impl MainPanel {
                 self.footer_failed.set(false);
                 self.footer_view.setHidden(false);
                 self.footer_label.setStringValue(ns_string!("Loading more..."));
-                self.footer_label.setTextColor(Some(&color_subdued()));
+                self.footer_label.setTextColor(Some(&ink2()));
                 self.footer_retry_btn.setHidden(true);
                 cont_hook.borrow_mut().eligible_is_search = None;
             }
@@ -4192,7 +4191,7 @@ impl MainPanel {
                 self.show_footer.set(true);
                 self.footer_view.setHidden(false);
                 self.footer_label.setStringValue(ns_string!("Couldn't load more."));
-                self.footer_label.setTextColor(Some(&color_subdued()));
+                self.footer_label.setTextColor(Some(&ink2()));
                 self.footer_retry_btn.setHidden(false);
                 let send = self.send.clone();
                 self.footer_retry_btn.set_on_click(move || {

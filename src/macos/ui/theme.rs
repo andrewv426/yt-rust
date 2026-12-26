@@ -230,116 +230,8 @@ pub fn tint(alpha: f64) -> Retained<NSColor> {
     dynamic_token(Token::pair((INK_DARK, alpha), (INK_LIGHT, alpha)))
 }
 
-pub fn color_base() -> Retained<NSColor> {
-    canvas()
-}
-
-pub fn color_surface() -> Retained<NSColor> {
-    canvas()
-}
-
-pub fn color_elevated() -> Retained<NSColor> {
-    raised()
-}
-
-pub fn color_highlight() -> Retained<NSColor> {
-    hover()
-}
-
-pub fn color_dialog_bg() -> Retained<NSColor> {
-    raised()
-}
-
-pub fn color_popover_bg() -> Retained<NSColor> {
-    raised()
-}
-
-pub fn color_tile_bg() -> Retained<NSColor> {
-    hover()
-}
-
-pub fn color_control_bg() -> Retained<NSColor> {
-    hover()
-}
-
-pub fn color_row_hover() -> Retained<NSColor> {
-    hover()
-}
-
-pub fn color_row_selected() -> Retained<NSColor> {
-    selection()
-}
-
-pub fn color_text() -> Retained<NSColor> {
-    ink()
-}
-
-pub fn color_subdued() -> Retained<NSColor> {
-    ink2()
-}
-
-pub fn color_subdued_selected() -> Retained<NSColor> {
-    ink2()
-}
-
-pub fn color_muted() -> Retained<NSColor> {
-    ink3()
-}
-
-pub fn color_divider() -> Retained<NSColor> {
-    hairline()
-}
-
-pub fn color_accent() -> Retained<NSColor> {
-    ink()
-}
-
-pub fn color_accent_fill() -> Retained<NSColor> {
-    ink()
-}
-
-pub fn color_accent_fill_hover() -> Retained<NSColor> {
-    ink()
-}
-
-pub fn color_accent_fill_disabled() -> Retained<NSColor> {
-    ink()
-}
-
-pub fn color_on_accent() -> Retained<NSColor> {
-    canvas()
-}
-
-pub fn color_pill() -> Retained<NSColor> {
-    ink()
-}
-
-pub fn color_pill_hover() -> Retained<NSColor> {
+pub fn pill_hover() -> Retained<NSColor> {
     tint(0.88)
-}
-
-pub fn color_on_pill() -> Retained<NSColor> {
-    canvas()
-}
-
-pub fn color_track() -> Retained<NSColor> {
-    hairline()
-}
-
-pub fn color_track_disabled() -> Retained<NSColor> {
-    hover()
-}
-
-pub fn color_inline_error_bg() -> Retained<NSColor> {
-    hover()
-}
-
-pub fn color_inline_error_border() -> Retained<NSColor> {
-    hairline()
-}
-
-pub fn color_inline_error_text() -> Retained<NSColor> {
-    ink()
 }
 
 pub fn channel_avatar_color(seed: &str) -> Retained<NSColor> {
@@ -843,7 +735,7 @@ define_class!(
                 }
             }
             if self.ivars().focus_ring.get() {
-                color_text().setStroke();
+                ink().setStroke();
                 let inset = inset_rect(bounds, 1.0, 1.0);
                 let r = (radius - 1.0).max(0.0);
                 let fpath = if r > 0.0 {
@@ -1079,7 +971,7 @@ define_class!(
                     } else if pressed {
                         tint(0.78)
                     } else if hovered {
-                        color_pill_hover()
+                        pill_hover()
                     } else {
                         ink()
                     };
@@ -1331,7 +1223,7 @@ impl ActionButton {
     /// width of the title text plus the 4 pt inset on each side
     pub fn fitting_width(&self) -> f64 {
         let text = self.title();
-        let attrs = make_text_attrs(&title_font(self.ivars().style.get()), &color_text());
+        let attrs = make_text_attrs(&title_font(self.ivars().style.get()), &ink());
         let measured: NSSize = unsafe { msg_send![&*text, sizeWithAttributes: &*attrs] };
         measured.width.ceil() + 8.0
     }
@@ -1501,7 +1393,7 @@ impl ActionButton {
 
 const MORPH_BOX: f64 = 20.0;
 
-// matching 4-point subpaths from redesign/components.html so Core Animation can morph smoothly
+// both symbols use two 4-point subpaths so Core Animation can morph between them
 fn play_pause_path(playing: bool) -> Retained<NSBezierPath> {
     let (a, b) = if playing {
         (
@@ -1864,34 +1756,15 @@ mod tests {
             let hv = resolve_srgb(&hover(), look);
             let s = resolve_srgb(&selection(), look);
 
-            assert_eq!(resolve_srgb(&color_base(), look), c);
-            assert_eq!(resolve_srgb(&color_surface(), look), c);
-            assert_eq!(resolve_srgb(&color_elevated(), look), r);
-            assert_eq!(resolve_srgb(&color_dialog_bg(), look), r);
-            assert_eq!(resolve_srgb(&color_popover_bg(), look), r);
-            assert_eq!(resolve_srgb(&color_highlight(), look), hv);
-            assert_eq!(resolve_srgb(&color_tile_bg(), look), hv);
-            assert_eq!(resolve_srgb(&color_control_bg(), look), hv);
-            assert_eq!(resolve_srgb(&color_row_hover(), look), hv);
-            assert_eq!(resolve_srgb(&color_row_selected(), look), s);
-            assert_eq!(resolve_srgb(&color_text(), look), i);
-            assert_eq!(resolve_srgb(&color_subdued(), look), i2);
-            assert_eq!(resolve_srgb(&color_subdued_selected(), look), i2);
-            assert_eq!(resolve_srgb(&color_muted(), look), i3);
-            assert_eq!(resolve_srgb(&color_divider(), look), h);
-            assert_eq!(resolve_srgb(&color_accent(), look), i);
-            assert_eq!(resolve_srgb(&color_accent_fill(), look), i);
-            assert_eq!(resolve_srgb(&color_accent_fill_hover(), look), i);
-            assert_eq!(resolve_srgb(&color_accent_fill_disabled(), look), i);
-            assert_eq!(resolve_srgb(&color_on_accent(), look), c);
-            assert_eq!(resolve_srgb(&color_pill(), look), i);
-            assert_eq!(resolve_srgb(&color_on_pill(), look), c);
-            assert_eq!(resolve_srgb(&color_track(), look), h);
-            assert_eq!(resolve_srgb(&color_track_disabled(), look), hv);
-            assert_eq!(resolve_srgb(&color_inline_error_bg(), look), hv);
-            assert_eq!(resolve_srgb(&color_inline_error_border(), look), h);
-            assert_eq!(resolve_srgb(&color_inline_error_text(), look), i);
-            assert_ne!(resolve_srgb(&color_on_accent(), look), resolve_srgb(&color_accent_fill(), look));
+            assert_eq!(resolve_srgb(&canvas(), look), c);
+            assert_eq!(resolve_srgb(&raised(), look), r);
+            assert_eq!(resolve_srgb(&hover(), look), hv);
+            assert_eq!(resolve_srgb(&selection(), look), s);
+            assert_eq!(resolve_srgb(&ink(), look), i);
+            assert_eq!(resolve_srgb(&ink2(), look), i2);
+            assert_eq!(resolve_srgb(&ink3(), look), i3);
+            assert_eq!(resolve_srgb(&hairline(), look), h);
+            assert_ne!(resolve_srgb(&canvas(), look), resolve_srgb(&ink(), look));
         }
     }
 

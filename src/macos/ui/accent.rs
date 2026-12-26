@@ -490,7 +490,7 @@ struct HueBin {
     b: f64,
 }
 
-// pure port of redesign/accent.py over straight srgb 32x32 rgba pixels
+// picks the cover's main hue and chroma from straight srgb 32x32 rgba pixels
 pub fn sample_accent(rgba: &[u8; SAMPLE_BYTES]) -> Option<Accent> {
     let mut bins = [HueBin::default(); HUE_BINS];
     let mut colored = 0usize;

@@ -18,7 +18,9 @@ use objc2_foundation::{
     NSURLSession,
 };
 
-use super::theme::{color_subdued, color_tile_bg, symbol_with_color};
+use super::theme::{
+    ink2, hover, symbol_with_color,
+};
 
 const MAX_CACHED_IMAGES: usize = 512;
 pub const ROW_ART_PX: u32 = 120;
@@ -364,7 +366,7 @@ impl Default for ArtViewIvars {
             image: RefCell::new(None),
             fallback: Cell::new(ArtFallbackKind::Song),
             corner_radius: Cell::new(4.0),
-            bg_color: RefCell::new(color_tile_bg()),
+            bg_color: RefCell::new(hover()),
             on_image: RefCell::new(None),
         }
     }
@@ -432,7 +434,7 @@ define_class!(
                     ArtFallbackKind::Unavailable => "exclamationmark.triangle",
                 };
                 let pt = (bounds.size.width.min(bounds.size.height) * 0.42).clamp(12.0, 44.0);
-                let fg = color_subdued();
+                let fg = ink2();
                 if let Some(sym) =
                     symbol_with_color(sym_name, pt, unsafe { NSFontWeightSemibold }, &fg)
                 {

@@ -9,7 +9,9 @@ use super::motion::{
     add_fade, add_spring_point, add_spring_rect, presented_bounds, presented_opacity,
     presented_position, reduce_motion, resolved_color, without_implicit_actions,
 };
-use super::theme::{color_row_hover, color_row_selected, inset_rect, table_hovered_row};
+use super::theme::{
+    hover, selection, inset_rect, table_hovered_row,
+};
 
 // one layer per table that glides behind rows for hover and single selection
 pub struct RowHighlight {
@@ -67,21 +69,21 @@ impl RowHighlight {
 
     pub fn update_appearance(&self, table: &NSTableView) {
         let color = if self.selection_row.get().is_some() {
-            color_row_selected()
+            selection()
         } else {
-            color_row_hover()
+            hover()
         };
         set_layer_color(&self.layer, table, &color);
     }
 
     fn sync(&self, table: &NSTableView, hovered: Option<isize>) {
         self.attach(table);
-        let selection = if hovered.is_none() {
+        let selected = if hovered.is_none() {
             single_selected_row(table)
         } else {
             None
         };
-        let target = hovered.or(selection);
+        let target = hovered.or(selected);
         let target = target.filter(|&row| row >= 0 && row < table.numberOfRows());
         let rect = target.map(|row| inset_rect(table.rectOfRow(row), self.inset_x.get(), self.inset_y.get()));
         let valid_rect = rect.filter(|r| r.size.width > 0.0 && r.size.height > 0.0);
@@ -93,12 +95,12 @@ impl RowHighlight {
             return;
         };
 
-        let is_selection = hovered.is_none() && selection == Some(row);
+        let is_selection = hovered.is_none() && selected == Some(row);
         self.selection_row.set(is_selection.then_some(row));
         let fill = if is_selection {
-            color_row_selected()
+            selection()
         } else {
-            color_row_hover()
+            hover()
         };
         set_layer_color(&self.layer, table, &fill);
 

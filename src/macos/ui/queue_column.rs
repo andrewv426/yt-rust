@@ -34,10 +34,10 @@ use super::motion::{
     HOVER_DURATION, highlight_spring, presented_position, reduce_motion, without_implicit_actions,
 };
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_row_selected,
-    font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
-    hairline, increase_contrast, ink, ink2, inset_rect, install_tracking_area, make_label, raised,
-    rgba, table_shows_focus_ring,
+    ActionButton, ButtonStyle, EqualizerView, SurfaceView, selection, font_medium,
+    font_mono_digits, font_regular, font_semibold, format_accessible_duration, hairline,
+    increase_contrast, ink, ink2, inset_rect, install_tracking_area, make_label, raised, rgba,
+    table_shows_focus_ring,
 };
 
 pub const QUEUE_COL_W: f64 = 296.0;
@@ -295,7 +295,7 @@ define_class!(
                 .as_ref()
                 .is_some_and(|tv| row >= 0 && tv.ivars().highlight.owns_selection(row));
             if !skip_fill {
-                color_row_selected().setFill();
+                selection().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
