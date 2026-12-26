@@ -22,13 +22,14 @@ use objc2_foundation::{
 
 use crate::app::{AccountState, App, Message, NewPlaylistSource, PlaylistSummary, PlaylistsLoadState, SidebarSelection};
 
+
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, canvas, color_row_hover, color_row_selected,
+    ActionButton, FocusRing, ButtonStyle, SurfaceView, canvas, color_row_hover, color_row_selected,
     color_subdued, color_text, font_medium, font_regular, increase_contrast, inset_rect,
     install_tracking_area, is_pointer_in_view, make_label, make_spinner, make_wrapping_label,
-    symbol_with_color,
+    symbol_with_color, table_shows_focus_ring, 
 };
 
 pub struct AccountMenuTargetIvars {
@@ -64,6 +65,7 @@ pub struct SidebarItemButtonIvars {
     symbol_size: Cell<f64>,
     label_text: RefCell<String>,
     hovered: Cell<bool>,
+    ring: FocusRing,
     active: Cell<bool>,
     rail: Cell<bool>,
     problem: Cell<bool>,
@@ -133,14 +135,34 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                self.bounds(),
-                6.0,
-                6.0,
-            );
-            path.fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
 
         #[unsafe(method(drawRect:))]
@@ -260,6 +282,7 @@ impl SidebarItemButton {
             symbol_size: Cell::new(symbol_size),
             label_text: RefCell::new(label.to_string()),
             hovered: Cell::new(false),
+            ring: FocusRing::new(-3.0, 6.0),
             active: Cell::new(false),
             rail: Cell::new(false),
             problem: Cell::new(false),
@@ -270,7 +293,7 @@ impl SidebarItemButton {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(32.0, 34.0))]
         };
         btn.setBordered(false);
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         let ns_label = NSString::from_str(label);
         btn.setTitle(&ns_label);
         btn.setAccessibilityLabel(Some(&ns_label));
@@ -362,7 +385,7 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
-                && table_is_focused(tv)
+                && table_shows_focus_ring(tv)
             {
                 color_text().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -387,19 +410,6 @@ impl LibraryRowView {
         v.setSelectionHighlightStyle(objc2_app_kit::NSTableViewSelectionHighlightStyle::Regular);
         v
     }
-}
-
-fn table_is_focused(table: &NSTableView) -> bool {
-    let Some(win) = table.window() else {
-        return false;
-    };
-    win.isKeyWindow()
-        && win.firstResponder().is_some_and(|fr| {
-            std::ptr::eq(
-                Retained::as_ptr(&fr) as *const (),
-                table as *const NSTableView as *const (),
-            )
-        })
 }
 
 pub struct LibraryCellIvars {

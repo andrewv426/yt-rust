@@ -7,20 +7,21 @@ use objc2::runtime::NSObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSBezierPath, NSBorderType, NSEvent,
-    NSFontWeightSemibold, NSImageView, NSMenu, NSResponder, NSScrollView, NSTextAlignment,
-    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSFocusRingType, NSFontWeightSemibold, NSImageView, NSMenu, NSResponder, NSScrollView,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use crate::app::Message;
 use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
 
+use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_row_hover,
+    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, color_row_hover,
     color_subdued, color_text, font_medium, font_mono_digits, font_regular, font_semibold,
     format_accessible_duration, format_duration, hex_color, install_tracking_area,
-    is_pointer_in_view, make_label, rgba, symbol_with_color,
+    is_pointer_in_view, make_label, rgba, symbol_with_color, 
 };
 
 const PAD_X: f64 = 24.0;
@@ -47,6 +48,7 @@ enum ItemShape {
 pub struct HomeItemIvars {
     shape: ItemShape,
     hovered: Cell<bool>,
+    ring: FocusRing,
     pressed: Cell<bool>,
     current: Cell<bool>,
     playing: Cell<bool>,
@@ -90,15 +92,34 @@ define_class!(
             }
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0)
-                .fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
         }
 
-        #[unsafe(method(focusRingMaskBounds))]
-        fn focus_ring_mask_bounds(&self) -> NSRect {
-            self.bounds()
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -189,6 +210,7 @@ impl HomeItemView {
             play_glyph.setImage(Some(&img));
         }
         let eq = EqualizerView::new(mtm);
+        eq.set_on_art(true);
         for label in [&title, &subtitle, &rank, &duration] {
             label.setAccessibilityElement(false);
         }
@@ -197,6 +219,7 @@ impl HomeItemView {
         let this = Self::alloc(mtm).set_ivars(HomeItemIvars {
             shape,
             hovered: Cell::new(false),
+            ring: FocusRing::new(-3.0, 6.0),
             pressed: Cell::new(false),
             current: Cell::new(false),
             playing: Cell::new(false),
@@ -214,6 +237,7 @@ impl HomeItemView {
             on_menu: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        view.setFocusRingType(NSFocusRingType::None);
         let iv = view.ivars();
         view.addSubview(&iv.art);
         view.addSubview(&iv.art_overlay);
@@ -278,19 +302,29 @@ impl HomeItemView {
     fn set_current(&self, current: bool, playing: bool) {
         let iv = self.ivars();
         let changed = iv.current.replace(current) != current || iv.playing.replace(playing) != playing;
-        if changed {
+        if changed || (current && playing) {
             let color = if !current {
                 color_text()
             } else if playing {
-                color_accent()
+                current_accent_color()
             } else {
                 color_subdued()
             };
             iv.title.setTextColor(Some(&color));
+        }
+        if changed {
             self.sync_ax_label();
             self.sync_visuals();
         }
         iv.eq.set_playing(current && playing);
+    }
+
+    fn sync_accent(&self) {
+        let iv = self.ivars();
+        if iv.current.get() && iv.playing.get() {
+            iv.title.setTextColor(Some(&current_accent_color()));
+        }
+        iv.eq.sync_accent();
     }
 
     fn set_hovered(&self, hovered: bool) {
@@ -460,6 +494,14 @@ impl HomeView {
         self.layout();
         if rebuilt {
             self.doc.scrollPoint(NSPoint::ZERO);
+        }
+    }
+
+    pub fn sync_accent(&self) {
+        for section in self.sections.borrow().iter() {
+            for item in &section.items {
+                item.sync_accent();
+            }
         }
     }
 

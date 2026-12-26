@@ -6,7 +6,7 @@ use objc2::runtime::NSObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationDidHideNotification,
-    NSApplicationDidUnhideNotification, NSBezierPath, NSButton, NSColor, NSControl, NSEvent,
+    NSApplicationDidUnhideNotification, NSBezierPath, NSButton, NSControl, NSEvent,
     NSEventMask, NSEventType, NSFocusRingType, NSFontWeightSemibold, NSImageView, NSResponder,
     NSSlider, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSWindow, NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
@@ -16,18 +16,20 @@ use objc2_foundation::{
     NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSSize, NSString, NSTimer, ns_string,
 };
-use objc2_quartz_core::{CABasicAnimation, CALayer, CAMediaTiming, CATransaction};
+use objc2_quartz_core::{CABasicAnimation, CALayer, CAMediaTiming};
 
 use crate::app::{App, Message, PlaybackStatus, PlayerNotice};
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::RepeatMode;
 
+use super::accent::{LitKey, RoomFill, current_accent_color, lit_key};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
-use super::room::room_color;
+use super::motion::{resolved_color, set_layer_background_color, without_implicit_actions};
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, canvas, color_accent, font_medium, font_mono_digits,
+    ActionButton, ButtonStyle, FocusRing, SurfaceView, canvas, font_medium, font_mono_digits,
     font_regular, format_time_f64, hairline, increase_contrast, ink, ink2, inset_rect,
-    install_tracking_area, is_pointer_in_view, make_label, reduce_motion, rgba, symbol_with_color,
+    install_tracking_area, is_pointer_in_view, keyboard_focus_active, make_label, reduce_motion,
+    rgba, symbol_with_color,
 };
 
 type FloatCb = RefCell<Option<Box<dyn Fn(f64)>>>;
@@ -50,11 +52,6 @@ const VOL_SLIDER_W: f64 = 84.0;
 const VOL_TRACK_PAD: f64 = 4.0;
 const VOL_TRACK_W: f64 = 72.0;
 const VOL_STEP: f64 = 0.05;
-
-// single place for the seam fill color so the cover accent task can plug into it
-fn seam_fill_color() -> Retained<NSColor> {
-    color_accent()
-}
 
 fn notice_title_text(message: &str) -> &'static str {
     if message.contains("No audio output device") {
@@ -80,13 +77,6 @@ fn clock_text(has_current: bool, pos: f64, dur: f64) -> String {
     } else {
         elapsed
     }
-}
-
-fn without_implicit_actions(f: impl FnOnce()) {
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    f();
-    CATransaction::commit();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -247,6 +237,7 @@ fn animate_layer_height(layer: &CALayer, target_h: f64, animate: bool) {
 pub struct StripViewIvars {
     seam: RefCell<Option<Weak<SeamSlider>>>,
     room_open: Cell<bool>,
+    fill: RoomFill,
     on_appearance_changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
@@ -289,19 +280,10 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.sync_fill();
             if let Some(cb) = self.ivars().on_appearance_changed.borrow().as_ref() {
                 cb();
             }
-        }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            if self.ivars().room_open.get() {
-                room_color().setFill();
-            } else {
-                canvas().setFill();
-            }
-            NSBezierPath::fillRect(self.bounds());
         }
     }
 );
@@ -316,11 +298,17 @@ impl StripView {
         if let Some(layer) = view.layer() {
             layer.setMasksToBounds(false);
         }
+        view.sync_fill();
         view
+    }
+
+    fn sync_fill(&self) {
+        self.ivars().fill.sync(self, self.ivars().room_open.get());
     }
 }
 
 pub struct StripArtworkButtonIvars {
+    ring: FocusRing,
     art: Retained<ArtView>,
     peek: Retained<SurfaceView>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
@@ -394,9 +382,34 @@ define_class!(
             }
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 3.0, 3.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
     }
 );
@@ -428,6 +441,7 @@ impl StripArtworkButton {
         peek.addSubview(&icon);
 
         let this = Self::alloc(mtm).set_ivars(StripArtworkButtonIvars {
+            ring: FocusRing::new(2.0, 3.0),
             art: art.clone(),
             peek: peek.clone(),
             tracking_area: RefCell::new(None),
@@ -438,7 +452,7 @@ impl StripArtworkButton {
         };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         btn.setAccessibilityIdentifier(Some(ns_string!("bar.artwork")));
         btn.setAccessibilityLabel(Some(ns_string!("Open listening room")));
         btn.setToolTip(Some(ns_string!("Open listening room")));
@@ -468,6 +482,7 @@ pub struct SeamSliderIvars {
     last_sweep_width: Cell<f64>,
     last_sweep_mode: Cell<SeamSweepMode>,
     last_seam_state: Cell<Option<SeamState>>,
+    last_accent_key: Cell<Option<LitKey>>,
     force_seek: Cell<bool>,
     observed_window: RefCell<Option<Weak<NSWindow>>>,
     observer: RefCell<Option<Weak<PlayerBarObserver>>>,
@@ -695,11 +710,11 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
-            if self.isEnabled() && self.ivars().focused.get() {
+            if self.isEnabled() && self.ivars().focused.get() && keyboard_focus_active() {
                 ink().setStroke();
                 let rect = inset_rect(self.bounds(), 1.0, 1.0);
                 let path = NSBezierPath::bezierPathWithRect(rect);
-                path.setLineWidth(1.0);
+                path.setLineWidth(2.0);
                 path.stroke();
             }
         }
@@ -718,7 +733,7 @@ impl SeamSlider {
         fill_layer.setAnchorPoint(NSPoint::new(0.0, 0.5));
         fill_layer.setPosition(NSPoint::new(0.0, SEAM_H * 0.5));
         fill_layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(0.0, SEAM_FILL_REST_H)));
-        fill_layer.setBackgroundColor(Some(&seam_fill_color().CGColor()));
+        fill_layer.setBackgroundColor(Some(&current_accent_color().CGColor()));
 
         let sweep_clip = CALayer::new();
         sweep_clip.setAnchorPoint(NSPoint::ZERO);
@@ -753,6 +768,7 @@ impl SeamSlider {
             last_sweep_width: Cell::new(0.0),
             last_sweep_mode: Cell::new(SeamSweepMode::Hidden),
             last_seam_state: Cell::new(None),
+            last_accent_key: Cell::new(None),
             force_seek: Cell::new(false),
             observed_window: RefCell::new(None),
             observer: RefCell::new(None),
@@ -952,18 +968,30 @@ impl SeamSlider {
         }
     }
 
+    fn sync_accent(&self) {
+        let next_key = lit_key(self);
+        let prev_key = self.ivars().last_accent_key.get();
+        if prev_key == Some(next_key) {
+            return;
+        }
+        self.ivars().last_accent_key.set(Some(next_key));
+        set_layer_background_color(
+            &self.ivars().fill_layer,
+            self,
+            &current_accent_color(),
+            prev_key.is_some(),
+        );
+    }
+
     fn refresh_colors(&self) {
+        let rail = resolved_color(self, &hairline()).CGColor();
+        let sweep = resolved_color(self, &ink2()).CGColor();
         without_implicit_actions(|| {
-            self.ivars()
-                .rail_layer
-                .setBackgroundColor(Some(&hairline().CGColor()));
-            self.ivars()
-                .fill_layer
-                .setBackgroundColor(Some(&seam_fill_color().CGColor()));
-            self.ivars()
-                .sweep_layer
-                .setBackgroundColor(Some(&ink2().CGColor()));
+            self.ivars().rail_layer.setBackgroundColor(Some(&rail));
+            self.ivars().sweep_layer.setBackgroundColor(Some(&sweep));
         });
+        self.ivars().last_accent_key.set(None);
+        self.sync_accent();
     }
 
     fn sync_layer_width(&self, width: f64) {
@@ -1278,11 +1306,11 @@ define_class!(
                 ));
             }
 
-            if self.ivars().focused.get() {
+            if self.ivars().focused.get() && keyboard_focus_active() {
                 ink().setStroke();
-                let inset = inset_rect(bounds, 1.0, 2.0);
+                let inset = inset_rect(bounds, 1.0, 1.0);
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 3.0, 3.0);
-                path.setLineWidth(1.0);
+                path.setLineWidth(2.0);
                 path.stroke();
             }
         }
@@ -1650,7 +1678,7 @@ impl PlayerBar {
         }
 
         let play_pause_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        play_pause_btn.set_symbol("play.fill", 16.5, "Play");
+        play_pause_btn.set_play_pause_morph(false, "Play");
         play_pause_btn.setAccessibilityIdentifier(Some(ns_string!("transport.playPause")));
         {
             let send = send.clone();
@@ -2181,10 +2209,8 @@ impl PlayerBar {
         let now = app.now_playing();
         let has_current = now.is_some();
         let room_open = app.player.room_open;
-        if self.room_open_flag.replace(room_open) != room_open || contrast_changed {
-            self.view.ivars().room_open.set(room_open);
-            self.view.setNeedsDisplay(true);
-        }
+        self.room_open_flag.set(room_open);
+        self.view.ivars().room_open.set(room_open);
 
         let (notice_msg, notice_vid) = match &app.player.notice {
             Some(PlayerNotice::Unplayable { video_id, message }) => {
@@ -2282,11 +2308,8 @@ impl PlayerBar {
         );
         if self.last_is_playing.get() != Some(is_playing) {
             self.last_is_playing.set(Some(is_playing));
-            if is_playing {
-                self.play_pause_btn.set_symbol("pause.fill", 16.5, "Pause");
-            } else {
-                self.play_pause_btn.set_symbol("play.fill", 16.5, "Play");
-            }
+            self.play_pause_btn
+                .set_play_pause_morph(is_playing, if is_playing { "Pause" } else { "Play" });
         }
 
         self.repeat_btn.setEnabled(has_current);
@@ -2400,8 +2423,16 @@ impl PlayerBar {
             NSView::setNeedsDisplay(&self.volume_slider, true);
         }
 
+        self.sync_accent();
         self.sync_seam(app);
         self.layout(self.view.bounds().size.width);
+    }
+
+    pub fn sync_accent(&self) {
+        self.seek_slider.sync_accent();
+        self.shuffle_btn.sync_accent();
+        self.repeat_btn.sync_accent();
+        self.view.sync_fill();
     }
 }
 

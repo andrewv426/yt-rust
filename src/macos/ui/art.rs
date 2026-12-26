@@ -21,7 +21,8 @@ use objc2_foundation::{
 use super::theme::{color_subdued, color_tile_bg, symbol_with_color};
 
 const MAX_CACHED_IMAGES: usize = 512;
-const ROW_ART_PX: u32 = 120;
+pub const ROW_ART_PX: u32 = 120;
+const HOME_ART_PX: u32 = 80;
 // mqdefault is 320x180 and views aspect-fill into squares, so 180 px is the largest square it covers
 const YTIMG_MQ_PX: u32 = 180;
 
@@ -48,10 +49,13 @@ thread_local! {
     static MAIN_ART_CACHE: RefCell<Option<Weak<RefCell<ArtCacheInner>>>> = const { RefCell::new(None) };
 }
 
+type ArtLoadedCb = Rc<dyn Fn(&str, &NSImage)>;
+
 pub struct ArtCacheInner {
     entries: HashMap<String, CacheEntry>,
     lru_order: VecDeque<String>,
     waiters: HashMap<String, Vec<objc2::rc::Weak<ArtView>>>,
+    on_loaded: RefCell<Option<ArtLoadedCb>>,
     pending_channel: Arc<SharedQueue>,
 }
 
@@ -66,6 +70,7 @@ impl ArtCache {
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
             waiters: HashMap::new(),
+            on_loaded: RefCell::new(None),
             pending_channel: Arc::new(SharedQueue {
                 completed: Mutex::new(Vec::new()),
                 drain_scheduled: AtomicBool::new(false),
@@ -75,6 +80,51 @@ impl ArtCache {
             *slot.borrow_mut() = Some(Rc::downgrade(&inner));
         });
         Self { inner }
+    }
+
+    pub fn set_on_loaded(&self, cb: impl Fn(&str, &NSImage) + 'static) {
+        *self.inner.borrow().on_loaded.borrow_mut() = Some(Rc::new(cb));
+    }
+
+    pub fn cached_small_image(&self, url: &str) -> Option<Retained<NSImage>> {
+        let clean = url.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        for key in [
+            artwork_url_for_px(clean, ROW_ART_PX),
+            artwork_url_for_px(clean, HOME_ART_PX),
+            clean.to_owned(),
+        ] {
+            if let Some(CacheEntry::Loaded(img)) = inner.entries.get(&key) {
+                return Some(img.clone());
+            }
+        }
+        None
+    }
+
+    pub fn ensure_loaded(&self, url: &str, target_px: u32) -> Option<Retained<NSImage>> {
+        let clean = url.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let key = artwork_url_for_px(clean, target_px);
+        let needs_fetch = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.entries.get(&key).cloned() {
+                Some(CacheEntry::Loaded(img)) => return Some(img),
+                Some(CacheEntry::Loading | CacheEntry::Failed) => false,
+                None => {
+                    inner.entries.insert(key.clone(), CacheEntry::Loading);
+                    true
+                }
+            }
+        };
+        if needs_fetch {
+            self.start_fetch(&key);
+        }
+        None
     }
 
     pub fn bind_art(&self, view: &ArtView, url: Option<&str>, fallback: ArtFallbackKind) {
@@ -289,6 +339,10 @@ impl ArtCacheInner {
                         view.set_image(Some(img.clone()));
                     }
                 }
+            }
+            let cb = rc.borrow().on_loaded.borrow().clone();
+            if let Some(cb) = cb {
+                cb(&url, &img);
             }
         }
     }

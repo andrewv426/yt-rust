@@ -4,6 +4,7 @@ pub mod highlight;
 pub mod home;
 pub mod library;
 pub mod main_panel;
+pub mod motion;
 pub mod player_bar;
 pub mod queue_column;
 pub mod room;
@@ -41,6 +42,7 @@ use crate::app::{
 use crate::model::{PlaylistId, Song};
 use crate::queue::RepeatMode;
 
+use accent::AccentController;
 use art::ArtCache;
 use crate::macos::now_playing_center::NowPlayingCenter;
 use library::LibraryPanel;
@@ -286,6 +288,15 @@ define_class!(
     pub struct MainWindow;
 
     impl MainWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            let changed = theme::note_window_event(event);
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            if changed {
+                theme::redraw_responder_focus_ring(self.firstResponder().as_deref());
+            }
+        }
+
         #[unsafe(method(makeFirstResponder:))]
         fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
             let ok: bool = unsafe { msg_send![super(self), makeFirstResponder: responder] };
@@ -717,6 +728,8 @@ pub struct Ui {
     local_modal: Rc<RefCell<LocalModalState>>,
     snapshot: Rc<RefCell<AppSnapshotForUi>>,
     room_return_focus: RefCell<Option<Weak<NSResponder>>>,
+    art_cache: ArtCache,
+    accent: AccentController,
     last_progress: Cell<Option<(u64, Option<f64>)>>,
     menus: MenuHandles,
 }
@@ -778,6 +791,7 @@ impl Ui {
         window.setContentView(Some(&root_view));
 
         let art_cache = ArtCache::new(mtm);
+        let accent = AccentController::new(&art_cache);
         let layout_prefs = Rc::new(RefCell::new(LayoutPreferences::load()));
         let cont_hook = Rc::new(RefCell::new(ContinuationHookState::default()));
         let remove_modal: Rc<RefCell<Option<RemoveConfirmState>>> = Rc::new(RefCell::new(None));
@@ -1001,7 +1015,7 @@ impl Ui {
         let library = Rc::new(LibraryPanel::new(
             mtm,
             send.clone(),
-            art_cache,
+            art_cache.clone(),
             {
                 let cb = on_toggle_collapse.clone();
                 move || cb()
@@ -1050,9 +1064,24 @@ impl Ui {
             local_modal,
             snapshot,
             room_return_focus: RefCell::new(None),
+            art_cache,
+            accent,
             last_progress: Cell::new(None),
             menus,
         };
+
+        {
+            let mp = ui.main_panel.clone();
+            let queue = ui.queue_column.clone();
+            let room = ui.room.clone();
+            let pb = ui.player_bar.clone();
+            ui.accent.set_on_change(Rc::new(move || {
+                mp.sync_accent();
+                queue.sync_accent();
+                room.sync_accent();
+                pb.sync_accent();
+            }));
+        }
 
         ui.wire_layout_and_callbacks(
             app,
@@ -2004,8 +2033,9 @@ impl Ui {
             prefs.room_open = app.player.room_open;
         }
 
-        // Update menus
+        // Update menus and cover accent before rendering panels
         self.update_menus(app);
+        self.accent.sync(app, &self.art_cache);
 
         // Render panels
         self.topbar.render(app);

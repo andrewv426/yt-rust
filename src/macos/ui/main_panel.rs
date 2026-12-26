@@ -30,16 +30,19 @@ use crate::app::{
 use crate::catalog::MAX_SEARCH_MATCHES;
 use crate::model::{CatalogKind, CatalogRequest, PlaylistId, PlaylistItemId, Song, VideoId};
 
+
+use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::home::HomeView;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
+    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, color_divider,
     color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     format_duration, increase_contrast, inset_rect, install_tracking_area, is_pointer_in_view,
     make_label, make_spinner, make_wrapping_label, reduce_motion, symbol_with_color,
+    table_shows_focus_ring, 
 };
 
 mod rows;
@@ -96,6 +99,7 @@ const COL_HEADER_BOTTOM_GAP: f64 = 4.0;
 
 pub struct LinkButtonIvars {
     hovered: Cell<bool>,
+    ring: FocusRing,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -160,9 +164,34 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 3.0, 3.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
 
         #[unsafe(method(drawRect:))]
@@ -200,6 +229,7 @@ impl LinkButton {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(LinkButtonIvars {
             hovered: Cell::new(false),
+            ring: FocusRing::new(1.0, 3.0),
             tracking_area: RefCell::new(None),
             on_click: RefCell::new(None),
         });
@@ -208,7 +238,7 @@ impl LinkButton {
         };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
@@ -263,6 +293,7 @@ fn link_text_attrs(
 
 pub struct SearchMatchViewIvars {
     hovered: Cell<bool>,
+    ring: FocusRing,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     art: Retained<ArtView>,
     title_label: Retained<NSTextField>,
@@ -318,9 +349,34 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
 
         #[unsafe(method(drawRect:))]
@@ -359,6 +415,7 @@ impl SearchMatchView {
         subtitle_label.setAccessibilityElement(false);
         let this = Self::alloc(mtm).set_ivars(SearchMatchViewIvars {
             hovered: Cell::new(false),
+            ring: FocusRing::new(2.0, 6.0),
             tracking_area: RefCell::new(None),
             art: art.clone(),
             title_label: title_label.clone(),
@@ -370,7 +427,7 @@ impl SearchMatchView {
         };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         btn.addSubview(&art);
         btn.addSubview(&title_label);
         btn.addSubview(&subtitle_label);
@@ -507,7 +564,7 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
-                && table_is_focused(tv)
+                && table_shows_focus_ring(tv)
             {
                 color_text().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -572,16 +629,6 @@ impl TrackRowView {
             }
         }
     }
-}
-
-fn table_is_focused(table: &NSTableView) -> bool {
-    let Some(win) = table.window() else {
-        return false;
-    };
-    win.isKeyWindow()
-        && win
-            .firstResponder()
-            .is_some_and(|fr| Retained::as_ptr(&fr) as *const () == (table as *const NSTableView) as *const ())
 }
 
 pub struct IndexCellIvars {
@@ -784,7 +831,7 @@ impl TitleCellView {
             color_subdued()
         } else if self.ivars().is_current.get() {
             if self.ivars().is_playing.get() {
-                color_accent()
+                current_accent_color()
             } else {
                 color_subdued()
             }
@@ -2810,6 +2857,29 @@ impl MainPanel {
                 cb(&label);
             }
         }));
+    }
+
+    pub fn sync_accent(&self) {
+        self.home.sync_accent();
+        for r in 0..self.table_view.numberOfRows() {
+            if let Some(rv) = self.table_view.rowViewAtRow_makeIfNecessary(r, false)
+                && let Some(view) = rv.downcast_ref::<TrackRowView>()
+            {
+                let selected = view.isSelected();
+                for sv in view.subviews().iter() {
+                    match sv.downcast::<IndexCellView>() {
+                        Ok(ic) => ic.ivars().eq.sync_accent(),
+                        Err(sv) => {
+                            if let Ok(host) = sv.downcast::<TitleCellHost>()
+                                && let Some(title) = host.title()
+                            {
+                                title.set_selected(selected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn focus_table_and_select_first(&self) {

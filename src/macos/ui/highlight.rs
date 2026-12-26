@@ -1,18 +1,15 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSAppearanceCustomization, NSColor, NSTableView};
-use objc2_foundation::{NSNumber, NSPoint, NSRect, NSValue, ns_string};
-use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CASpringAnimation, CATransaction,
+use objc2_app_kit::{NSColor, NSTableView};
+use objc2_foundation::{NSPoint, NSRect, ns_string};
+use objc2_quartz_core::CALayer;
+
+use super::motion::{
+    add_fade, add_spring_point, add_spring_rect, presented_bounds, presented_opacity,
+    presented_position, reduce_motion, resolved_color, without_implicit_actions,
 };
-
-use super::theme::{color_row_hover, color_row_selected, inset_rect, reduce_motion, table_hovered_row};
-
-const SPRING_MASS: f64 = 1.0;
-const SPRING_STIFFNESS: f64 = 816.0;
-const SPRING_DAMPING: f64 = 47.0;
-const FADE_DURATION: f64 = 0.12;
+use super::theme::{color_row_hover, color_row_selected, inset_rect, table_hovered_row};
 
 // one layer per table that glides behind rows for hover and single selection
 pub struct RowHighlight {
@@ -115,22 +112,15 @@ impl RowHighlight {
         let prev_row = self.current_row.replace(Some(row));
         let still = reduce_motion();
 
-        let (from_pos, from_bounds, from_opacity) = unsafe {
-            match self.layer.presentationLayer() {
-                Some(pres) => (pres.position(), pres.bounds(), pres.opacity()),
-                None => (
-                    self.layer.position(),
-                    self.layer.bounds(),
-                    self.layer.opacity(),
-                ),
-            }
-        };
+        let from_pos = presented_position(&self.layer);
+        let from_bounds = presented_bounds(&self.layer);
+        let from_opacity = presented_opacity(&self.layer);
 
         let pos_key = ns_string!("position");
         let bounds_key = ns_string!("bounds");
         let opacity_key = ns_string!("opacity");
 
-        without_actions(|| {
+        without_implicit_actions(|| {
             self.layer.setBounds(target_bounds);
             self.layer.setPosition(target_pos);
             self.layer.setOpacity(1.0);
@@ -161,14 +151,9 @@ impl RowHighlight {
         if !self.visible.replace(false) {
             return;
         }
-        let from_opacity = unsafe {
-            self.layer
-                .presentationLayer()
-                .map(|p| p.opacity())
-                .unwrap_or_else(|| self.layer.opacity())
-        };
+        let from_opacity = presented_opacity(&self.layer);
         let opacity_key = ns_string!("opacity");
-        without_actions(|| {
+        without_implicit_actions(|| {
             self.layer.setOpacity(0.0);
         });
         if reduce_motion() {
@@ -190,7 +175,7 @@ impl RowHighlight {
             .superlayer()
             .is_some_and(|parent| Retained::as_ptr(&parent) == Retained::as_ptr(&root));
         if !attached {
-            without_actions(|| {
+            without_implicit_actions(|| {
                 root.insertSublayer_atIndex(&self.layer, 0);
             });
         }
@@ -206,71 +191,6 @@ fn single_selected_row(table: &NSTableView) -> Option<isize> {
 }
 
 fn set_layer_color(layer: &CALayer, table: &NSTableView, color: &NSColor) {
-    let cg = RefCell::new(None);
-    let block = block2::StackBlock::new(|| {
-        *cg.borrow_mut() = Some(color.CGColor());
-    });
-    table
-        .effectiveAppearance()
-        .performAsCurrentDrawingAppearance(&block);
-    if let Some(cg) = cg.into_inner() {
-        without_actions(|| {
-            layer.setBackgroundColor(Some(&cg));
-        });
-    }
-}
-
-fn without_actions(f: impl FnOnce()) {
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    f();
-    CATransaction::commit();
-}
-
-fn make_spring(key: &objc2_foundation::NSString) -> Retained<CASpringAnimation> {
-    let anim = CASpringAnimation::animationWithKeyPath(Some(key));
-    anim.setMass(SPRING_MASS);
-    anim.setStiffness(SPRING_STIFFNESS);
-    anim.setDamping(SPRING_DAMPING);
-    anim.setDuration(anim.settlingDuration());
-    anim
-}
-
-fn add_spring_point(
-    layer: &CALayer,
-    key: &objc2_foundation::NSString,
-    from: NSPoint,
-    to: NSPoint,
-) {
-    let anim = make_spring(key);
-    unsafe {
-        anim.setFromValue(Some(&NSValue::valueWithPoint(from)));
-        anim.setToValue(Some(&NSValue::valueWithPoint(to)));
-    }
-    layer.addAnimation_forKey(&anim, Some(key));
-}
-
-fn add_spring_rect(
-    layer: &CALayer,
-    key: &objc2_foundation::NSString,
-    from: NSRect,
-    to: NSRect,
-) {
-    let anim = make_spring(key);
-    unsafe {
-        anim.setFromValue(Some(&NSValue::valueWithRect(from)));
-        anim.setToValue(Some(&NSValue::valueWithRect(to)));
-    }
-    layer.addAnimation_forKey(&anim, Some(key));
-}
-
-fn add_fade(layer: &CALayer, from: f32, to: f32) {
-    let key = ns_string!("opacity");
-    let anim = CABasicAnimation::animationWithKeyPath(Some(key));
-    anim.setDuration(FADE_DURATION);
-    unsafe {
-        anim.setFromValue(Some(&NSNumber::new_f32(from)));
-        anim.setToValue(Some(&NSNumber::new_f32(to)));
-    }
-    layer.addAnimation_forKey(&anim, Some(key));
+    let color = resolved_color(table, color).CGColor();
+    without_implicit_actions(|| layer.setBackgroundColor(Some(&color)));
 }

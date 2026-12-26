@@ -18,19 +18,20 @@ use objc2_foundation::{
     NSArray, NSDate, NSDefaultRunLoopMode, NSIndexSet, NSMutableIndexSet, NSNotification,
     NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
-use objc2_quartz_core::{CAMediaTiming, CASpringAnimation, CATransaction};
 
 use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlaylistSummary};
 use crate::model::{EntryId, Song, VideoId};
 use crate::queue::QueueEntry;
 
+use super::accent::{RoomFill, current_accent_color};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
+use super::motion::{highlight_spring, presented_position, reduce_motion, without_implicit_actions};
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, canvas, color_accent, color_row_selected,
+    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_row_selected,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
     hairline, increase_contrast, ink, ink2, inset_rect, install_tracking_area, make_label, raised,
-    reduce_motion, rgba,
+    rgba, table_shows_focus_ring,
 };
 
 pub const QUEUE_COL_W: f64 = 296.0;
@@ -40,16 +41,6 @@ const QUEUE_PAD_X: f64 = 10.0;
 const QUEUE_ART_SZ: f64 = 32.0;
 const QUEUE_REMOVE_SZ: f64 = 28.0;
 const DRAG_THRESHOLD: f64 = 4.0;
-const SPRING_MASS: f64 = 1.0;
-const SPRING_STIFFNESS: f64 = 816.0;
-const SPRING_DAMPING: f64 = 47.0;
-
-fn without_actions(f: impl FnOnce()) {
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    f();
-    CATransaction::commit();
-}
 
 fn drag_target_index(from: usize, dy: f64, row_count: usize) -> usize {
     if row_count == 0 {
@@ -76,34 +67,21 @@ fn animate_row_y(row_view: &QueueRowView, target_y: f64) {
         return;
     };
     let key = ns_string!("position.y");
-    let from_y = unsafe { layer.presentationLayer() }
-        .map(|p| p.position().y)
-        .unwrap_or_else(|| layer.position().y);
+    let from_y = presented_position(&layer).y;
     let pos = layer.position();
-    without_actions(|| {
+    without_implicit_actions(|| {
         layer.setPosition(NSPoint::new(pos.x, target_y));
     });
     if reduce_motion() || (from_y - target_y).abs() < 0.5 {
         layer.removeAnimationForKey(key);
         return;
     }
-    let anim = CASpringAnimation::animationWithKeyPath(Some(key));
-    anim.setMass(SPRING_MASS);
-    anim.setStiffness(SPRING_STIFFNESS);
-    anim.setDamping(SPRING_DAMPING);
-    anim.setDuration(anim.settlingDuration());
+    let anim = highlight_spring(key);
     unsafe {
         anim.setFromValue(Some(&NSNumber::new_f64(from_y)));
         anim.setToValue(Some(&NSNumber::new_f64(target_y)));
     }
     layer.addAnimation_forKey(&anim, Some(key));
-}
-
-fn table_is_focused(table: &NSTableView) -> bool {
-    table.window().is_some_and(|w| {
-        w.firstResponder()
-            .is_some_and(|fr| std::ptr::eq(Retained::as_ptr(&fr).cast::<NSTableView>(), table))
-    })
 }
 
 fn move_announcement(title: &str, new_index: usize, total: usize) -> String {
@@ -168,7 +146,7 @@ define_class!(
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
             }
             if let Some(tv) = table.as_ref()
-                && table_is_focused(tv)
+                && table_shows_focus_ring(tv)
             {
                 ink().setStroke();
                 let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -265,7 +243,7 @@ impl QueueRowView {
             return;
         }
         if let Some(layer) = self.layer() {
-            without_actions(|| {
+            without_implicit_actions(|| {
                 if lifted {
                     layer.setZPosition(10.0);
                     layer.setShadowOpacity(0.35);
@@ -351,6 +329,7 @@ impl QueueCellView {
         eq_scrim.setHidden(true);
 
         let eq = EqualizerView::new(mtm);
+        eq.set_on_art(true);
         eq_scrim.addSubview(&eq);
 
         let title = make_label(mtm, "", &font_medium(13.0), &ink());
@@ -418,7 +397,7 @@ impl QueueCellView {
         if row.is_current {
             self.ivars().eq_scrim.setHidden(false);
             self.ivars().eq.set_playing(row.is_playing);
-            self.ivars().title.setTextColor(Some(&color_accent()));
+            self.ivars().title.setTextColor(Some(&current_accent_color()));
             self.ivars().subtitle.setTextColor(Some(&ink2()));
         } else {
             self.ivars().eq.set_playing(false);
@@ -830,7 +809,7 @@ define_class!(
                             if *r == from {
                                 if let Some(layer) = qrv.layer() {
                                     let pos = layer.position();
-                                    without_actions(|| {
+                                    without_implicit_actions(|| {
                                         layer.setPosition(NSPoint::new(pos.x, origin_y + dy));
                                     });
                                 }
@@ -856,7 +835,7 @@ define_class!(
                     if let (Some(&origin_y), Some(layer)) = (base_y.get(r), qrv.layer()) {
                         layer.removeAnimationForKey(ns_string!("position.y"));
                         let pos = layer.position();
-                        without_actions(|| {
+                        without_implicit_actions(|| {
                             layer.setPosition(NSPoint::new(pos.x, origin_y));
                         });
                     }
@@ -1204,6 +1183,8 @@ pub struct QueueColumn {
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
     was_hidden: Cell<bool>,
+    in_room: Cell<bool>,
+    fill: RoomFill,
 }
 
 impl QueueColumn {
@@ -1214,8 +1195,6 @@ impl QueueColumn {
         on_announce: Rc<dyn Fn(&str)>,
     ) -> Self {
         let view = SurfaceView::new(mtm);
-        view.set_background(Some(canvas()));
-        view.set_corner_radius(0.0);
         view.set_blocks_window_drag(true);
         view.setAccessibilityIdentifier(Some(ns_string!("queue.pane")));
 
@@ -1450,6 +1429,8 @@ impl QueueColumn {
             last_rows: RefCell::new(Vec::new()),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
+            in_room: Cell::new(false),
+            fill: RoomFill::default(),
             was_hidden: Cell::new(true),
         }
     }
@@ -1552,16 +1533,33 @@ impl QueueColumn {
         }
     }
 
+    pub fn sync_accent(&self) {
+        self.fill.sync(&self.view, self.in_room.get());
+        let rows = self.queue_delegate.ivars().rows.borrow();
+        let Some(row) = rows.iter().position(|m| m.is_current) else {
+            return;
+        };
+        if let Some(cell) = self
+            .queue_table
+            .viewAtColumn_row_makeIfNecessary(0, row as isize, false)
+            .and_then(|view| view.downcast::<QueueCellView>().ok())
+        {
+            cell.ivars().eq.sync_accent();
+            cell.ivars().title.setTextColor(Some(&current_accent_color()));
+        }
+    }
+
     pub fn render(&self, app: &App) {
         let visible = app.player.queue_open;
         self.view.setHidden(!visible);
+        self.in_room.set(app.player.room_open);
+        self.sync_accent();
 
         let cur_contrast = increase_contrast();
         let cur_motion = reduce_motion();
         let ax_opts_changed = cur_contrast != self.last_increase_contrast.replace(cur_contrast)
             || cur_motion != self.last_reduce_motion.replace(cur_motion);
         if ax_opts_changed {
-            self.view.set_background(Some(canvas()));
             self.header_title.setTextColor(Some(&ink()));
             self.header_count.setTextColor(Some(&ink2()));
             self.empty_label.setTextColor(Some(&ink2()));

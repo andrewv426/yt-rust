@@ -27,9 +27,10 @@ use crate::model::{PlaylistId, PlaylistItemId, Song};
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, color_control_bg, color_dialog_bg, color_divider,
-    color_popover_bg, color_row_selected, color_subdued, color_text, font_regular, font_semibold,
-    inset_rect, make_label, make_wrapping_label, rgba, symbol_with_color,
+    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, color_control_bg,
+    color_dialog_bg, color_divider, color_popover_bg, color_row_selected, color_subdued,
+    color_text, font_regular, font_semibold, inset_rect, make_label, make_wrapping_label, rgba,
+    symbol_with_color,
 };
 
 const DIALOG_WIDTH: f64 = 360.0;
@@ -382,7 +383,7 @@ define_class!(
                 if let Some(editor) = self.currentEditor()
                     && let Ok(tv) = editor.downcast::<NSTextView>()
                 {
-                    tv.setInsertionPointColor(Some(&color_text()));
+                    apply_field_editor_style(&tv);
                 }
                 if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                     cb(true);
@@ -397,7 +398,7 @@ define_class!(
             if let Some(editor) = self.currentEditor()
                 && let Ok(tv) = editor.downcast::<NSTextView>()
             {
-                tv.setInsertionPointColor(Some(&color_text()));
+                apply_field_editor_style(&tv);
             }
             if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                 cb(true);

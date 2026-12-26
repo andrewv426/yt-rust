@@ -16,10 +16,11 @@ use objc2_foundation::{
 use crate::app::{App, Message};
 use crate::model::{CatalogRequest, EntryId, Song};
 
+use super::accent::RoomFill;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::theme::{
-    ActionButton, ButtonStyle, canvas, font_mono_digits, font_regular, font_semibold,
-    format_duration, hairline, increase_contrast, ink, ink2, inset_rect, install_tracking_area,
+    ActionButton, ButtonStyle, FocusRing, font_mono_digits, font_regular, font_semibold,
+    format_duration, hairline, increase_contrast, ink, ink2, install_tracking_area,
     is_pointer_in_view, make_label,
 };
 
@@ -34,11 +35,6 @@ const MAX_NEXT_ROWS: usize = 5;
 const TOAST_SECS: f64 = 2.2;
 // NSTextField draws text 2 pt inset from its frame origin
 const TEXT_INSET_X: f64 = 2.0;
-
-// single function for the listening room fill so cover accent can replace canvas() in one place
-pub fn room_color() -> Retained<NSColor> {
-    canvas()
-}
 
 fn apply_meta_line_views(
     toast: Option<&str>,
@@ -198,6 +194,7 @@ fn compute_room_metrics(w: f64, h: f64, meta_h: f64, total_next: usize) -> RoomM
 
 #[derive(Default)]
 pub struct RoomViewIvars {
+    fill: RoomFill,
     has_right_hairline: Cell<bool>,
     on_escape: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -244,14 +241,13 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().fill.sync(self, true);
             self.setNeedsDisplay(true);
         }
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             let bounds = self.bounds();
-            room_color().setFill();
-            NSBezierPath::fillRect(bounds);
             if self.ivars().has_right_hairline.get() && bounds.size.width >= 1.0 {
                 hairline().setFill();
                 NSBezierPath::fillRect(NSRect::new(
@@ -281,6 +277,7 @@ impl RoomView {
 }
 
 pub struct RoomCoverButtonIvars {
+    ring: FocusRing,
     art: Retained<ArtView>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -316,9 +313,34 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 4.0, 4.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
     }
 );
@@ -327,13 +349,14 @@ impl RoomCoverButton {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let art = ArtView::new(mtm, 4.0);
         let this = Self::alloc(mtm).set_ivars(RoomCoverButtonIvars {
+            ring: FocusRing::new(2.0, 4.0),
             art: art.clone(),
             on_click: RefCell::new(None),
         });
         let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         btn.setAccessibilityIdentifier(Some(ns_string!("player.artwork")));
         btn.setAccessibilityLabel(Some(ns_string!("Close listening room")));
         btn.setToolTip(Some(ns_string!("Close listening room")));
@@ -357,6 +380,7 @@ impl RoomCoverButton {
 }
 
 pub struct RoomLinkButtonIvars {
+    ring: FocusRing,
     font_size: Cell<f64>,
     subdued: Cell<bool>,
     hovered: Cell<bool>,
@@ -424,9 +448,34 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 3.0, 3.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
 
         #[unsafe(method(drawRect:))]
@@ -467,6 +516,7 @@ define_class!(
 impl RoomLinkButton {
     fn new(mtm: MainThreadMarker, font_size: f64, subdued: bool) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(RoomLinkButtonIvars {
+            ring: FocusRing::new(2.0, 3.0),
             font_size: Cell::new(font_size),
             subdued: Cell::new(subdued),
             hovered: Cell::new(false),
@@ -476,7 +526,7 @@ impl RoomLinkButton {
         let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
@@ -506,6 +556,7 @@ type EntryClickCb = RefCell<Option<Box<dyn Fn(EntryId)>>>;
 type AddToPlaylistCb = Rc<dyn Fn(Vec<Song>, &NSView)>;
 
 pub struct RoomNextRowIvars {
+    ring: FocusRing,
     entry_id: Cell<Option<EntryId>>,
     title: RefCell<String>,
     artist: RefCell<String>,
@@ -576,9 +627,34 @@ define_class!(
             NSView::setNeedsDisplay(self, true);
         }
 
-        #[unsafe(method(drawFocusRingMask))]
-        fn draw_focus_ring_mask(&self) {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset_rect(self.bounds(), 0.0, 2.0), 4.0, 4.0).fill();
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
         }
 
         #[unsafe(method(drawRect:))]
@@ -635,6 +711,7 @@ define_class!(
 impl RoomNextRowButton {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(RoomNextRowIvars {
+            ring: FocusRing::new(-3.0, 4.0),
             entry_id: Cell::new(None),
             title: RefCell::new(String::new()),
             artist: RefCell::new(String::new()),
@@ -646,7 +723,7 @@ impl RoomNextRowButton {
         let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         btn.setBordered(false);
         btn.setTitle(ns_string!(""));
-        btn.setFocusRingType(NSFocusRingType::Exterior);
+        btn.setFocusRingType(NSFocusRingType::None);
         unsafe {
             btn.setTarget(Some(&btn));
             btn.setAction(Some(sel!(handleClick:)));
@@ -1058,8 +1135,13 @@ impl RoomPanel {
         }
     }
 
+    pub fn sync_accent(&self) {
+        self.view.ivars().fill.sync(&self.view, true);
+    }
+
     pub fn render(&self, app: &App) {
         let visible = app.player.room_open;
+        self.sync_accent();
         let was_visible = self.last_visible.replace(visible);
         self.view.setHidden(!visible);
         self.view.set_right_hairline(app.player.queue_open);
