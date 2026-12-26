@@ -354,6 +354,7 @@ pub struct ArtViewIvars {
     fallback: Cell<ArtFallbackKind>,
     corner_radius: Cell<f64>,
     bg_color: RefCell<Retained<NSColor>>,
+    on_image: RefCell<Option<Box<dyn Fn(Option<&NSImage>)>>>,
 }
 
 impl Default for ArtViewIvars {
@@ -364,6 +365,7 @@ impl Default for ArtViewIvars {
             fallback: Cell::new(ArtFallbackKind::Song),
             corner_radius: Cell::new(4.0),
             bg_color: RefCell::new(color_tile_bg()),
+            on_image: RefCell::new(None),
         }
     }
 }
@@ -503,6 +505,10 @@ impl ArtView {
         self.ivars().image.borrow().clone()
     }
 
+    pub fn set_on_image(&self, cb: impl Fn(Option<&NSImage>) + 'static) {
+        *self.ivars().on_image.borrow_mut() = Some(Box::new(cb));
+    }
+
     pub fn set_image(&self, img: Option<Retained<NSImage>>) {
         let changed = {
             let cur = self.ivars().image.borrow();
@@ -513,8 +519,12 @@ impl ArtView {
             }
         };
         if changed {
+            let next = img.clone();
             *self.ivars().image.borrow_mut() = img;
             self.setNeedsDisplay(true);
+            if let Some(cb) = self.ivars().on_image.borrow().as_ref() {
+                cb(next.as_deref());
+            }
         }
     }
 }
