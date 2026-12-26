@@ -1437,14 +1437,16 @@ impl Ui {
                     }
                     let rail = rail_for_width(cur_lw, target_rail, prefs.effective_rail, lib_moving);
                     prefs.effective_rail = rail;
-                    let show_queue = cur_qw > 0.5;
+                    // whole pixels keep moving text sharp and make every width change a visible one
+                    let scale = win_opt.as_ref().map_or(2.0, |win| win.backingScaleFactor());
+                    let to_pixel = |v: f64| (v.max(0.0) * scale).round() / scale;
+                    let (draw_lw, draw_qw) = (to_pixel(cur_lw), to_pixel(cur_qw));
+                    let show_queue = draw_qw > 0.0;
                     let dividers = if show_queue {
                         DIVIDER_W * 2.0
                     } else {
                         DIVIDER_W
                     };
-                    let draw_lw = cur_lw.max(0.0);
-                    let draw_qw = if show_queue { cur_qw.max(0.0) } else { 0.0 };
                     let main_w = (split_w - dividers - draw_lw - draw_qw).max(0.0);
                     (
                         draw_lw,
@@ -1486,7 +1488,7 @@ impl Ui {
                     NSPoint::new(lib_w + DIVIDER_W, 0.0),
                     NSSize::new(main_w, split_h),
                 ));
-                if !r_open && (mode != LayoutMode::Tick || (prev_main_w - main_w).abs() > 0.25 || height_changed) {
+                if !r_open && (mode != LayoutMode::Tick || prev_main_w != main_w || height_changed) {
                     tb.layout(main_w);
                     mp.view.setFrame(NSRect::new(
                         NSPoint::new(0.0, TOOLBAR_H),
@@ -1502,8 +1504,8 @@ impl Ui {
                 } else {
                     qc.view.setHidden(true);
                 }
-                if (prev_lib_w - lib_w).abs() > 0.5
-                    || (prev_main_w - main_w).abs() > 0.5
+                if prev_lib_w != lib_w
+                    || prev_main_w != main_w
                     || prev_queue_hidden == show_queue
                 {
                     sv.setNeedsDisplay(true);
@@ -1527,10 +1529,10 @@ impl Ui {
                 }
 
                 if !r_open {
-                    if mode != LayoutMode::Tick || (prev_lib_w - lib_w).abs() > 0.25 || height_changed {
+                    if mode != LayoutMode::Tick || prev_lib_w != lib_w || height_changed {
                         lib.layout();
                     }
-                    if mode != LayoutMode::Tick || (prev_main_w - main_w).abs() > 0.25 || height_changed {
+                    if mode != LayoutMode::Tick || prev_main_w != main_w || height_changed {
                         mp.layout();
                         mh.layout();
                         sug.layout_below(tb.search_box_view(), &root);
