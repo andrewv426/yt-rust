@@ -258,9 +258,40 @@ pub fn click_control(view: &NSView) -> Result<(), String> {
     if !control.isEnabled() {
         return Err("control is disabled".to_string());
     }
+    check_mouse_reaches(view)?;
     unsafe { control.performClick(None) };
     pump_run_loop(0.08);
     Ok(())
+}
+
+/// `performClick` works on a control that something else covers, so look for the cover first.
+fn check_mouse_reaches(view: &NSView) -> Result<(), String> {
+    let Some(content) = view.window().and_then(|w| w.contentView()) else {
+        return Ok(());
+    };
+    let shown = view.visibleRect();
+    if shown.size.width <= 0.0 || shown.size.height <= 0.0 {
+        return Ok(());
+    }
+    let center = NSPoint::new(
+        shown.origin.x + shown.size.width * 0.5,
+        shown.origin.y + shown.size.height * 0.5,
+    );
+    let in_window = view.convertPoint_toView(center, None);
+    let point = unsafe { content.superview() }
+        .map_or(in_window, |frame| frame.convertPoint_fromView(in_window, None));
+    match content.hitTest(point) {
+        Some(hit) if hit.isDescendantOf(view) => Ok(()),
+        hit => Err(format!(
+            "a mouse click on {} would land on {}",
+            view_identifier(view).unwrap_or_default(),
+            hit.map_or("nothing".to_string(), |h| format!(
+                "{} '{}'",
+                h.class().name().to_string_lossy(),
+                view_identifier(&h).unwrap_or_default()
+            ))
+        )),
+    }
 }
 
 pub fn press_view(view: &NSView) -> Result<(), String> {
