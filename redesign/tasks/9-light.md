@@ -1,6 +1,6 @@
 # Task 9-light
 
-The app follows the system's light and dark appearance, and it costs nothing when idle.
+The app follows the system's light and dark appearance.
 
 First run `git switch -c redesign/09-light feat/redesign`. Then read `redesign/BRIEF.md` in full and follow it. Then read "Tokens" and phase 8 in `redesign/PLAN.md`, picture 5 in `redesign/shots/`, and the light values in `redesign/components.html`.
 
@@ -13,7 +13,14 @@ Do this:
 4. Menus and the menu bar follow by themselves. Check that the picker's popover does.
 5. Increase Contrast works in light too.
 6. The self-test gets a setting, `YTRUST_SELFTEST_APPEARANCE=light|dark`, which sets the app's appearance at the start. `Scripts/vm-selftest.sh` passes it through and defaults to dark. The launch check compares with the chosen one. One step switches the appearance with the window open, and checks one layer colour before and after.
-7. Measure idle CPU in the guest for this branch and for `origin/main`: signed out on Home with nothing playing, then paused, then playing with the window hidden, 30 seconds each, three times. Give all the numbers and the command. If this branch is higher, find out why.
+
+Already merged since the pictures were made, so check these in light too: the cover flight (`flight.rs`), the cover slides, the sidebar and queue springs, the page fades, the suggestion list's closing picture (`suggestions.rs`), and queue dragging. A flight or a closing picture that is under way when the appearance changes may finish in the old colours. Nothing may keep them after it ends.
+
+Leave idle CPU to the lead. It is being measured separately.
+
+`appkit::click_control` now fails when another view covers the control's centre. If it fails for you, a real click would miss too, so fix the view and not the test.
+
+Number new pictures from 60.
 
 Run the self-test once in each appearance.
 

@@ -26,7 +26,7 @@ Goal: rebuild the yt-rust interface so it is minimal, with taste in how it moves
 - `cargo test --locked` passes. `cargo clippy --locked --all-targets` adds no warnings in lines you wrote.
 - If you changed anything visible, run `Scripts/vm-selftest.sh`. It runs in a headless VM. Open the screenshots it writes under `.build/vm-selftest/` and compare them with `redesign/shots/`.
 - The VM is shared. "Another test runner is using flotion-test" (exit 2) means wait a minute and run it again. Never stop someone else's run.
-- The guest can reach YouTube most of the time, but not always. Only "playback, queue, transport, and visibility" may use the network. If only that step fails, and the app log says "error sending request", run it once more and report both results. Any other failure is yours to explain. New steps must use the fixtures and must pass without a network.
+- The guest can reach YouTube most of the time, but not always. Only "playback, queue, transport, and visibility" may use the network. If only that step fails, and the app log says "error sending request" or "Sign in to confirm you're not a bot", run it once more and report both results. Any other failure is yours to explain. New steps must use the fixtures and must pass without a network.
 - A step must not depend on what an earlier step left open or selected. Set the state you need at the start.
 - Do not `cd` into another checkout. Only your own.
 - Never launch the app, open a window, take a screenshot or send input on the host Mac. Everything visible happens in the VM.
