@@ -16,6 +16,8 @@ pub mod topbar;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -31,9 +33,10 @@ use objc2_app_kit::{
     NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge,
-    NSSize, NSString, NSUserDefaults, ns_string,
+    NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString, NSUserDefaults, ns_string,
 };
+use objc2_quartz_core::CADisplayLink;
 
 use crate::app::{
     AccountState, App, Message, NewPlaylistSource, PlaybackStatus, PlaylistContentState,
@@ -64,6 +67,142 @@ const DEFAULT_LIB_W: f64 = 208.0;
 const MIN_LIB_W: f64 = 180.0;
 const MAX_LIB_W: f64 = 320.0;
 const RAIL_LIB_W: f64 = 76.0;
+const RAIL_SWITCH_W: f64 = 128.0;
+
+static PANEL_LINK_RUNNING: AtomicBool = AtomicBool::new(false);
+static PANEL_TICK_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn panel_link_running() -> bool {
+    PANEL_LINK_RUNNING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn take_panel_tick_max_us() -> u64 {
+    PANEL_TICK_MAX_US.swap(0, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutMode {
+    Normal,
+    Snap,
+    Tick,
+}
+
+struct SpringTrack {
+    start: motion::SpringState,
+    target: f64,
+    started_at: Instant,
+    active: bool,
+}
+
+impl SpringTrack {
+    fn settled(value: f64) -> Self {
+        Self {
+            start: motion::SpringState {
+                value,
+                velocity: 0.0,
+            },
+            target: value,
+            started_at: Instant::now(),
+            active: false,
+        }
+    }
+
+    fn snap(&mut self, value: f64) {
+        self.start = motion::SpringState {
+            value,
+            velocity: 0.0,
+        };
+        self.target = value;
+        self.active = false;
+    }
+
+    fn set_target(&mut self, target: f64, now: Instant, animate: bool) -> bool {
+        if (self.target - target).abs() < 0.01 {
+            return self.active;
+        }
+        if !animate {
+            self.snap(target);
+            return false;
+        }
+        let cur = if self.active {
+            self.sample(now)
+        } else {
+            self.start
+        };
+        self.start = cur;
+        self.target = target;
+        self.started_at = now;
+        self.active = (cur.value - target).abs() >= 0.25 || cur.velocity.abs() >= 1.5;
+        if !self.active {
+            self.snap(target);
+        }
+        self.active
+    }
+
+    fn sample(&self, now: Instant) -> motion::SpringState {
+        if !self.active {
+            return motion::SpringState {
+                value: self.target,
+                velocity: 0.0,
+            };
+        }
+        let t = now.saturating_duration_since(self.started_at).as_secs_f64();
+        motion::eval_spring(
+            self.start,
+            self.target,
+            t,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        )
+    }
+
+    fn advance(&mut self, now: Instant) -> (f64, bool) {
+        if !self.active {
+            return (self.target, false);
+        }
+        let cur = self.sample(now);
+        // stop as soon as a closing panel hits zero so it never sits on an invisible overshoot
+        let crossed_zero = self.target <= 0.0 && cur.value <= 0.5;
+        if crossed_zero || ((cur.value - self.target).abs() < 0.25 && cur.velocity.abs() < 1.5) {
+            self.snap(self.target);
+            (self.target, false)
+        } else {
+            (cur.value, true)
+        }
+    }
+}
+
+fn rail_for_width(cur_w: f64, target_rail: bool, cur_rail: bool, animating: bool) -> bool {
+    if !animating || cur_rail == target_rail {
+        return target_rail;
+    }
+    if target_rail {
+        cur_w <= RAIL_SWITCH_W
+    } else {
+        cur_w < RAIL_SWITCH_W
+    }
+}
+
+struct PanelLinkTargetIvars {
+    on_tick: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PanelLinkTargetIvars]
+    struct PanelLinkTarget;
+
+    impl PanelLinkTarget {
+        #[unsafe(method(tick:))]
+        fn tick(&self, _link: &CADisplayLink) {
+            let cb = self.ivars().on_tick.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+);
 
 const MIN_MAIN_W: f64 = 360.0;
 
@@ -209,6 +348,19 @@ struct LayoutPreferences {
     queue_open: bool,
     room_open: bool,
     is_programmatic_layout: bool,
+    has_laid_out: bool,
+    last_split_w: f64,
+    last_split_h: f64,
+    lib_spring: SpringTrack,
+    queue_spring: SpringTrack,
+    link: Option<Retained<CADisplayLink>>,
+    link_target: Option<Retained<PanelLinkTarget>>,
+}
+
+impl Drop for LayoutPreferences {
+    fn drop(&mut self) {
+        self.stop_link();
+    }
 }
 
 impl LayoutPreferences {
@@ -216,14 +368,31 @@ impl LayoutPreferences {
         let defaults = NSUserDefaults::standardUserDefaults();
         let lw = defaults.doubleForKey(ns_string!(PREF_LIB_WIDTH));
         let collapsed = defaults.boolForKey(ns_string!(PREF_LIB_COLLAPSED));
+        let sanitized = sanitize_library_width(lw);
+        let init_lib = if collapsed { RAIL_LIB_W } else { sanitized };
         Self {
-            library_width: sanitize_library_width(lw),
+            library_width: sanitized,
             library_collapsed: collapsed,
             effective_rail: collapsed,
             queue_open: false,
             room_open: false,
             is_programmatic_layout: false,
+            has_laid_out: false,
+            last_split_w: 0.0,
+            last_split_h: 0.0,
+            lib_spring: SpringTrack::settled(init_lib),
+            queue_spring: SpringTrack::settled(0.0),
+            link: None,
+            link_target: None,
         }
+    }
+
+    fn stop_link(&mut self) {
+        if let Some(link) = self.link.take() {
+            link.invalidate();
+            PANEL_LINK_RUNNING.store(false, Ordering::Relaxed);
+        }
+        self.link_target = None;
     }
 
     fn save(&self) {
@@ -234,7 +403,7 @@ impl LayoutPreferences {
 }
 
 pub struct SplitViewIvars {
-    on_resize_subviews: RefCell<Option<Box<dyn Fn()>>>,
+    on_resize_subviews: RefCell<Option<Box<dyn Fn(bool)>>>,
 }
 
 define_class!(
@@ -256,9 +425,12 @@ define_class!(
         }
 
         #[unsafe(method(resizeSubviewsWithOldSize:))]
-        fn resize_subviews_with_old_size(&self, _old_size: NSSize) {
+        fn resize_subviews_with_old_size(&self, old_size: NSSize) {
+            let cur = self.bounds().size;
+            let resized = (cur.width - old_size.width).abs() > 0.5
+                || (cur.height - old_size.height).abs() > 0.5;
             if let Some(cb) = self.ivars().on_resize_subviews.borrow().as_ref() {
-                cb();
+                cb(resized);
             }
         }
     }
@@ -319,6 +491,7 @@ pub struct WindowCoordinatorIvars {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     on_resize: RefCell<Option<Box<dyn Fn()>>>,
+    on_fullscreen_change: RefCell<Option<Box<dyn Fn(&NSWindow)>>>,
     on_reposition_lights: RefCell<Option<Box<dyn Fn(&NSWindow)>>>,
     on_split_dragged: RefCell<Option<Box<dyn Fn()>>>,
     on_appearance_changed: RefCell<Option<Box<dyn Fn()>>>,
@@ -371,7 +544,7 @@ define_class!(
             if let Some(win) = notification
                 .object()
                 .and_then(|o| o.downcast::<NSWindow>().ok())
-                && let Some(cb) = self.ivars().on_reposition_lights.borrow().as_ref()
+                && let Some(cb) = self.ivars().on_fullscreen_change.borrow().as_ref()
             {
                 cb(&win);
             }
@@ -382,7 +555,7 @@ define_class!(
             if let Some(win) = notification
                 .object()
                 .and_then(|o| o.downcast::<NSWindow>().ok())
-                && let Some(cb) = self.ivars().on_reposition_lights.borrow().as_ref()
+                && let Some(cb) = self.ivars().on_fullscreen_change.borrow().as_ref()
             {
                 cb(&win);
             }
@@ -723,6 +896,7 @@ pub struct Ui {
     suggestions: Rc<SuggestionsOverlay>,
     coordinator: Retained<WindowCoordinator>,
     layout_prefs: Rc<RefCell<LayoutPreferences>>,
+    apply_layout: RefCell<Option<Rc<dyn Fn(LayoutMode)>>>,
     cont_hook: Rc<RefCell<ContinuationHookState>>,
     remove_modal: Rc<RefCell<Option<RemoveConfirmState>>>,
     local_modal: Rc<RefCell<LocalModalState>>,
@@ -806,6 +980,7 @@ impl Ui {
                     mtm,
                     send: send.clone(),
                     on_resize: RefCell::new(None),
+                    on_fullscreen_change: RefCell::new(None),
                     on_reposition_lights: RefCell::new(None),
                     on_split_dragged: RefCell::new(None),
                     on_appearance_changed: RefCell::new(None),
@@ -994,7 +1169,7 @@ impl Ui {
 
         // Library toggle callback
         let library_holder: Rc<RefCell<Option<Rc<LibraryPanel>>>> = Rc::new(RefCell::new(None));
-        let split_relayout_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+        let split_relayout_holder: Rc<RefCell<Option<Rc<dyn Fn(LayoutMode)>>>> =
             Rc::new(RefCell::new(None));
 
         let on_toggle_collapse: Rc<dyn Fn()> = {
@@ -1007,7 +1182,7 @@ impl Ui {
                     p.save();
                 }
                 if let Some(cb) = relayout.borrow().as_ref() {
-                    cb();
+                    cb(LayoutMode::Normal);
                 }
             })
         };
@@ -1059,6 +1234,7 @@ impl Ui {
             suggestions,
             coordinator,
             layout_prefs,
+            apply_layout: RefCell::new(None),
             cont_hook,
             remove_modal,
             local_modal,
@@ -1098,7 +1274,7 @@ impl Ui {
     fn wire_layout_and_callbacks(
         &self,
         app: Rc<RefCell<App>>,
-        split_relayout_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+        split_relayout_holder: Rc<RefCell<Option<Rc<dyn Fn(LayoutMode)>>>>,
         on_toggle_collapse: Rc<dyn Fn()>,
         on_request_disconnect: Rc<dyn Fn()>,
         on_toast: Rc<dyn Fn(&str)>,
@@ -1116,14 +1292,19 @@ impl Ui {
         let mh = self.modal_host.clone();
         let sug = self.suggestions.clone();
         let lp = self.layout_prefs.clone();
+        let mtm = self.mtm;
 
         let in_layout = Rc::new(Cell::new(false));
-        let apply_layout: Rc<dyn Fn()> = {
+        let apply_layout_holder: Rc<RefCell<Option<Rc<dyn Fn(LayoutMode)>>>> =
+            Rc::new(RefCell::new(None));
+        let apply_layout: Rc<dyn Fn(LayoutMode)> = {
             let win_l = win_w.clone();
-            Rc::new(move || {
+            let self_holder = apply_layout_holder.clone();
+            Rc::new(move |mode: LayoutMode| {
                 if in_layout.get() {
                     return;
                 }
+                let tick_start = (mode == LayoutMode::Tick).then(Instant::now);
                 in_layout.set(true);
                 let (Some(root), Some(sv), Some(mc)) = (root_w.load(), sv_w.load(), mc_w.load()) else {
                     in_layout.set(false);
@@ -1136,33 +1317,114 @@ impl Ui {
                     in_layout.set(false);
                     return;
                 }
-                pb.layout(w);
-                pb.view.setFrame(NSRect::new(
-                    NSPoint::new(0.0, (h - PLAYER_BAR_H).max(0.0)),
-                    NSSize::new(w, PLAYER_BAR_H),
-                ));
-
                 let split_h = (h - PLAYER_BAR_H).max(0.0);
                 let split_w = w;
-                sv.setFrame(NSRect::new(
-                    NSPoint::ZERO,
-                    NSSize::new(split_w, split_h),
-                ));
+                let win_opt = win_l.load();
+                let full_screen = win_opt
+                    .as_ref()
+                    .is_some_and(|win| win.styleMask().contains(NSWindowStyleMask::FullScreen));
 
-                let (lib_w, main_w, queue_w, rail, q_open, r_open) = {
+                let (
+                    lib_w,
+                    main_w,
+                    queue_w,
+                    show_queue,
+                    rail,
+                    q_open,
+                    r_open,
+                    height_changed,
+                    need_link,
+                ) = {
                     let mut prefs = lp.borrow_mut();
                     prefs.is_programmatic_layout = true;
                     let q_open = prefs.queue_open;
                     let r_open = prefs.room_open;
-                    let (lw, mw, qw, rail) = compute_split_widths(
+                    let size_changed = prefs.has_laid_out
+                        && (split_w - prefs.last_split_w).abs() > 0.5;
+                    let height_changed = !prefs.has_laid_out
+                        || (split_h - prefs.last_split_h).abs() > 0.5;
+                    let (target_lw, _target_mw, target_qw, target_rail) = compute_split_widths(
                         split_w,
                         prefs.library_collapsed,
                         prefs.library_width,
                         q_open,
                     );
+                    let now = Instant::now();
+                    let snap = mode == LayoutMode::Snap
+                        || size_changed
+                        || full_screen
+                        || motion::reduce_motion()
+                        || !prefs.has_laid_out;
+                    let (cur_lw, lib_moving) = if snap {
+                        prefs.lib_spring.snap(target_lw);
+                        (target_lw, false)
+                    } else {
+                        if r_open {
+                            prefs.lib_spring.snap(target_lw);
+                        } else {
+                            prefs.lib_spring.set_target(target_lw, now, true);
+                        }
+                        if mode == LayoutMode::Tick {
+                            prefs.lib_spring.advance(now)
+                        } else {
+                            let s = prefs.lib_spring.sample(now);
+                            (s.value, prefs.lib_spring.active)
+                        }
+                    };
+                    let (cur_qw, queue_moving) = if snap {
+                        prefs.queue_spring.snap(target_qw);
+                        (target_qw, false)
+                    } else {
+                        prefs.queue_spring.set_target(target_qw, now, true);
+                        if mode == LayoutMode::Tick {
+                            prefs.queue_spring.advance(now)
+                        } else {
+                            let s = prefs.queue_spring.sample(now);
+                            (s.value, prefs.queue_spring.active)
+                        }
+                    };
+                    prefs.has_laid_out = true;
+                    prefs.last_split_w = split_w;
+                    prefs.last_split_h = split_h;
+                    let animating = lib_moving || queue_moving;
+                    if !animating {
+                        prefs.stop_link();
+                    }
+                    let rail = rail_for_width(cur_lw, target_rail, prefs.effective_rail, lib_moving);
                     prefs.effective_rail = rail;
-                    (lw, mw, qw, rail, q_open, r_open)
+                    let show_queue = cur_qw > 0.5;
+                    let dividers = if show_queue {
+                        DIVIDER_W * 2.0
+                    } else {
+                        DIVIDER_W
+                    };
+                    let draw_lw = cur_lw.max(0.0);
+                    let draw_qw = if show_queue { cur_qw.max(0.0) } else { 0.0 };
+                    let main_w = (split_w - dividers - draw_lw - draw_qw).max(0.0);
+                    (
+                        draw_lw,
+                        main_w,
+                        draw_qw,
+                        show_queue,
+                        rail,
+                        q_open,
+                        r_open,
+                        height_changed,
+                        animating && prefs.link.is_none(),
+                    )
                 };
+
+                if mode != LayoutMode::Tick || height_changed {
+                    pb.layout(w);
+                    pb.view.setFrame(NSRect::new(
+                        NSPoint::new(0.0, split_h),
+                        NSSize::new(w, PLAYER_BAR_H),
+                    ));
+                    sv.setFrame(NSRect::new(
+                        NSPoint::ZERO,
+                        NSSize::new(split_w, split_h),
+                    ));
+                }
 
                 let prev_lib_w = lib.view.frame().size.width;
                 let prev_main_w = mc.frame().size.width;
@@ -1180,12 +1442,14 @@ impl Ui {
                     NSPoint::new(lib_w + DIVIDER_W, 0.0),
                     NSSize::new(main_w, split_h),
                 ));
-                tb.layout(main_w);
-                mp.view.setFrame(NSRect::new(
-                    NSPoint::new(0.0, TOOLBAR_H),
-                    NSSize::new(main_w, (split_h - TOOLBAR_H).max(0.0)),
-                ));
-                if q_open {
+                if !r_open && (mode != LayoutMode::Tick || (prev_main_w - main_w).abs() > 0.25 || height_changed) {
+                    tb.layout(main_w);
+                    mp.view.setFrame(NSRect::new(
+                        NSPoint::new(0.0, TOOLBAR_H),
+                        NSSize::new(main_w, (split_h - TOOLBAR_H).max(0.0)),
+                    ));
+                }
+                if show_queue {
                     qc.view.setHidden(false);
                     qc.view.setFrame(NSRect::new(
                         NSPoint::new(lib_w + DIVIDER_W + main_w + DIVIDER_W, 0.0),
@@ -1196,19 +1460,19 @@ impl Ui {
                 }
                 if (prev_lib_w - lib_w).abs() > 0.5
                     || (prev_main_w - main_w).abs() > 0.5
-                    || prev_queue_hidden == q_open
+                    || prev_queue_hidden == show_queue
                 {
                     sv.setNeedsDisplay(true);
                 }
 
                 if r_open {
-                    let room_w = if q_open {
+                    let room_w = if show_queue {
                         (split_w - queue_w - DIVIDER_W).max(0.0)
                     } else {
                         split_w
                     };
                     rm.view.setHidden(false);
-                    rm.view.set_right_hairline(q_open);
+                    rm.view.set_right_hairline(show_queue);
                     rm.view.setFrame(NSRect::new(
                         NSPoint::ZERO,
                         NSSize::new(room_w, split_h),
@@ -1219,31 +1483,84 @@ impl Ui {
                 }
 
                 if !r_open {
-                    lib.layout();
-                    mp.layout();
-                    mh.layout();
-                    sug.layout_below(tb.search_box_view(), &root);
+                    if mode != LayoutMode::Tick || (prev_lib_w - lib_w).abs() > 0.25 || height_changed {
+                        lib.layout();
+                    }
+                    if mode != LayoutMode::Tick || (prev_main_w - main_w).abs() > 0.25 || height_changed {
+                        mp.layout();
+                        mh.layout();
+                        sug.layout_below(tb.search_box_view(), &root);
+                    }
                 }
-                if q_open {
+                if show_queue && (mode != LayoutMode::Tick || height_changed || prev_queue_hidden) {
                     qc.layout();
                 }
-                if let Some(win) = win_l.load() {
+                if let Some(win) = win_opt {
                     position_traffic_lights(&win, rail);
                 }
+                let _ = q_open;
+
+                if need_link {
+                    let holder = self_holder.clone();
+                    let target = PanelLinkTarget::alloc(mtm).set_ivars(PanelLinkTargetIvars {
+                        on_tick: RefCell::new(Some(Rc::new(move || {
+                            if let Some(cb) = holder.borrow().as_ref() {
+                                cb(LayoutMode::Tick);
+                            }
+                        }))),
+                    });
+                    let target: Retained<PanelLinkTarget> = unsafe { msg_send![super(target), init] };
+                    let target_obj: &AnyObject = unsafe {
+                        &*(&*target as *const PanelLinkTarget as *const AnyObject)
+                    };
+                    let link = unsafe {
+                        root.displayLinkWithTarget_selector(target_obj, sel!(tick:))
+                    };
+                    unsafe {
+                        link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+                    }
+                    PANEL_LINK_RUNNING.store(true, Ordering::Relaxed);
+                    let mut prefs = lp.borrow_mut();
+                    prefs.link_target = Some(target);
+                    prefs.link = Some(link);
+                }
+
                 lp.borrow_mut().is_programmatic_layout = false;
                 in_layout.set(false);
+                if let Some(start) = tick_start {
+                    let us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    PANEL_TICK_MAX_US.fetch_max(us, Ordering::Relaxed);
+                }
             })
         };
 
+        *apply_layout_holder.borrow_mut() = Some(apply_layout.clone());
+        *self.apply_layout.borrow_mut() = Some(apply_layout.clone());
         *split_relayout_holder.borrow_mut() = Some(apply_layout.clone());
         {
             let cb = apply_layout.clone();
             *self.split_view.ivars().on_resize_subviews.borrow_mut() =
-                Some(Box::new(move || cb()));
+                Some(Box::new(move |resized| {
+                    cb(if resized {
+                        LayoutMode::Snap
+                    } else {
+                        LayoutMode::Normal
+                    });
+                }));
         }
         {
             let cb = apply_layout.clone();
-            *self.coordinator.ivars().on_resize.borrow_mut() = Some(Box::new(move || cb()));
+            *self.coordinator.ivars().on_resize.borrow_mut() =
+                Some(Box::new(move || cb(LayoutMode::Snap)));
+        }
+        {
+            let cb = apply_layout.clone();
+            let lp_f = self.layout_prefs.clone();
+            *self.coordinator.ivars().on_fullscreen_change.borrow_mut() =
+                Some(Box::new(move |win| {
+                    cb(LayoutMode::Snap);
+                    position_traffic_lights(win, lp_f.borrow().effective_rail);
+                }));
         }
         {
             let lp_l = self.layout_prefs.clone();
@@ -1407,15 +1724,21 @@ impl Ui {
                 if prefs.is_programmatic_layout || prefs.room_open {
                     return;
                 }
+                prefs.stop_link();
                 let lw = lib_d.view.frame().size.width;
-                if lw < 128.0 {
+                if lw < RAIL_SWITCH_W {
                     prefs.library_collapsed = true;
                     prefs.effective_rail = true;
+                    prefs.lib_spring.snap(RAIL_LIB_W);
                 } else {
                     prefs.library_collapsed = false;
                     prefs.effective_rail = false;
-                    prefs.library_width = lw.clamp(MIN_LIB_W, MAX_LIB_W);
+                    let clamped = lw.clamp(MIN_LIB_W, MAX_LIB_W);
+                    prefs.library_width = clamped;
+                    prefs.lib_spring.snap(clamped);
                 }
+                let target_qw = if prefs.queue_open { QUEUE_COL_W } else { 0.0 };
+                prefs.queue_spring.snap(target_qw);
                 prefs.save();
                 let rail = prefs.effective_rail;
                 drop(prefs);
@@ -1453,8 +1776,12 @@ impl Ui {
             let rm_a = self.room.clone();
             let pb_a = self.player_bar.clone();
             let ch_a = self.cont_hook.clone();
+            let cb_a = apply_layout.clone();
             *self.coordinator.ivars().on_appearance_changed.borrow_mut() =
                 Some(Box::new(move || {
+                    if motion::reduce_motion() {
+                        cb_a(LayoutMode::Snap);
+                    }
                     let app = app_ref.borrow();
                     if let Some(sv) = sv_a.load() {
                         sv.setNeedsDisplay(true);
@@ -1906,8 +2233,8 @@ impl Ui {
     }
 
     fn layout_all(&self) {
-        if let Some(cb) = self.coordinator.ivars().on_resize.borrow().as_ref() {
-            cb();
+        if let Some(cb) = self.apply_layout.borrow().as_ref() {
+            cb(LayoutMode::Normal);
         }
     }
 
@@ -2746,5 +3073,86 @@ mod tests {
 
         let no_dur = Some(progress_key(10.1, None));
         assert!(progress_changed(no_dur, 10.5, Some(180.0)));
+    }
+
+    #[test]
+    fn panel_spring_starts_settles_and_turns_around_keeping_speed() {
+        let start = motion::SpringState {
+            value: 0.0,
+            velocity: 0.0,
+        };
+        let at_zero = motion::eval_spring(
+            start,
+            296.0,
+            0.0,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        );
+        assert_eq!(at_zero, start);
+
+        let mid = motion::eval_spring(
+            start,
+            296.0,
+            0.10,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        );
+        assert!(mid.value > 0.0 && mid.value < 296.0, "mid={mid:?}");
+        assert!(mid.velocity > 0.0, "expected positive speed mid-open: {mid:?}");
+
+        let end = motion::eval_spring(
+            start,
+            296.0,
+            1.0,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        );
+        assert!((end.value - 296.0).abs() < 0.25, "end={end:?}");
+        assert!(end.velocity.abs() < 1.0, "end={end:?}");
+
+        // reversing target at mid-move keeps the exact position and velocity at the turn
+        let turn_zero = motion::eval_spring(
+            mid,
+            0.0,
+            0.0,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        );
+        assert_eq!(turn_zero.value, mid.value);
+        assert_eq!(turn_zero.velocity, mid.velocity);
+
+        let just_after = motion::eval_spring(
+            mid,
+            0.0,
+            0.01,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        );
+        assert!(
+            just_after.value > mid.value,
+            "positive velocity should carry slightly past turnaround: mid={mid:?}, after={just_after:?}"
+        );
+        let turn_end = motion::eval_spring(
+            mid,
+            0.0,
+            1.0,
+            motion::PANEL_SPRING_STIFFNESS,
+            motion::PANEL_SPRING_DAMPING,
+        );
+        assert!(turn_end.value.abs() < 0.25, "turn_end={turn_end:?}");
+    }
+
+    #[test]
+    fn rail_switches_once_at_collapse_threshold() {
+        assert!(!rail_for_width(180.0, true, false, true));
+        assert!(rail_for_width(128.0, true, false, true));
+        assert!(rail_for_width(120.0, true, true, true));
+
+        assert!(rail_for_width(100.0, false, true, true));
+        assert!(!rail_for_width(128.0, false, true, true));
+        assert!(!rail_for_width(160.0, false, false, true));
+
+        assert!(rail_for_width(208.0, true, false, false));
+        assert!(!rail_for_width(76.0, false, true, false));
     }
 }

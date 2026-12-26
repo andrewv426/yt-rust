@@ -908,6 +908,10 @@ impl LibraryPanel {
         let view = SurfaceView::new(mtm);
         view.set_background(None);
         view.set_corner_radius(0.0);
+        view.setClipsToBounds(true);
+        if let Some(layer) = view.layer() {
+            layer.setMasksToBounds(true);
+        }
         view.set_blocks_window_drag(true);
         view.setAccessibilityIdentifier(Some(ns_string!("library.panel")));
 
