@@ -5,7 +5,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath, NSButton, NSColor,
+    NSAccessibility, NSBezierPath, NSButton, NSColor,
     NSCompositingOperation, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
     NSFocusRingType, NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName,
     NSImageView, NSLineBreakMode, NSMenu,
@@ -29,7 +29,7 @@ use super::theme::{
     ActionButton, FocusRing, ButtonStyle, SurfaceView, canvas, color_row_hover, color_row_selected,
     color_subdued, color_text, font_medium, font_regular, increase_contrast, inset_rect,
     install_tracking_area, is_pointer_in_view, make_label, make_spinner, make_wrapping_label,
-    symbol_with_color, table_shows_focus_ring, 
+    set_tinted_symbol, symbol_with_color, table_shows_focus_ring,
 };
 
 pub struct AccountMenuTargetIvars {
@@ -163,6 +163,7 @@ define_class!(
         fn view_did_change_effective_appearance(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
             self.ivars().ring.sync(self);
+            NSView::setNeedsDisplay(self, true);
         }
 
         #[unsafe(method(drawRect:))]
@@ -450,14 +451,13 @@ impl LibraryCellView {
         let subtitle = make_label(mtm, "", &font_regular(12.0), &color_subdued());
         subtitle.setHidden(true);
         let lock_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
+        set_tinted_symbol(
+            &lock_icon,
             "lock.fill",
             11.0,
             unsafe { NSFontWeightRegular },
             &color_subdued(),
-        ) {
-            lock_icon.setImage(Some(&img));
-        }
+        );
         lock_icon.setAccessibilityElement(false);
         lock_icon.setHidden(true);
 
@@ -506,14 +506,13 @@ impl LibraryCellView {
             self.ivars().title.setFont(Some(&font_regular(13.0)));
             self.ivars().title.setTextColor(Some(&color_subdued()));
         }
-        if let Some(img) = symbol_with_color(
+        set_tinted_symbol(
+            &self.ivars().lock_icon,
             "lock.fill",
             11.0,
             unsafe { NSFontWeightRegular },
             &color_subdued(),
-        ) {
-            self.ivars().lock_icon.setImage(Some(&img));
-        }
+        );
 
         let ax_id = format!("library.playlist.{}", row.summary.id.0);
         self.setAccessibilityIdentifier(Some(&NSString::from_str(&ax_id)));
@@ -1468,11 +1467,6 @@ impl LibraryPanel {
                     };
                     let menu = NSMenu::new(mtm);
                     menu.setAutoenablesItems(false);
-                    if let Some(dark) =
-                        NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua })
-                    {
-                        let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-                    }
                     let name_item = unsafe {
                         NSMenuItem::initWithTitle_action_keyEquivalent(
                             NSMenuItem::alloc(mtm),

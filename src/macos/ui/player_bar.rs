@@ -596,6 +596,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.refresh_colors();
+            NSView::setNeedsDisplay(self, true);
+        }
+
         #[unsafe(method(viewDidUnhide))]
         fn view_did_unhide(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidUnhide] };
@@ -753,13 +760,11 @@ impl SeamSlider {
         rail_layer.setAnchorPoint(NSPoint::new(0.0, 0.5));
         rail_layer.setPosition(NSPoint::new(0.0, SEAM_H * 0.5));
         rail_layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(0.0, SEAM_RAIL_REST_H)));
-        rail_layer.setBackgroundColor(Some(&hairline().CGColor()));
 
         let fill_layer = CALayer::new();
         fill_layer.setAnchorPoint(NSPoint::new(0.0, 0.5));
         fill_layer.setPosition(NSPoint::new(0.0, SEAM_H * 0.5));
         fill_layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(0.0, SEAM_FILL_REST_H)));
-        fill_layer.setBackgroundColor(Some(&current_accent_color().CGColor()));
 
         let sweep_clip = CALayer::new();
         sweep_clip.setAnchorPoint(NSPoint::ZERO);
@@ -774,7 +779,6 @@ impl SeamSlider {
             NSPoint::ZERO,
             NSSize::new(SEAM_SWEEP_W, SEAM_FILL_REST_H),
         ));
-        sweep_layer.setBackgroundColor(Some(&ink2().CGColor()));
         sweep_layer.setHidden(true);
         sweep_clip.addSublayer(&sweep_layer);
 
@@ -820,6 +824,7 @@ impl SeamSlider {
             root.addSublayer(&s.ivars().fill_layer);
             root.addSublayer(&s.ivars().sweep_clip);
         }
+        s.refresh_colors();
         unsafe {
             s.setTarget(Some(&s));
             s.setAction(Some(sel!(handleAxAction:)));

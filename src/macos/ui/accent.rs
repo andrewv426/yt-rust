@@ -172,6 +172,12 @@ pub struct LitKey {
     contrast: bool,
 }
 
+impl LitKey {
+    pub fn lit(self) -> Lit {
+        self.lit
+    }
+}
+
 pub fn lit_key(view: &NSView) -> LitKey {
     LitKey {
         lit: current_lit(),
@@ -190,17 +196,27 @@ impl RoomFill {
     pub fn sync(&self, view: &NSView, in_room: bool) {
         let next = (in_room, lit_key(view));
         let prev = self.painted.replace(Some(next));
-        if prev == Some(next) {
+        let Some(fade) = room_fill_fade(prev, next) else {
             return;
-        }
+        };
         let Some(layer) = view.layer() else {
             return;
         };
         let color = if in_room { current_room_color() } else { canvas() };
-        // the colour of the song fades, opening the room does not
-        let fade = in_room && prev.is_some_and(|(was_in_room, _)| was_in_room);
         set_layer_background_color(&layer, view, &color, fade);
     }
+}
+
+// song changes fade in the room, opening or switching appearance snaps
+fn room_fill_fade(prev: Option<(bool, LitKey)>, next: (bool, LitKey)) -> Option<bool> {
+    if prev == Some(next) {
+        return None;
+    }
+    let (in_room, next_key) = next;
+    Some(
+        in_room
+            && prev.is_some_and(|(was_in_room, old_key)| was_in_room && old_key.lit != next_key.lit),
+    )
 }
 
 #[derive(Default)]
@@ -1111,5 +1127,20 @@ mod tests {
         ));
         assert!(near(resolve(&room_color(Lit::Quiet), dark), ROOM_FALLBACK_DARK));
         assert!(near(resolve(&room_color(Lit::Quiet), light), ROOM_FALLBACK_LIGHT));
+    }
+
+    #[test]
+    fn changed_appearance_or_contrast_marks_cached_color_stale() {
+        let dark = LitKey { lit: Lit::Plain, dark: true, contrast: false };
+        let light = LitKey { lit: Lit::Plain, dark: false, contrast: false };
+        let light_hc = LitKey { lit: Lit::Plain, dark: false, contrast: true };
+        let quiet_dark = LitKey { lit: Lit::Quiet, dark: true, contrast: false };
+
+        assert_eq!(room_fill_fade(Some((true, dark)), (true, dark)), None);
+        assert_eq!(room_fill_fade(Some((true, dark)), (true, light)), Some(false));
+        assert_eq!(room_fill_fade(Some((true, light)), (true, light_hc)), Some(false));
+        assert_eq!(room_fill_fade(Some((true, dark)), (true, quiet_dark)), Some(true));
+        assert_eq!(room_fill_fade(Some((false, dark)), (true, quiet_dark)), Some(false));
+        assert_eq!(room_fill_fade(Some((false, dark)), (false, light)), Some(false));
     }
 }

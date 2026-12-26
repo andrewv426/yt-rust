@@ -26,8 +26,8 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
-    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions,
+    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSApplication,
+    NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBezierPath, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
     NSMenuItem, NSMenuItemValidation, NSResponder, NSSplitView, NSSplitViewDelegate, NSText,
     NSView, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
@@ -913,11 +913,6 @@ impl Ui {
         send: Rc<dyn Fn(Message)>,
         app: Rc<RefCell<App>>,
     ) -> Self {
-        let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
-        if let Some(ref d) = dark {
-            NSApplication::sharedApplication(mtm).setAppearance(Some(d));
-        }
-
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable
@@ -945,9 +940,6 @@ impl Ui {
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setBackgroundColor(Some(&color_base()));
         unsafe { window.setReleasedWhenClosed(false) };
-        if let Some(ref d) = dark {
-            window.setAppearance(Some(d));
-        }
         window.setFrameAutosaveName(ns_string!("yt-rust.mainWindow"));
 
         let root_view = SurfaceView::new(mtm);
@@ -1812,6 +1804,8 @@ impl Ui {
             let qc_a = self.queue_column.clone();
             let rm_a = self.room.clone();
             let pb_a = self.player_bar.clone();
+            let mh_a = self.modal_host.clone();
+            let sug_a = self.suggestions.clone();
             let ch_a = self.cont_hook.clone();
             let cb_a = apply_layout.clone();
             *self.coordinator.ivars().on_appearance_changed.borrow_mut() =
@@ -1829,6 +1823,8 @@ impl Ui {
                     qc_a.render(&app);
                     rm_a.render(&app);
                     pb_a.render(&app);
+                    mh_a.refresh_appearance();
+                    sug_a.refresh_appearance();
                 }));
             unsafe {
                 NSWorkspace::sharedWorkspace()
