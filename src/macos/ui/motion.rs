@@ -6,7 +6,9 @@ use objc2::{ClassType, Message, msg_send};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSBezierPath, NSColor, NSColorSpace, NSImage, NSView, NSWorkspace,
 };
-use objc2_foundation::{NSNumber, NSPoint, NSRect, NSString, NSValue, ns_string};
+use objc2_foundation::{
+    NSNumber, NSPoint, NSRect, NSString, NSValue, ns_string,
+};
 use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
     CAShapeLayer, CASpringAnimation, CATransaction, kCAFillModeBackwards,
@@ -156,6 +158,76 @@ pub fn set_layer_background_color(
         layer.addAnimation_forKey(&anim, Some(key));
     } else {
         layer.removeAnimationForKey(key);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringState {
+    pub value: f64,
+    pub velocity: f64,
+}
+
+// exact damped spring (mass 1) so retargeting preserves position and speed
+pub fn eval_spring(
+    from: SpringState,
+    target: f64,
+    t: f64,
+    stiffness: f64,
+    damping: f64,
+) -> SpringState {
+    if t <= 0.0 {
+        return from;
+    }
+    let w0 = stiffness.sqrt();
+    let zeta = damping / (2.0 * w0);
+    let x0 = from.value - target;
+    let v0 = from.velocity;
+    let (x, v) = if zeta < 1.0 {
+        let wd = w0 * (1.0 - zeta * zeta).sqrt();
+        let a = x0;
+        let b = (v0 + zeta * w0 * x0) / wd;
+        let decay = (-zeta * w0 * t).exp();
+        let (sin, cos) = (wd * t).sin_cos();
+        (
+            decay * (a * cos + b * sin),
+            decay * ((wd * b - zeta * w0 * a) * cos - (wd * a + zeta * w0 * b) * sin),
+        )
+    } else {
+        let decay = (-w0 * t).exp();
+        let b = v0 + w0 * x0;
+        let x = decay * (x0 + b * t);
+        let v = decay * (b - w0 * (x0 + b * t));
+        (x, v)
+    };
+    SpringState {
+        value: target + x,
+        velocity: v,
+    }
+}
+
+pub fn add_content_enter(layer: &CALayer) {
+    let rise = ns_string!("transform.translation.y");
+    let still = reduce_motion();
+    let (duration, timing) = if still {
+        (REDUCE_MOTION_FADE_DURATION, ease_out_timing())
+    } else {
+        (CONTENT_DURATION, content_timing())
+    };
+    layer.removeAnimationForKey(rise);
+    add_basic_opacity(layer, ns_string!("opacity"), 0.0, 1.0, duration, 0.0, &timing);
+    if !still {
+        add_basic_f64(layer, rise, rise, 6.0, 0.0, duration, 0.0, &timing);
+    }
+}
+
+pub fn add_slide_fade(layer: &CALayer, from_opacity: f32, to_opacity: f32, from_dy: f64, duration: f64) {
+    let slide = ns_string!("transform.translation.y");
+    let timing = ease_out_timing();
+    without_implicit_actions(|| layer.setOpacity(to_opacity));
+    layer.removeAnimationForKey(slide);
+    add_basic_opacity(layer, ns_string!("opacity"), from_opacity, to_opacity, duration, 0.0, &timing);
+    if !reduce_motion() && from_dy != 0.0 {
+        add_basic_f64(layer, slide, slide, from_dy, 0.0, duration, 0.0, &timing);
     }
 }
 

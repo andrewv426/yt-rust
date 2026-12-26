@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSWindow,
 };
 use objc2_foundation::{
-    NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    NSIntersectionRect, NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
 };
 
 /// Pump the main AppKit run loop for `secs` without blocking UI, WebKit, or timers.
@@ -269,7 +269,8 @@ fn check_mouse_reaches(view: &NSView) -> Result<(), String> {
     let Some(content) = view.window().and_then(|w| w.contentView()) else {
         return Ok(());
     };
-    let shown = view.visibleRect();
+    // visibleRect can be larger than a view that does not clip
+    let shown = NSIntersectionRect(view.visibleRect(), view.bounds());
     if shown.size.width <= 0.0 || shown.size.height <= 0.0 {
         return Ok(());
     }

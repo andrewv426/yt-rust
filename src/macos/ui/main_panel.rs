@@ -35,6 +35,7 @@ use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::home::HomeView;
+use super::motion::add_content_enter;
 use super::sheets::RemoveConfirmState;
 use super::theme::{
     ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, color_divider,
@@ -2080,6 +2081,14 @@ fn fill_rounded(x: f64, y: f64, w: f64, h: f64, r: f64) {
 type CbSlot<T> = Rc<RefCell<Option<Box<T>>>>;
 type StateAction<'a> = (&'a str, ButtonStyle, Box<dyn Fn()>);
 
+#[derive(Clone, PartialEq, Eq)]
+enum PageKey {
+    Home,
+    Search(u64),
+    Playlist(PlaylistId),
+    Catalog(u64),
+}
+
 pub struct MainPanel {
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
@@ -2154,6 +2163,7 @@ pub struct MainPanel {
     header_block_h: Rc<Cell<f64>>,
     top_inset: Rc<Cell<f64>>,
     last_announced_state: RefCell<Option<String>>,
+    last_page_key: RefCell<Option<PageKey>>,
     last_write_caps: Cell<(bool, bool)>,
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
@@ -2738,6 +2748,7 @@ impl MainPanel {
             header_block_h: Rc::new(Cell::new(0.0)),
             top_inset: Rc::new(Cell::new(0.0)),
             last_announced_state: RefCell::new(None),
+            last_page_key: RefCell::new(None),
             last_write_caps: Cell::new((true, false)),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
@@ -3381,6 +3392,13 @@ impl MainPanel {
             self.banner_view.setHidden(true);
         }
 
+        let page_key = match (app.catalog.last(), &app.sidebar_selection) {
+            (Some(view), _) => PageKey::Catalog(view.generation.0),
+            (None, SidebarSelection::Home) => PageKey::Home,
+            (None, SidebarSelection::Search) => PageKey::Search(app.search_gen.0),
+            (None, SidebarSelection::Playlist(pid)) => PageKey::Playlist(pid.clone()),
+        };
+
         // 2. Main content based on sidebar_selection
         let current_vid = app.now_playing().map(|e| e.song.video_id.clone());
         let is_playing = matches!(
@@ -3964,6 +3982,12 @@ impl MainPanel {
         if check_bounds && let Some(cb) = self.observer.ivars().on_bounds_changed.borrow().as_ref()
         {
             cb();
+        }
+        let prev_page = self.last_page_key.replace(Some(page_key.clone()));
+        if prev_page.is_some_and(|prev| prev != page_key)
+            && let Some(layer) = self.view.layer()
+        {
+            add_content_enter(&layer);
         }
     }
 

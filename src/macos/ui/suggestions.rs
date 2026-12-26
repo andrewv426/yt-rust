@@ -16,8 +16,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSDictionary, NSMutableAttributedString, NSPoint, NSRange,
-    NSRect, NSSize, NSString, ns_string,
+    NSRect, NSSize, NSString, NSTimer, ns_string,
 };
+use objc2_quartz_core::CALayer;
 
 use crate::app::{App, Message, SidebarSelection};
 use crate::model::{PlaylistId, Song};
@@ -25,6 +26,10 @@ use crate::suggest;
 
 use super::announce_text;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::motion::{
+    HOVER_DURATION, add_slide_fade, presented_opacity, reduce_motion, snapshot_view_contents,
+    without_implicit_actions,
+};
 use super::theme::{
     font_regular, hairline, ink, ink2, inset_rect, install_tracking_area, is_pointer_in_view,
     make_label, raised, selection, symbol_with_color,
@@ -40,6 +45,7 @@ const ART_RADIUS: f64 = 3.0;
 const POP_GAP_Y: f64 = 2.0;
 const WINDOW_MARGIN: f64 = 8.0;
 const MIN_POP_W: f64 = 260.0;
+const CLOSE_DURATION: f64 = 0.08;
 
 #[derive(Clone, PartialEq)]
 enum SuggestionItem {
@@ -367,10 +373,14 @@ pub struct SuggestionsOverlay {
     selected: Cell<Option<usize>>,
     monitor: RefCell<Option<Retained<AnyObject>>>,
     anchor: RefCell<Option<(Weak<NSView>, Weak<NSView>)>>,
+    ghost_layer: Rc<RefCell<Option<Retained<CALayer>>>>,
+    ghost_timer: RefCell<Option<Retained<NSTimer>>>,
+    ghost_gen: Rc<Cell<u64>>,
 }
 
 impl Drop for SuggestionsOverlay {
     fn drop(&mut self) {
+        self.clear_ghost();
         if let Some(tok) = self.monitor.borrow_mut().take() {
             unsafe { NSEvent::removeMonitor(&tok) };
         }
@@ -392,6 +402,9 @@ impl SuggestionsOverlay {
             selected: Cell::new(None),
             monitor: RefCell::new(None),
             anchor: RefCell::new(None),
+            ghost_layer: Rc::new(RefCell::new(None)),
+            ghost_timer: RefCell::new(None),
+            ghost_gen: Rc::new(Cell::new(0)),
         }
     }
 
@@ -399,12 +412,103 @@ impl SuggestionsOverlay {
         self.open.get()
     }
 
-    pub fn close(&self) {
-        if self.open.replace(false) {
-            self.selected.set(None);
-            self.sync_selected_rows();
-            self.view.setHidden(true);
+    fn clear_ghost(&self) -> Option<f32> {
+        self.ghost_gen.set(self.ghost_gen.get().wrapping_add(1));
+        if let Some(timer) = self.ghost_timer.borrow_mut().take() {
+            timer.invalidate();
         }
+        let layer = self.ghost_layer.borrow_mut().take()?;
+        let op = presented_opacity(&layer);
+        without_implicit_actions(|| {
+            layer.removeAllAnimations();
+            layer.removeFromSuperlayer();
+        });
+        Some(op)
+    }
+
+    fn animate_open(&self) {
+        let from_op = self.clear_ghost().unwrap_or(0.0);
+        let from_dy = if reduce_motion() {
+            0.0
+        } else {
+            -4.0 * (1.0 - from_op as f64)
+        };
+        if let Some(layer) = self.view.layer() {
+            add_slide_fade(&layer, from_op, 1.0, from_dy, HOVER_DURATION);
+        }
+    }
+
+    fn spawn_close_ghost(&self, from_op: f32) {
+        let Some((_, root_w)) = self.anchor.borrow().clone() else {
+            return;
+        };
+        let Some(root) = root_w.load() else {
+            return;
+        };
+        let Some(root_layer) = root.layer() else {
+            return;
+        };
+        let bounds = self.view.bounds();
+        let frame = self.view.frame();
+        if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 || from_op <= 0.01 {
+            return;
+        }
+        let Some(picture) = snapshot_view_contents(&self.view, bounds) else {
+            return;
+        };
+        let ghost = CALayer::new();
+        let dark = self.view.effectiveAppearance().name().to_string().contains("Dark");
+        let black = NSColor::blackColor().CGColor();
+        without_implicit_actions(|| {
+            ghost.setFrame(frame);
+            ghost.setCornerRadius(POP_RADIUS);
+            ghost.setMasksToBounds(false);
+            ghost.setShadowColor(Some(&black));
+            ghost.setShadowOpacity(if dark { 0.45 } else { 0.13 });
+            ghost.setShadowRadius(16.0);
+            ghost.setShadowOffset(NSSize::new(0.0, 8.0));
+            unsafe { ghost.setContents(Some(&picture)) };
+            ghost.setOpacity(from_op);
+            root_layer.addSublayer(&ghost);
+        });
+        let token = self.ghost_gen.get().wrapping_add(1);
+        self.ghost_gen.set(token);
+        *self.ghost_layer.borrow_mut() = Some(ghost.clone());
+        add_slide_fade(&ghost, from_op, 0.0, 0.0, CLOSE_DURATION);
+        let gen_ref = self.ghost_gen.clone();
+        let slot = self.ghost_layer.clone();
+        let done = RcBlock::new(move |_t: NonNull<NSTimer>| {
+            if gen_ref.get() == token
+                && let Some(layer) = slot.borrow_mut().take()
+            {
+                without_implicit_actions(|| {
+                    layer.removeFromSuperlayer();
+                });
+            }
+        });
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(CLOSE_DURATION, false, &done)
+        };
+        *self.ghost_timer.borrow_mut() = Some(timer);
+    }
+
+    pub fn close(&self) {
+        if !self.open.replace(false) {
+            return;
+        }
+        let from_op = self
+            .view
+            .layer()
+            .map(|l| presented_opacity(&l))
+            .unwrap_or(1.0);
+        self.clear_ghost();
+        self.selected.set(None);
+        self.sync_selected_rows();
+        self.spawn_close_ghost(from_op);
+        if let Some(layer) = self.view.layer() {
+            without_implicit_actions(|| layer.removeAllAnimations());
+        }
+        self.view.setHidden(true);
     }
 
     pub fn open_for_query(self: &Rc<Self>, query: &str, app: &App, select_first: bool) -> bool {
@@ -425,6 +529,9 @@ impl SuggestionsOverlay {
         self.open.set(true);
         self.view.setHidden(false);
         self.relayout_from_anchor();
+        if !was_open {
+            self.animate_open();
+        }
 
         if select_first {
             self.set_selected(Some(0), true);
@@ -454,6 +561,9 @@ impl SuggestionsOverlay {
         self.open.set(true);
         self.view.setHidden(false);
         self.relayout_from_anchor();
+        if !was_open {
+            self.animate_open();
+        }
     }
 
     /// Re-sync open suggestions on app render without closing, stealing focus, or moving selection.
@@ -536,29 +646,31 @@ impl SuggestionsOverlay {
         let content_h = self.content_height();
         let max_h = (root_h - pop_y - WINDOW_MARGIN).max(0.0);
         let pop_h = content_h.min(max_h);
-        self.view
-            .setFrame(NSRect::new(NSPoint::new(pop_x, pop_y), NSSize::new(pop_w, pop_h)));
+        without_implicit_actions(|| {
+            self.view
+                .setFrame(NSRect::new(NSPoint::new(pop_x, pop_y), NSSize::new(pop_w, pop_h)));
 
-        let inner_w = (pop_w - POP_PAD * 2.0).max(0.0);
-        let mut y = POP_PAD;
-        for slot in self.slots.borrow().iter() {
-            match slot {
-                LayoutSlot::Header(label) => {
-                    label.setFrame(NSRect::new(
-                        NSPoint::new(POP_PAD + 8.0, y + 8.0),
-                        NSSize::new((inner_w - 16.0).max(0.0), 14.0),
-                    ));
-                    y += HEADER_H;
-                }
-                LayoutSlot::Row(row) => {
-                    row.layout(NSRect::new(
-                        NSPoint::new(POP_PAD, y),
-                        NSSize::new(inner_w, ROW_H),
-                    ));
-                    y += ROW_H;
+            let inner_w = (pop_w - POP_PAD * 2.0).max(0.0);
+            let mut y = POP_PAD;
+            for slot in self.slots.borrow().iter() {
+                match slot {
+                    LayoutSlot::Header(label) => {
+                        label.setFrame(NSRect::new(
+                            NSPoint::new(POP_PAD + 8.0, y + 8.0),
+                            NSSize::new((inner_w - 16.0).max(0.0), 14.0),
+                        ));
+                        y += HEADER_H;
+                    }
+                    LayoutSlot::Row(row) => {
+                        row.layout(NSRect::new(
+                            NSPoint::new(POP_PAD, y),
+                            NSSize::new(inner_w, ROW_H),
+                        ));
+                        y += ROW_H;
+                    }
                 }
             }
-        }
+        });
     }
 
     pub fn install_event_monitor(
