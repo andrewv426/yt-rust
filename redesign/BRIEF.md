@@ -26,12 +26,13 @@ Goal: rebuild the yt-rust interface so it is minimal, with taste in how it moves
 - `cargo test --locked` passes. `cargo clippy --locked --all-targets` adds no warnings in lines you wrote.
 - If you changed anything visible, run `Scripts/vm-selftest.sh`. It runs in a headless VM. Open the screenshots it writes under `.build/vm-selftest/` and compare them with `redesign/shots/`.
 - The VM is shared. "Another test runner is using flotion-test" (exit 2) means wait a minute and run it again. Never stop someone else's run.
-- The guest cannot reach YouTube's image and audio servers at the moment, though the host can. Until the lead says otherwise, plain `main` scores 8 of 9: `playback, queue, transport, and visibility` fails with "timed out waiting for live audio playback advancing", and covers show as placeholders. Do not rerun for that. Every other check must pass, and a playback failure with any other message is yours to explain. Say in your report that playback and covers are unverified.
+- The guest can reach YouTube most of the time, but not always. Only "playback, queue, transport, and visibility" may use the network. If only that step fails, and the app log says "error sending request", run it once more and report both results. Any other failure is yours to explain. New steps must use the fixtures and must pass without a network.
+- A step must not depend on what an earlier step left open or selected. Set the state you need at the start.
 - Do not `cd` into another checkout. Only your own.
 - Never launch the app, open a window, take a screenshot or send input on the host Mac. Everything visible happens in the VM.
 
 ## Finish
 
-- Commit on your branch in small, plain commits (`feat(ui): ...`). No `Co-Authored-By` line and no mention of an AI tool.
+- Commit on your branch in small, plain commits (`feat(ui): ...`). No `Co-Authored-By` line and no mention of an AI tool. Your tool may add such a line by itself. Run `git log --format=%B feat/redesign..` before you finish, and amend any commit that has one.
 - Do not push, open a PR, or merge. The lead merges.
 - Report: branch and head commit, what changed, the exact result of each check, screenshot paths, and anything you left out or are unsure about. Do not claim a check you did not run.
