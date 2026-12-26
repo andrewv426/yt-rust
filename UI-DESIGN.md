@@ -424,7 +424,7 @@ The unreadable-response state and the empty state must never be confused. Their 
 | S-6 | Submit a nonsense query (for example `qqxzv zzkkjw 0000`). | The empty state reads “No songs found” and is not the error state. |
 | S-7 | Make the search fixture return a network failure on the first submit and results on retry. Press `content.state.action`. | The first submit shows “Can’t reach YouTube Music”. After Try Again, results appear. |
 | S-8 | Press Space in `search.field`. | A space is inserted, and playback state does not change. |
-| S-9 | Open a playlist, then click `search.field`. | The main panel returns to the previous results with the same query. |
+| S-9 | Open a playlist, click `search.field`, then press Return. | The click keeps the playlist open and focuses the field. Return shows the results for the query. |
 
 The unreadable-response state is covered by parser tests with a fixture, not by the VM run.
 

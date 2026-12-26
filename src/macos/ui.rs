@@ -959,11 +959,7 @@ impl Ui {
         }
         {
             let tb_f = topbar.clone();
-            let send_f = send.clone();
-            main_panel.set_on_focus_search(move || {
-                send_f(Message::SelectSidebar(SidebarSelection::Search));
-                tb_f.focus_search();
-            });
+            main_panel.set_on_focus_search(move || tb_f.focus_search());
         }
 
         let queue_column = Rc::new(QueueColumn::new(
@@ -1480,12 +1476,9 @@ impl Ui {
 
         // Menu callbacks
         {
-            let send = self.send.clone();
             let tb_f = self.topbar.clone();
-            *self.coordinator.ivars().on_focus_search.borrow_mut() = Some(Box::new(move || {
-                send(Message::SelectSidebar(SidebarSelection::Search));
-                tb_f.focus_search();
-            }));
+            *self.coordinator.ivars().on_focus_search.borrow_mut() =
+                Some(Box::new(move || tb_f.focus_search()));
         }
         {
             let cb = on_toggle_collapse;

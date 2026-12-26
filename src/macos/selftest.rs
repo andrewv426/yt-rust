@@ -747,11 +747,28 @@ impl SelfTestRunner {
             table.viewAtColumn_row_makeIfNecessary(column, 0, false)?.subviews().firstObject()
         };
         let original_title = drive_title().ok_or("missing first Drive title view")?;
-        // S-9: focus search.field to return to previous search results.
+        // S-9: clicking search.field keeps the playlist open, and Return shows the results.
         let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
             .ok_or("missing search.field")?;
-        appkit::focus_view(&self.window, &search_field);
-        appkit::wait_until("returned to search view", Duration::from_secs(3), || {
+        for how in ["click", "menu"] {
+            self.window.makeFirstResponder(None);
+            if how == "click" {
+                appkit::click_view_at_fraction(self.mtm, &self.window, &search_field, 0.5, 0.5)?;
+            } else {
+                appkit::invoke_menu_item_by_title(self.mtm, &["Search"])?;
+            }
+            appkit::pump_run_loop(0.3);
+            if !appkit::is_view_focused(&self.window, &search_field) {
+                return Err(format!("search.field has no focus after {how}"));
+            }
+            if !appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header")
+                .is_some_and(|v| appkit::extract_text(&v).contains("Drive"))
+            {
+                return Err(format!("focusing search.field by {how} left the open playlist"));
+            }
+        }
+        appkit::submit_search_field(&self.window, &search_field, "playable")?;
+        appkit::wait_until("search results after Return", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "content.header").is_none()
                 && self.content_table().is_ok_and(|t| {
                     appkit::table_row_count(&t) > 0

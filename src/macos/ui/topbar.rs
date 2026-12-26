@@ -423,7 +423,6 @@ pub struct TopBar {
     cond_anim_gen: Rc<Cell<u64>>,
     cond_is_catalog: Rc<Cell<bool>>,
     cond_title: RefCell<String>,
-    last_sidebar_is_search: Rc<Cell<bool>>,
 }
 
 impl TopBar {
@@ -481,12 +480,9 @@ impl TopBar {
             }));
         }
 
-        let last_sidebar_is_search = Rc::new(Cell::new(true));
         {
             let box_weak = Weak::from_retained(&search_box);
             let icon_weak = Weak::from_retained(&search_icon);
-            let send_focus = send.clone();
-            let is_search_flag = last_sidebar_is_search.clone();
             *search_field.ivars().on_focus.borrow_mut() = Some(Box::new(move |focused| {
                 if let Some(b) = box_weak.load() {
                     b.set_focused(focused);
@@ -494,15 +490,10 @@ impl TopBar {
                 if let Some(ic) = icon_weak.load() {
                     set_search_icon_focused(&ic, focused);
                 }
-                if focused && !is_search_flag.get() {
-                    send_focus(Message::SelectSidebar(SidebarSelection::Search));
-                }
             }));
         }
 
         {
-            let send_click = send.clone();
-            let is_search_flag = last_sidebar_is_search.clone();
             let field_weak = Weak::from_retained(&search_field);
             *search_field.ivars().on_mouse_down.borrow_mut() = Some(Box::new(move || {
                 if let Some(field) = field_weak.load()
@@ -510,16 +501,11 @@ impl TopBar {
                 {
                     cb();
                 }
-                if !is_search_flag.get() {
-                    send_click(Message::SelectSidebar(SidebarSelection::Search));
-                }
             }));
         }
 
         {
-            let send_box_click = send.clone();
             let field_weak = Weak::from_retained(&search_field);
-            let is_search_flag = last_sidebar_is_search.clone();
             *search_box.ivars().on_click.borrow_mut() = Some(Box::new(move || {
                 if let Some(field) = field_weak.load() {
                     if let Some(win) = field.window() {
@@ -528,9 +514,6 @@ impl TopBar {
                     if let Some(cb) = field.ivars().on_open_suggestions.borrow().as_ref() {
                         cb();
                     }
-                }
-                if !is_search_flag.get() {
-                    send_box_click(Message::SelectSidebar(SidebarSelection::Search));
                 }
             }));
         }
@@ -589,7 +572,6 @@ impl TopBar {
             cond_anim_gen: Rc::new(Cell::new(0)),
             cond_is_catalog,
             cond_title: RefCell::new(String::new()),
-            last_sidebar_is_search,
         }
     }
 
@@ -764,9 +746,6 @@ impl TopBar {
     }
 
     pub fn render(&self, app: &App) {
-        let is_search = matches!(app.sidebar_selection, SidebarSelection::Search);
-        self.last_sidebar_is_search.set(is_search);
-
         // Sync search field text without disrupting active typing
         let current_ui = self.search_field.stringValue().to_string();
         if current_ui != app.search_input {
