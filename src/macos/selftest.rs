@@ -137,6 +137,7 @@ impl SelfTestRunner {
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
         self.run_step("player strip states", Self::check_player_strip_states);
         self.run_step("listening room, queue column, and keyboard reorder", Self::check_room_and_queue_ui);
+        self.run_step("panel spring, quick toggle, and queue drag auto-scroll", Self::check_panels_motion);
         self.run_step("cover accent, paused drain, morph flight, focus ring, and selection", Self::check_accent_and_focus);
         // ends with an expired account, so nothing that edits playlists can follow it
         self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
@@ -1548,6 +1549,14 @@ impl SelfTestRunner {
         appkit::wait_until("room closed for rail check", Duration::from_secs(3), || {
             appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_none()
         })?;
+        // wait for the sidebar/queue spring to settle at the minimum width
+        appkit::wait_until("sidebar rail and queue settled at min width", Duration::from_secs(2), || {
+            let lib_ok = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel")
+                .is_some_and(|v| v.frame().size.width <= 80.0);
+            let q_ok = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
+                .is_some_and(|v| (v.frame().size.width - 296.0).abs() <= 1.0);
+            lib_ok && q_ok
+        })?;
 
         let library_panel = appkit::find_visible_view_by_id(self.mtm, &self.window, "library.panel")
             .ok_or("missing library.panel at minimum size")?;
@@ -1807,6 +1816,211 @@ impl SelfTestRunner {
         let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
 
         Ok(format!("{room_shot}, {room_q_shot}, {queue_shot}, {min_q_shot}, {min_room_q_shot}"))
+    }
+
+    fn capture_immediate(&self, filename: &str) -> Result<String, String> {
+        use objc2_app_kit::NSBitmapImageFileType;
+        use objc2_foundation::NSDictionary;
+
+        let content = self
+            .window
+            .contentView()
+            .ok_or("window has no contentView")?;
+        let bounds = content.bounds();
+        let rep = content
+            .bitmapImageRepForCachingDisplayInRect(bounds)
+            .ok_or("failed to allocate snapshot bitmap")?;
+        content.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+        let props: Retained<
+            NSDictionary<objc2_app_kit::NSBitmapImageRepPropertyKey, objc2::runtime::AnyObject>,
+        > = NSDictionary::new();
+        let data = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+            .ok_or("failed to encode mid-move PNG")?;
+        fs::write(self.out_dir.join(filename), data.to_vec()).map_err(|e| e.to_string())?;
+        Ok(filename.to_string())
+    }
+
+    fn check_panels_motion(&mut self) -> Result<String, String> {
+        use crate::macos::ui::{panel_link_running, take_panel_tick_max_us};
+        use objc2_app_kit::{NSEvent, NSEventType};
+        use objc2_foundation::NSProcessInfo;
+
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        if appkit::find_visible_view_by_id(self.mtm, &self.window, "library.playlist.PL_DRIVE_001")
+            .is_some()
+        {
+            let _ = appkit::select_table_row_by_cell_id(
+                self.mtm,
+                &self.window,
+                "library.panel",
+                "library.playlist.PL_DRIVE_001",
+            );
+        }
+        (self.dispatch)(Message::SetRoomOpen(false));
+        (self.dispatch)(Message::SetQueueOpen(false));
+        appkit::wait_until("queue closed before motion check", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane").is_none()
+                && !panel_link_running()
+        })?;
+
+        let make_song = |i: usize| Song {
+            video_id: VideoId(format!("MOTION_{i:02}")),
+            title: format!("Motion Track {i:02}"),
+            thumbnail_url: None,
+            artists: vec![Credit::unlinked("Test Artist")],
+            album: Some(Credit::unlinked("Test Album")),
+            duration_secs: Some(180),
+        };
+        let songs: Vec<Song> = (0..40).map(make_song).collect();
+        self.set_player_state(songs[0].clone(), FixturePlayback::Paused, 0.0, 180.0);
+        (self.dispatch)(Message::AddToQueue(songs[1..].to_vec()));
+        appkit::pump_run_loop(0.1);
+
+        // toggle queue open and sample width at ~100 ms and ~1 s
+        let _ = take_panel_tick_max_us();
+        (self.dispatch)(Message::SetQueueOpen(true));
+        appkit::pump_run_loop(0.10);
+        let mid_w = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
+            .map(|v| v.frame().size.width)
+            .unwrap_or(0.0);
+        if mid_w <= 1.0 || mid_w >= 295.0 {
+            return Err(format!("queue width at 100 ms should be between 0 and 296, got {mid_w:.1}"));
+        }
+        let mid_shot = self.capture_immediate("50-queue-mid-move.png")?;
+
+        appkit::pump_run_loop(0.90);
+        let end_w = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
+            .map(|v| v.frame().size.width)
+            .unwrap_or(0.0);
+        if (end_w - 296.0).abs() > 1.0 {
+            return Err(format!("queue width at 1 s should be 296, got {end_w:.1}"));
+        }
+        if panel_link_running() {
+            return Err("display link still running after queue settled".into());
+        }
+
+        // toggle twice quickly and confirm it ends in the final requested state (open)
+        (self.dispatch)(Message::SetQueueOpen(false));
+        appkit::pump_run_loop(0.08);
+        (self.dispatch)(Message::SetQueueOpen(true));
+        appkit::wait_until("quick double toggle settled open", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
+                .is_some_and(|v| (v.frame().size.width - 296.0).abs() <= 1.0)
+                && !panel_link_running()
+        })?;
+
+        // drag row 1 down to the bottom edge of the 40-song queue and verify auto-scroll
+        let q_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
+            .ok_or("missing queue.table for drag scroll check")?;
+        let q_table = appkit::resolve_table_view(&q_view).ok_or("queue.table not NSTableView")?;
+        if appkit::table_row_count(&q_table) != 40 {
+            return Err(format!("expected 40 queue rows, got {}", appkit::table_row_count(&q_table)));
+        }
+        q_table.scrollRowToVisible(0);
+        appkit::pump_run_loop(0.1);
+        let scroll_view = q_table
+            .enclosingScrollView()
+            .ok_or("queue.table has no enclosingScrollView")?;
+        let clip = scroll_view.contentView();
+        let before_y = clip.bounds().origin.y;
+
+        let row1 = q_table.rectOfRow(1);
+        let start_local = objc2_foundation::NSPoint::new(row1.origin.x + 60.0, row1.origin.y + 23.0);
+        let start_pt = q_table.convertPoint_toView(start_local, None);
+        let drag_start_pt = q_table.convertPoint_toView(
+            objc2_foundation::NSPoint::new(start_local.x, start_local.y + 12.0),
+            None,
+        );
+        let cb = clip.bounds();
+        let edge_pt = clip.convertPoint_toView(
+            objc2_foundation::NSPoint::new(cb.origin.x + 60.0, cb.origin.y + cb.size.height - 4.0),
+            None,
+        );
+
+        let win = self.window.clone();
+        let win_num = win.windowNumber();
+        let app = NSApplication::sharedApplication(self.mtm);
+        let uptime = NSProcessInfo::processInfo().systemUptime();
+        let down = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            start_pt,
+            NSEventModifierFlags::empty(),
+            uptime,
+            win_num,
+            None,
+            10,
+            1,
+            1.0,
+        )
+        .ok_or("failed to create drag mouseDown")?;
+
+        fn post_ev(
+            app: &NSApplication,
+            kind: NSEventType,
+            pt: objc2_foundation::NSPoint,
+            uptime: f64,
+            win_num: isize,
+            dt: f64,
+        ) {
+            if let Some(ev) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind,
+                pt,
+                NSEventModifierFlags::empty(),
+                uptime + dt,
+                win_num,
+                None,
+                10,
+                1,
+                if kind == NSEventType::LeftMouseUp { 0.0 } else { 1.0 },
+            ) {
+                app.postEvent_atStart(&ev, false);
+            }
+        }
+
+        let app1 = app.clone();
+        let b1 = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+            post_ev(&app1, NSEventType::LeftMouseDragged, drag_start_pt, uptime, win_num, 0.02);
+        });
+        let app2 = app.clone();
+        let b2 = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+            post_ev(&app2, NSEventType::LeftMouseDragged, edge_pt, uptime, win_num, 0.05);
+        });
+        let app3 = app.clone();
+        let b3 = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| {
+            post_ev(&app3, NSEventType::LeftMouseUp, edge_pt, uptime, win_num, 0.45);
+        });
+        unsafe {
+            let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.02, false, &b1);
+            let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, false, &b2);
+            let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.45, false, &b3);
+        }
+        win.sendEvent(&down);
+        appkit::pump_run_loop(0.15);
+
+        let after_y = clip.bounds().origin.y;
+        if after_y <= before_y + 20.0 {
+            return Err(format!(
+                "queue drag near bottom edge did not scroll: before_y={before_y:.1}, after_y={after_y:.1}"
+            ));
+        }
+        let scrolled_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "51-queue-drag-scrolled.png",
+        )?;
+
+        // leave queue closed with no display link active
+        (self.dispatch)(Message::SetQueueOpen(false));
+        appkit::wait_until("queue closed after motion check", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane").is_none()
+                && !panel_link_running()
+        })?;
+        let tick_max_ms = take_panel_tick_max_us() as f64 / 1000.0;
+        (self.dispatch)(Message::ClearQueue);
+
+        Ok(format!(
+            "mid_w={mid_w:.1}, end_w={end_w:.1}, tick_max={tick_max_ms:.2}ms, scroll={before_y:.1}->{after_y:.1}, {mid_shot}, {scrolled_shot}"
+        ))
     }
 
     fn seam_layers(&self) -> Result<(Retained<CALayer>, Retained<CALayer>), String> {
