@@ -779,6 +779,18 @@ pub fn is_dark_appearance(window: &NSWindow) -> bool {
     name.contains("Dark")
 }
 
+pub fn layer_bg_srgb(layer: &objc2_quartz_core::CALayer) -> Option<(f64, f64, f64, f64)> {
+    let cg = layer.backgroundColor()?;
+    let ns = objc2_app_kit::NSColor::colorWithCGColor(&cg)?;
+    let rgb = ns.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    Some((
+        rgb.redComponent(),
+        rgb.greenComponent(),
+        rgb.blueComponent(),
+        rgb.alphaComponent(),
+    ))
+}
+
 /// Capture the window via macOS `screencapture` and verify PNG decoding, dimensions, and dark content.
 pub fn capture_and_verify_screenshot(
     window: &NSWindow,
@@ -874,9 +886,16 @@ fn capture_and_verify_window(
         return Err(format!("could not sample pixels from {}", path.display()));
     }
     let avg_lum = sum_lum / samples as f64;
-    if avg_lum > 0.45 {
+    if is_dark_appearance(window) {
+        if avg_lum > 0.45 {
+            return Err(format!(
+                "screenshot {} appears too bright for dark UI (avg_lum={avg_lum:.3})",
+                path.display()
+            ));
+        }
+    } else if avg_lum < 0.50 {
         return Err(format!(
-            "screenshot {} appears too bright for dark UI (avg_lum={avg_lum:.3})",
+            "screenshot {} appears too dark for light UI (avg_lum={avg_lum:.3})",
             path.display()
         ));
     }

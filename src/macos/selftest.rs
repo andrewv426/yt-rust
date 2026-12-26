@@ -11,7 +11,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow};
+use objc2_app_kit::{NSAppearanceCustomization, NSApplication, NSEventModifierFlags, NSWindow};
 use objc2_foundation::{NSSize, NSTimer, ns_string};
 use objc2_quartz_core::CALayer;
 
@@ -140,6 +140,7 @@ impl SelfTestRunner {
         self.run_step("room flight, mid-flight reversal, resize, and track slides", Self::check_room_motion);
         self.run_step("panel spring, quick toggle, and queue drag auto-scroll", Self::check_panels_motion);
         self.run_step("cover accent, paused drain, morph flight, focus ring, and selection", Self::check_accent_and_focus);
+        self.run_step("live appearance switch updates layers, room, picker, and suggestions", Self::check_live_appearance_switch);
         // ends with an expired account, so nothing that edits playlists can follow it
         self.run_step("page states, banner, scrolled header, and reconnect states", Self::check_page_states);
 
@@ -166,8 +167,22 @@ impl SelfTestRunner {
         if !self.window.isVisible() {
             return Err("main window is not visible".to_string());
         }
-        if !appkit::is_dark_appearance(&self.window) {
-            return Err("window appearance is not DarkAqua".to_string());
+        let want_dark = match std::env::var("YTRUST_SELFTEST_APPEARANCE").as_deref() {
+            Ok("light") => false,
+            Ok("dark") => true,
+            _ => {
+                let app_look = NSApplication::sharedApplication(self.mtm)
+                    .effectiveAppearance()
+                    .name()
+                    .to_string();
+                app_look.contains("Dark")
+            }
+        };
+        let is_dark = appkit::is_dark_appearance(&self.window);
+        if is_dark != want_dark {
+            let expected = if want_dark { "DarkAqua" } else { "Aqua" };
+            let actual = self.window.effectiveAppearance().name().to_string();
+            return Err(format!("expected window appearance {expected}, got {actual}"));
         }
         let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
             .ok_or("missing visible search.field")?;
@@ -2662,6 +2677,219 @@ impl SelfTestRunner {
 
         Ok(format!(
             "{red_shot}, {blue_shot}, {grey_shot}, {paused_shot}, {focus_shot}, {sel_shot}, {room_shot}, {room_paused_shot}"
+        ))
+    }
+
+    fn check_live_appearance_switch(&mut self) -> Result<String, String> {
+        use objc2_app_kit::{
+            NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        };
+        use crate::macos::ui::accent::{Lit, current_lit};
+
+        struct RestoreAppearance {
+            mtm: MainThreadMarker,
+            original: Option<Retained<NSAppearance>>,
+        }
+        impl Drop for RestoreAppearance {
+            fn drop(&mut self) {
+                NSApplication::sharedApplication(self.mtm)
+                    .setAppearance(self.original.as_deref());
+                appkit::pump_run_loop(0.15);
+            }
+        }
+
+        let lum = |c: (f64, f64, f64, f64)| 0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2;
+
+        let app = NSApplication::sharedApplication(self.mtm);
+        let original = app.appearance();
+        let start_dark = appkit::is_dark_appearance(&self.window);
+        let _restore = RestoreAppearance {
+            mtm: self.mtm,
+            original: original.clone(),
+        };
+
+        let red_path = write_solid_png(&self.out_dir.join("fixture-red-live.png"), [220, 40, 40, 255])?;
+        let red_song = Song {
+            video_id: VideoId("FGBhQbmPwH8".to_string()),
+            title: "One More Time".to_string(),
+            thumbnail_url: Some(red_path),
+            artists: vec![Credit::unlinked("Daft Punk")],
+            album: Some(Credit::unlinked("Discovery")),
+            duration_secs: Some(243),
+        };
+
+        let _ = appkit::resize_window(&self.window, 1180.0, 740.0);
+        (self.dispatch)(Message::SetRoomOpen(false));
+        (self.dispatch)(Message::SetQueueOpen(true));
+        let _ = appkit::select_table_row_by_cell_id(
+            self.mtm,
+            &self.window,
+            "library.panel",
+            "library.playlist.PL_DRIVE_001",
+        );
+        self.set_player_state(red_song.clone(), FixturePlayback::Playing, 74.0, 243.0);
+        appkit::wait_until("red cover accent ready", Duration::from_secs(5), || {
+            matches!(current_lit(), Lit::Cover(a) if a.lit_dark.r > a.lit_dark.g)
+        })?;
+        appkit::pump_run_loop(0.75);
+
+        let bar_art = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.artwork")
+            .ok_or("missing bar.artwork")?;
+        let strip_layer = unsafe { bar_art.superview() }
+            .and_then(|v| v.layer())
+            .ok_or("missing strip layer")?;
+        let seam = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.seek")
+            .ok_or("missing transport.seek")?;
+        let seam_subs = seam
+            .layer()
+            .and_then(|l| unsafe { l.sublayers() })
+            .ok_or("missing seam sublayers")?;
+        let rail_layer = seam_subs.iter().nth(0).ok_or("missing seam rail layer")?;
+        let fill_layer = seam_subs.iter().nth(1).ok_or("missing seam fill layer")?;
+        let queue_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.pane")
+            .ok_or("missing queue.pane")?;
+        let queue_layer = queue_view.layer().ok_or("missing queue layer")?;
+
+        let strip_before = appkit::layer_bg_srgb(&strip_layer)
+            .ok_or("strip layer has no backgroundColor before switch")?;
+        let rail_before = appkit::layer_bg_srgb(&rail_layer)
+            .ok_or("seam rail layer has no backgroundColor before switch")?;
+        let fill_before = appkit::layer_bg_srgb(&fill_layer)
+            .ok_or("seam fill layer has no backgroundColor before switch")?;
+        let queue_before = appkit::layer_bg_srgb(&queue_layer)
+            .ok_or("queue layer has no backgroundColor before switch")?;
+
+        let target_name = if start_dark {
+            unsafe { NSAppearanceNameAqua }
+        } else {
+            unsafe { NSAppearanceNameDarkAqua }
+        };
+        let target_look = NSAppearance::appearanceNamed(target_name)
+            .ok_or("could not load target appearance")?;
+        app.setAppearance(Some(&target_look));
+        appkit::pump_run_loop(0.35);
+
+        let after_dark = appkit::is_dark_appearance(&self.window);
+        if after_dark == start_dark {
+            return Err(format!("window did not switch appearance live (still dark={after_dark})"));
+        }
+
+        let strip_after = appkit::layer_bg_srgb(&strip_layer)
+            .ok_or("strip layer has no backgroundColor after switch")?;
+        let rail_after = appkit::layer_bg_srgb(&rail_layer)
+            .ok_or("seam rail layer has no backgroundColor after switch")?;
+        let fill_after = appkit::layer_bg_srgb(&fill_layer)
+            .ok_or("seam fill layer has no backgroundColor after switch")?;
+        let queue_after = appkit::layer_bg_srgb(&queue_layer)
+            .ok_or("queue layer has no backgroundColor after switch")?;
+
+        let (b_lum, a_lum) = (lum(strip_before), lum(strip_after));
+        let (qb_lum, qa_lum) = (lum(queue_before), lum(queue_after));
+        if after_dark {
+            if a_lum > 0.08 || qa_lum > 0.08 || lum(rail_after) < 0.70 || lum(fill_after) <= lum(fill_before) {
+                return Err(format!(
+                    "switched to dark but layers stayed light: strip={strip_after:?}, queue={queue_after:?}, rail={rail_after:?}, fill={fill_before:?}->{fill_after:?}"
+                ));
+            }
+        } else if a_lum < 0.85 || qa_lum < 0.85 || lum(rail_after) > 0.25 || lum(fill_after) >= lum(fill_before) {
+            return Err(format!(
+                "switched to light but layers stayed dark: strip={strip_after:?}, queue={queue_after:?}, rail={rail_after:?}, fill={fill_before:?}->{fill_after:?}"
+            ));
+        }
+        let playlist_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "60-live-switch-playlist.png",
+        )?;
+
+        (self.dispatch)(Message::SetRoomOpen(true));
+        appkit::wait_until("room open after switch", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane").is_some()
+        })?;
+        appkit::pump_run_loop(0.35);
+        let room_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "player.pane")
+            .ok_or("missing player.pane")?;
+        let room_layer = room_view.layer().ok_or("missing room layer")?;
+        let room_bg = appkit::layer_bg_srgb(&room_layer)
+            .ok_or("room layer has no backgroundColor")?;
+        let room_lum = lum(room_bg);
+        if after_dark && room_lum > 0.15 {
+            return Err(format!("room layer stayed light after switch to dark: {room_bg:?}"));
+        }
+        if !after_dark && room_lum < 0.65 {
+            return Err(format!("room layer stayed dark after switch to light: {room_bg:?}"));
+        }
+        let room_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "61-live-switch-room.png",
+        )?;
+        (self.dispatch)(Message::SetRoomOpen(false));
+        appkit::wait_until("room closed after switch", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add").is_some()
+        })?;
+        appkit::pump_run_loop(0.25);
+
+        let add_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.add")
+            .ok_or("missing bar.add")?;
+        appkit::click_control(&add_btn)?;
+        appkit::wait_until("picker open after switch", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .is_some()
+        })?;
+        let pop_view = appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+            .ok_or("missing popover.addToPlaylist")?;
+        let pop_win = pop_view.window().ok_or("picker has no window")?;
+        if appkit::is_dark_appearance(&pop_win) != after_dark {
+            return Err(format!(
+                "picker popover did not follow switched appearance: {}",
+                pop_win.effectiveAppearance().name()
+            ));
+        }
+        let picker_shot = appkit::capture_and_verify_overlay_screenshot(
+            &pop_win,
+            &self.out_dir,
+            "62-live-switch-picker.png",
+        )?;
+        appkit::send_key_event(&pop_win, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::wait_until("picker closed after switch", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "popover.addToPlaylist")
+                .is_none()
+        })?;
+        appkit::pump_run_loop(0.25);
+
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::focus_view(&self.window, &search_field);
+        appkit::set_text_field_value(&self.window, &search_field, "daft")?;
+        appkit::wait_until("suggestions open after switch", Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "search.suggestions")
+                .is_some()
+        })?;
+        let sug_shot = appkit::capture_and_verify_screenshot(
+            &self.window,
+            &self.out_dir,
+            "63-live-switch-suggestions.png",
+        )?;
+        appkit::send_key_event(&self.window, "\u{1b}", 53, NSEventModifierFlags::empty())?;
+        appkit::set_text_field_value(&self.window, &search_field, "")?;
+        (self.dispatch)(Message::SetQueueOpen(false));
+        let _ = self.window.makeFirstResponder(None);
+
+        app.setAppearance(original.as_deref());
+        appkit::pump_run_loop(0.25);
+        let strip_restored = appkit::layer_bg_srgb(&strip_layer)
+            .ok_or("strip layer has no backgroundColor after restore")?;
+        if (lum(strip_restored) - b_lum).abs() > 0.05 {
+            return Err(format!(
+                "strip layer did not revert after restoring appearance: before={b_lum:.3}, restored={:.3}",
+                lum(strip_restored)
+            ));
+        }
+        let _ = rail_before;
+        let _ = qb_lum;
+        Ok(format!(
+            "strip lum {b_lum:.3}->{a_lum:.3}, room lum {room_lum:.3}, {playlist_shot}, {room_shot}, {picker_shot}, {sug_shot}"
         ))
     }
 }
