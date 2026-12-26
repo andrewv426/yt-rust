@@ -238,10 +238,10 @@ The app follows the system appearance. Every value is in `src/macos/ui/theme.rs`
 
 | Colour | Dark | Light |
 |---|---|---|
-| Accent | OKLab L 0.80, chroma 0.06 to 0.13 | OKLab L 0.50, chroma 0.06 to 0.13 |
+| Accent | OKLab L 0.80, chroma 0.06 to 0.13 | OKLab L 0.45, chroma 0.06 to 0.13 |
 | Room | OKLab L 0.23, chroma at most 0.05 | OKLab L 0.91, chroma at most 0.04 |
 
-The lowest text contrast measured on 21 real covers was 5.0:1 in dark and 4.5:1 in light. A grey cover has no accent and uses ink.
+At any hue, accent text has at least 4.5:1 contrast on the canvas, in the room and on a selected row, in both appearances. The unit test `accent_text_stays_readable_on_every_row_background` checks this. A grey cover has no accent and uses ink.
 
 | State | What the accent parts show |
 |---|---|
