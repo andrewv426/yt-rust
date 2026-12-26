@@ -2752,12 +2752,8 @@ impl SelfTestRunner {
 
         let strip_before = appkit::layer_bg_srgb(&strip_layer)
             .ok_or("strip layer has no backgroundColor before switch")?;
-        let rail_before = appkit::layer_bg_srgb(&rail_layer)
-            .ok_or("seam rail layer has no backgroundColor before switch")?;
         let fill_before = appkit::layer_bg_srgb(&fill_layer)
             .ok_or("seam fill layer has no backgroundColor before switch")?;
-        let queue_before = appkit::layer_bg_srgb(&queue_layer)
-            .ok_or("queue layer has no backgroundColor before switch")?;
 
         let target_name = if start_dark {
             unsafe { NSAppearanceNameAqua }
@@ -2784,7 +2780,7 @@ impl SelfTestRunner {
             .ok_or("queue layer has no backgroundColor after switch")?;
 
         let (b_lum, a_lum) = (lum(strip_before), lum(strip_after));
-        let (qb_lum, qa_lum) = (lum(queue_before), lum(queue_after));
+        let qa_lum = lum(queue_after);
         if after_dark {
             if a_lum > 0.08 || qa_lum > 0.08 || lum(rail_after) < 0.70 || lum(fill_after) <= lum(fill_before) {
                 return Err(format!(
@@ -2886,8 +2882,6 @@ impl SelfTestRunner {
                 lum(strip_restored)
             ));
         }
-        let _ = rail_before;
-        let _ = qb_lum;
         Ok(format!(
             "strip lum {b_lum:.3}->{a_lum:.3}, room lum {room_lum:.3}, {playlist_shot}, {room_shot}, {picker_shot}, {sug_shot}"
         ))

@@ -30,6 +30,7 @@ const HUE_BINS: usize = 24;
 const MIN_COLORED_PIXELS: f64 = SAMPLE_PIXELS as f64 * 0.04;
 pub const MAX_CACHED_ACCENTS: usize = 64;
 const HOME_ART_PX: u32 = 80;
+const LIT_LIGHT_L: f64 = 0.45;
 
 const ROOM_FALLBACK_DARK: Srgb = Srgb {
     r: 0x18 as f64 / 255.0,
@@ -542,13 +543,18 @@ pub fn sample_accent(rgba: &[u8; SAMPLE_BYTES]) -> Option<Accent> {
     let chroma = avg_a.hypot(avg_b);
     let hue = avg_b.atan2(avg_a);
 
+    Some(accent_for(hue, chroma))
+}
+
+// fixed lightness keeps text in the accent readable on any cover
+fn accent_for(hue: f64, chroma: f64) -> Accent {
     let lit_c = chroma.clamp(0.06, 0.13);
-    Some(Accent {
+    Accent {
         lit_dark: oklch_to_srgb(0.80, lit_c, hue),
-        lit_light: oklch_to_srgb(0.50, lit_c, hue),
+        lit_light: oklch_to_srgb(LIT_LIGHT_L, lit_c, hue),
         room_dark: oklch_to_srgb(0.23, lit_c.min(0.05), hue),
         room_light: oklch_to_srgb(0.91, lit_c.min(0.04), hue),
-    })
+    }
 }
 
 // center-crops and draws img into a 32x32 straight srgb rgba buffer
@@ -810,7 +816,7 @@ mod tests {
             );
         };
         check(accent.lit_dark, 0.80, 0.06, 0.13, "lit_dark");
-        check(accent.lit_light, 0.50, 0.06, 0.13, "lit_light");
+        check(accent.lit_light, LIT_LIGHT_L, 0.06, 0.13, "lit_light");
         check(accent.room_dark, 0.23, 0.0, 0.05, "room_dark");
         check(accent.room_light, 0.91, 0.0, 0.04, "room_light");
         assert!(
@@ -887,17 +893,34 @@ mod tests {
     fn gamut_clamp_preserves_ranges_and_contrast_for_all_hues() {
         for deg in 0..360 {
             let hue = (deg as f64).to_radians();
-            let accent = Accent {
-                lit_dark: oklch_to_srgb(0.80, 0.13, hue),
-                lit_light: oklch_to_srgb(0.50, 0.13, hue),
-                room_dark: oklch_to_srgb(0.23, 0.05, hue),
-                room_light: oklch_to_srgb(0.91, 0.04, hue),
-            };
+            let accent = accent_for(hue, 0.13);
             assert_in_ranges(accent);
             // hue should stay preserved under chroma reduction
             for c in [accent.lit_dark, accent.lit_light, accent.room_dark, accent.room_light] {
                 let (_, a, b) = srgb_to_oklab(c.r, c.g, c.b);
                 assert!(angle_diff(hue, b.atan2(a)) < 1e-3, "hue drifted at {deg} deg");
+            }
+        }
+    }
+
+    #[test]
+    fn accent_text_stays_readable_on_every_row_background() {
+        let selected = |bg: Srgb, ink: u8, alpha: f64| {
+            let mix = |c: f64| ink as f64 / 255.0 * alpha + c * (1.0 - alpha);
+            Srgb { r: mix(bg.r), g: mix(bg.g), b: mix(bg.b) }
+        };
+        for deg in 0..360 {
+            for chroma in [0.06, 0.09, 0.13] {
+                let accent = accent_for((deg as f64).to_radians(), chroma);
+                for (text, bg, ink, alpha) in [
+                    (accent.lit_dark, DARK_CANVAS, 0xED, 0.12),
+                    (accent.lit_dark, accent.room_dark, 0xED, 0.12),
+                    (accent.lit_light, LIGHT_CANVAS, 0x15, 0.09),
+                    (accent.lit_light, accent.room_light, 0x15, 0.09),
+                ] {
+                    let ratio = contrast_ratio(text, selected(bg, ink, alpha));
+                    assert!(ratio >= 4.5, "{ratio:.2} at {deg} deg on {bg:?}");
+                }
             }
         }
     }
