@@ -1,5 +1,6 @@
 pub mod accent;
 pub mod art;
+pub mod flight;
 pub mod highlight;
 pub mod home;
 pub mod library;
@@ -44,6 +45,7 @@ use crate::queue::RepeatMode;
 
 use accent::AccentController;
 use art::ArtCache;
+use flight::{FlightController, FlightTargets};
 use crate::macos::now_playing_center::NowPlayingCenter;
 use library::LibraryPanel;
 use main_panel::{ContinuationHookState, MainPanel};
@@ -728,6 +730,7 @@ pub struct Ui {
     local_modal: Rc<RefCell<LocalModalState>>,
     snapshot: Rc<RefCell<AppSnapshotForUi>>,
     room_return_focus: RefCell<Option<Weak<NSResponder>>>,
+    flight: Rc<FlightController>,
     art_cache: ArtCache,
     accent: AccentController,
     last_progress: Cell<Option<(u64, Option<f64>)>>,
@@ -1040,6 +1043,51 @@ impl Ui {
 
         let menus = build_main_menu(mtm, &coordinator);
 
+        let flight = {
+            let bar_btn_w = Weak::from_retained(&player_bar.artwork_button);
+            let room_btn_w = Weak::from_retained(&room.artwork_btn);
+            let bar_set_flying: Rc<dyn Fn(bool)> = Rc::new(move |hidden| {
+                if let Some(btn) = bar_btn_w.load() {
+                    btn.set_flying_hidden(hidden);
+                }
+            });
+            let room_set_flying: Rc<dyn Fn(bool)> = Rc::new(move |hidden| {
+                if let Some(btn) = room_btn_w.load() {
+                    btn.set_flying_hidden(hidden);
+                }
+            });
+            let root_ns: &NSView = &root_view;
+            let split_ns: &NSView = &split_view;
+            let lib_ns: &NSView = &library.view;
+            let mc_ns: &NSView = &main_col;
+            let room_ns: &NSView = &room.view;
+            let info_ns: &NSView = &room.info_view;
+            let close_ns: &NSView = &room.close_btn;
+            let room_art_btn_ns: &NSView = &room.artwork_btn;
+            let bar_art_btn_ns: &NSView = &player_bar.artwork_button;
+            Rc::new(FlightController::new(FlightTargets {
+                root_view: Weak::new(root_ns),
+                split_view: Weak::new(split_ns),
+                lib_view: Weak::new(lib_ns),
+                main_col: Weak::new(mc_ns),
+                room_view: Weak::new(room_ns),
+                room_info_view: Weak::new(info_ns),
+                room_close_btn: Weak::new(close_ns),
+                room_art_btn: Weak::new(room_art_btn_ns),
+                room_art: Weak::new(room.artwork_btn.art()),
+                bar_art_btn: Weak::new(bar_art_btn_ns),
+                bar_art: Weak::new(player_bar.artwork_button.art()),
+                set_bar_flying: bar_set_flying,
+                set_room_flying: room_set_flying,
+            }))
+        };
+        {
+            let fl = flight.clone();
+            room.artwork_btn.art().set_on_image(move |img| {
+                fl.update_cover_image(img);
+            });
+        }
+
         let ui = Self {
             mtm,
             send,
@@ -1064,6 +1112,7 @@ impl Ui {
             local_modal,
             snapshot,
             room_return_focus: RefCell::new(None),
+            flight,
             art_cache,
             accent,
             last_progress: Cell::new(None),
@@ -1116,6 +1165,7 @@ impl Ui {
         let mh = self.modal_host.clone();
         let sug = self.suggestions.clone();
         let lp = self.layout_prefs.clone();
+        let fl = self.flight.clone();
 
         let in_layout = Rc::new(Cell::new(false));
         let apply_layout: Rc<dyn Fn()> = {
@@ -1230,6 +1280,7 @@ impl Ui {
                 if let Some(win) = win_l.load() {
                     position_traffic_lights(&win, rail);
                 }
+                fl.retarget();
                 lp.borrow_mut().is_programmatic_layout = false;
                 in_layout.set(false);
             })
@@ -2038,6 +2089,9 @@ impl Ui {
         self.accent.sync(app, &self.art_cache);
 
         // Render panels
+        if room_open_changed {
+            self.flight.prepare(app.player.room_open, app.player.queue_open);
+        }
         self.topbar.render(app);
         self.library.render(app);
         self.main_panel.render(app, &self.cont_hook);
@@ -2079,6 +2133,7 @@ impl Ui {
 
         self.layout_all();
         if room_open_changed {
+            self.flight.commit(app.player.room_open);
             if app.player.room_open {
                 let _ = self.window.makeFirstResponder(Some(&self.room.close_btn));
             } else {
