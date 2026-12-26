@@ -70,6 +70,7 @@ pub struct TrackSnapshot {
     pub history_last: Option<EntryId>,
     pub max_entry_id: u64,
     pub repeat_all: bool,
+    pub shuffle: bool,
 }
 
 pub fn track_snapshot(app: &App) -> Option<TrackSnapshot> {
@@ -86,6 +87,7 @@ pub fn track_snapshot(app: &App) -> Option<TrackSnapshot> {
         history_last: history.last().copied(),
         max_entry_id,
         repeat_all: app.queue.repeat() == RepeatMode::All,
+        shuffle: app.queue.shuffle(),
     })
 }
 
@@ -109,6 +111,10 @@ pub fn decide_track_transition(
         return TrackTransition::Slide(SlideDir::Right);
     }
     if cur.history_len == prev.history_len + 1 && cur.history_last == Some(prev.entry_id) {
+        // shuffle plays in its own order, so the list says nothing about direction
+        if cur.shuffle {
+            return TrackTransition::Slide(SlideDir::Left);
+        }
         if cur.repeat_all
             && prev.queue_len > 1
             && prev.index + 1 == prev.queue_len
@@ -704,7 +710,9 @@ impl FlightController {
             )
         };
 
-        if !has_valid_start || !is_valid_rect(to_rect) {
+        // the strip has no cover to land on once nothing is playing
+        let no_landing = !opening && bar_art_btn.isHidden();
+        if !has_valid_start || !is_valid_rect(to_rect) || no_landing {
             if let Some(cover) = prev_cover {
                 without_implicit_actions(|| cover.removeFromSuperlayer());
             }
@@ -1122,6 +1130,7 @@ mod tests {
             history_last: history_last.map(EntryId),
             max_entry_id,
             repeat_all,
+            shuffle: false,
         }
     }
 
@@ -1204,6 +1213,15 @@ mod tests {
             decide_track_transition(Some(mid), Some(first)),
             TrackTransition::Slide(SlideDir::Right)
         );
+    }
+
+    #[test]
+    fn shuffled_next_moves_left_wherever_it_lands() {
+        let shuffled = |s: TrackSnapshot| Some(TrackSnapshot { shuffle: true, ..s });
+        let c = shuffled(snap(3, 2, 4, 1, Some(4), 4, false));
+        let a = shuffled(snap(1, 0, 4, 2, Some(3), 4, false));
+        assert_eq!(decide_track_transition(c, a), TrackTransition::Slide(SlideDir::Left));
+        assert_eq!(decide_track_transition(a, c), TrackTransition::Slide(SlideDir::Right));
     }
 
     #[test]

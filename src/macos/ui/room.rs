@@ -295,9 +295,11 @@ define_class!(
             true
         }
 
-        #[unsafe(method(mouseDownCanMoveWindow))]
-        fn mouse_down_can_move_window(&self) -> bool {
-            true
+        // the group spans the whole room, so only its children may take the mouse
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
+            hit.filter(|v| !std::ptr::eq::<NSView>(&**v, self as &NSView))
         }
     }
 );
