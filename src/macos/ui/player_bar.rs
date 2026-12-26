@@ -2226,6 +2226,50 @@ impl PlayerBar {
         self.seek_slider.apply_seam_state(state);
     }
 
+    // the part of the strip that changes while a song plays; progress updates run only this
+    pub fn sync_time(&self, app: &App) {
+        let now = app.now_playing();
+        let has_current = now.is_some();
+        let dur = app
+            .player
+            .duration_secs
+            .or_else(|| now.and_then(|e| e.song.duration_secs.map(|d| d as f64)))
+            .unwrap_or(0.0);
+        let pos = app.player.position_secs.max(0.0);
+        let pct = if dur > 0.0 {
+            (pos / dur * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+
+        let clk = clock_text(has_current, pos, dur);
+        self.clock_label.setHidden(!has_current);
+        if has_current {
+            self.clock_label.setStringValue(&NSString::from_str(&clk));
+            self.clock_label.setTextColor(Some(&ink2()));
+        }
+
+        let seek_enabled = has_current
+            && app.player.loaded
+            && dur > 0.0
+            && app.player.notice.is_none();
+        self.seek_slider.setEnabled(seek_enabled);
+        self.seek_slider.ivars().duration_secs.set(dur);
+        if !self.seek_slider.ivars().dragging.get() {
+            self.seek_slider.setDoubleValue(pct);
+        }
+        let val_desc = if has_current && dur > 0.0 {
+            format!("{} of {}", format_time_f64(pos), format_time_f64(dur))
+        } else if has_current {
+            format_time_f64(pos)
+        } else {
+            String::new()
+        };
+        *self.seek_slider.ivars().value_desc.borrow_mut() = val_desc;
+        layout_clock(self.view.bounds().size.width, self.volume_open.get(), &self.clock_label);
+        self.sync_seam(app);
+    }
+
     pub fn render(&self, app: &App) {
         self.write_enabled.set(app.write_enabled);
         let contrast_changed =
@@ -2369,43 +2413,7 @@ impl PlayerBar {
         self.repeat_btn
             .set_active_accent(has_current && rep_active, has_current && rep_active);
 
-        //clock and seam state
-        let dur = app
-            .player
-            .duration_secs
-            .or_else(|| now.and_then(|e| e.song.duration_secs.map(|d| d as f64)))
-            .unwrap_or(0.0);
-        let pos = app.player.position_secs.max(0.0);
-        let pct = if dur > 0.0 {
-            (pos / dur * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-
-        let clk = clock_text(has_current, pos, dur);
-        self.clock_label.setHidden(!has_current);
-        if has_current {
-            self.clock_label.setStringValue(&NSString::from_str(&clk));
-            self.clock_label.setTextColor(Some(&ink2()));
-        }
-
-        let seek_enabled = has_current
-            && app.player.loaded
-            && dur > 0.0
-            && notice_msg.is_none();
-        self.seek_slider.setEnabled(seek_enabled);
-        self.seek_slider.ivars().duration_secs.set(dur);
-        if !self.seek_slider.ivars().dragging.get() {
-            self.seek_slider.setDoubleValue(pct);
-        }
-        let val_desc = if has_current && dur > 0.0 {
-            format!("{} of {}", format_time_f64(pos), format_time_f64(dur))
-        } else if has_current {
-            format_time_f64(pos)
-        } else {
-            String::new()
-        };
-        *self.seek_slider.ivars().value_desc.borrow_mut() = val_desc;
+        self.sync_time(app);
 
         //right cluster
         if self.last_column_visible.get() != Some(app.player.queue_open) {
@@ -2462,7 +2470,6 @@ impl PlayerBar {
         }
 
         self.sync_accent();
-        self.sync_seam(app);
         self.layout(self.view.bounds().size.width);
 
         if transition != TrackTransition::None {

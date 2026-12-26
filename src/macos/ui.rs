@@ -2297,7 +2297,7 @@ impl Ui {
             app.player.position_secs,
             app.player.duration_secs,
         )));
-        self.player_bar.render(app);
+        self.player_bar.sync_time(app);
         self.now_playing_center.update(app);
     }
 
