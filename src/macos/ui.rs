@@ -2213,6 +2213,7 @@ impl Ui {
     }
 
     fn setup_tab_order(&self) {
+        let home_views = self.main_panel.home.key_views();
         let mut chain: Vec<&NSView> = vec![
             &self.library.toggle_btn,
             &self.library.home_btn,
@@ -2226,8 +2227,15 @@ impl Ui {
             &self.main_panel.banner_action_btn,
             &self.main_panel.banner_close_btn,
             &self.main_panel.play_playlist_btn,
+            &self.main_panel.shuffle_playlist_btn,
             &self.main_panel.playlist_more_btn,
             &self.main_panel.state_action_btn,
+        ];
+        chain.extend(home_views.iter().map(|v| &**v));
+        for btn in &self.main_panel.match_btns {
+            chain.push(btn);
+        }
+        let after_page: [&NSView; 7] = [
             &self.main_panel.table_view,
             &self.main_panel.footer_retry_btn,
             &self.room.close_btn,
@@ -2236,20 +2244,24 @@ impl Ui {
             &self.room.album_btn,
             &self.room.add_btn,
         ];
+        chain.extend(after_page);
         for row in &self.room.next_rows {
             chain.push(row);
         }
-        let rest: [&NSView; 12] = [
+        let rest: [&NSView; 15] = [
             &self.queue_column.clear_btn,
             &self.queue_column.queue_table,
             &self.player_bar.artwork_button,
             &self.player_bar.add_button,
+            &self.player_bar.notice_skip_btn,
+            &self.player_bar.notice_yt_btn,
             &self.player_bar.shuffle_btn,
             &self.player_bar.prev_btn,
             &self.player_bar.play_pause_btn,
             &self.player_bar.next_btn,
             &self.player_bar.repeat_btn,
             &self.player_bar.seek_slider,
+            &self.player_bar.mute_btn,
             &self.player_bar.volume_slider,
             &self.player_bar.player_toggle_btn,
         ];
@@ -2405,6 +2417,9 @@ impl Ui {
         self.topbar.render(app);
         self.library.render(app);
         self.main_panel.render(app, &self.cont_hook);
+        if self.main_panel.home.take_key_views_changed() {
+            self.setup_tab_order();
+        }
         self.queue_column.render(app);
         self.room.render(app);
         self.last_progress.set(Some(progress_key(

@@ -427,6 +427,7 @@ pub struct HomeView {
     expanded: RefCell<HashSet<usize>>,
     laid_out_width: Cell<f64>,
     laid_out_height: Cell<f64>,
+    key_views_changed: Cell<bool>,
 }
 
 impl HomeView {
@@ -459,7 +460,23 @@ impl HomeView {
             expanded: RefCell::new(HashSet::new()),
             laid_out_width: Cell::new(-1.0),
             laid_out_height: Cell::new(-1.0),
+            key_views_changed: Cell::new(false),
         }
+    }
+
+    pub fn take_key_views_changed(&self) -> bool {
+        self.key_views_changed.replace(false)
+    }
+
+    pub fn key_views(&self) -> Vec<Retained<NSView>> {
+        let mut views: Vec<Retained<NSView>> = Vec::new();
+        for section in self.sections.borrow().iter() {
+            views.push(Retained::into_super(Retained::into_super(Retained::into_super(
+                section.toggle.clone(),
+            ))));
+            views.extend(section.items.iter().map(|item| Retained::into_super(item.clone())));
+        }
+        views
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -537,6 +554,7 @@ impl HomeView {
             sections.push(Section { title, toggle, items });
         }
         *self.sections.borrow_mut() = sections;
+        self.key_views_changed.set(true);
     }
 
     fn make_item(&self, shape: ItemShape, entry: &ShelfSong, index: usize) -> Retained<HomeItemView> {

@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{MainThreadMarker, Message as _, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearanceCustomization, NSApplication, NSBitmapImageRep, NSButton,
+    NSAccessibility, NSAccessibilityButtonRole, NSAppearanceCustomization, NSApplication, NSBitmapImageRep, NSButton,
     NSColorSpace, NSControl, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
     NSResponder, NSScreen, NSScrollView, NSSlider, NSTableView, NSText, NSTextField, NSView,
     NSWindow,
@@ -785,7 +785,62 @@ pub fn capture_and_verify_screenshot(
     out_dir: &Path,
     filename: &str,
 ) -> Result<String, String> {
+    check_tab_order(window)?;
     capture_and_verify_window(window, out_dir, filename, 400, 300, true)
+}
+
+/// Every visible button and slider outside a table must be in the window's Tab loop.
+/// Dialogs have a loop of their own, so nothing is checked while one is open.
+fn check_tab_order(window: &NSWindow) -> Result<(), String> {
+    let content = window.contentView().ok_or("window has no content view")?;
+    let mut views = Vec::new();
+    collect_views_matching(&content, &|_| true, &mut views);
+    if views
+        .iter()
+        .any(|v| view_identifier(v).as_deref() == Some("sheet.scrim") && is_view_effectively_visible(v))
+    {
+        return Ok(());
+    }
+    let first = window.initialFirstResponder().ok_or("no initial first responder")?;
+    let mut reached = vec![Retained::as_ptr(&first)];
+    let mut next = unsafe { first.nextKeyView() };
+    while let Some(view) = next.take() {
+        let ptr = Retained::as_ptr(&view);
+        if !reached.contains(&ptr) {
+            reached.push(ptr);
+            next = unsafe { view.nextKeyView() };
+        } else if ptr != reached[0] {
+            return Err("the Tab loop never returns to the search field".to_string());
+        }
+    }
+    for view in views {
+        let is_button = view.retain().downcast::<NSButton>().is_ok()
+            || view.accessibilityRole().is_some_and(|r| &*r == unsafe { NSAccessibilityButtonRole });
+        let is_slider = view.retain().downcast::<NSSlider>().is_ok();
+        if !(is_button || is_slider)
+            || !view.acceptsFirstResponder()
+            || !is_view_effectively_visible(&view)
+            || is_inside_table(&view)
+            || reached.contains(&Retained::as_ptr(&view))
+        {
+            continue;
+        }
+        let id = view_identifier(&view).unwrap_or_else(|| "<unidentified>".to_string());
+        let label = NSAccessibility::accessibilityLabel(&*view).map(|s| s.to_string());
+        return Err(format!("Tab never reaches {id} ({})", label.unwrap_or_default()));
+    }
+    Ok(())
+}
+
+fn is_inside_table(view: &NSView) -> bool {
+    let mut parent = unsafe { view.superview() };
+    while let Some(v) = parent {
+        if v.retain().downcast::<NSTableView>().is_ok() {
+            return true;
+        }
+        parent = unsafe { v.superview() };
+    }
+    false
 }
 
 /// Capture the window without the pre-capture settle delay, for mid-flight checks.

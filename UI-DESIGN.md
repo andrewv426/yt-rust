@@ -310,7 +310,7 @@ The self-test finds views by these ids, so renaming one means changing the test 
 
 - **Sidebar:** `library.panel`, `library.toggle`, `library.new`, `library.card`, `library.connect`, `library.playlist.<PlaylistId>`, `topbar.home`, `topbar.account`
 - **Toolbar:** `content.back`, `search.field`, `search.suggestions`, `search.suggestion.<n>`, `toolbar.title`, `toolbar.play`
-- **Page:** `home.view`, `home.shelf.<n>`, `content.header`, `content.play`, `content.shuffle`, `content.table`, `content.loading`, `content.state`, `content.state.title`, `content.state.action`, `content.footer`, `search.match.<n>`, `track.artist`, `track.album`, `banner`, `banner.action`
+- **Page:** `home.view`, `home.shelf.<n>`, `home.shelf.<n>.showAll`, `home.song.<VideoId>`, `content.header`, `content.play`, `content.shuffle`, `content.table`, `content.loading`, `content.state`, `content.state.title`, `content.state.action`, `content.footer`, `search.match.<n>`, `track.artist`, `track.album`, `banner`, `banner.action`
 - **Strip:** `bar.artwork`, `bar.title`, `bar.subtitle`, `bar.add`, `bar.playerToggle`, `toast`, `player.notice`, `player.notice.title`, `player.notice.skip`, `player.notice.youtube`, `transport.shuffle`, `transport.previous`, `transport.playPause`, `transport.next`, `transport.repeat`, `transport.seek`, `transport.elapsed`, `transport.volume`
 - **Room:** `player.pane`, `player.artwork`, `player.title`, `player.subtitle`, `player.album`, `player.quality`, `player.close`
 - **Queue:** `queue.pane`, `queue.header`, `queue.table`, `queue.empty`
