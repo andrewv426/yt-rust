@@ -2384,29 +2384,33 @@ impl SelfTestRunner {
             return Err(format!("Left Arrow on seam moved to '{left}', expected '1:14 / 4:03'"));
         }
 
-        // Tab reaches the seam and the volume slider
+        // Tab reaches the seam, Mute and the volume slider
         let repeat_btn = appkit::find_visible_view_by_id(self.mtm, &self.window, "transport.repeat")
             .ok_or("missing transport.repeat")?;
         let vol_slider = appkit::find_view_by_id(self.mtm, &self.window, "transport.volume")
             .ok_or("missing transport.volume")?;
-        appkit::focus_view(&self.window, &repeat_btn);
-        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
-        if !appkit::is_view_focused(&self.window, &seam) {
-            return Err("Tab from repeat did not focus transport.seek".to_string());
-        }
-        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
-        if !appkit::is_view_focused(&self.window, &vol_slider) {
-            return Err("Tab from transport.seek did not focus transport.volume".to_string());
-        }
-
-        // 5. Volume open via hover over speaker, and scroll wheel changes volume
-        let _ = self.window.makeFirstResponder(None);
         let vol_area = unsafe { vol_slider.superview() }.ok_or("volume slider has no superview")?;
         let mute_btn = vol_area
             .subviews()
             .iter()
             .find(|v| v.retain().downcast::<objc2_app_kit::NSButton>().is_ok())
             .ok_or("missing mute button inside volume area")?;
+        appkit::focus_view(&self.window, &repeat_btn);
+        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &seam) {
+            return Err("Tab from repeat did not focus transport.seek".to_string());
+        }
+        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &mute_btn) {
+            return Err("Tab from transport.seek did not focus Mute".to_string());
+        }
+        appkit::send_key_event(&self.window, "\t", 48, NSEventModifierFlags::empty())?;
+        if !appkit::is_view_focused(&self.window, &vol_slider) {
+            return Err("Tab from Mute did not focus transport.volume".to_string());
+        }
+
+        // 5. Volume open via hover over speaker, and scroll wheel changes volume
+        let _ = self.window.makeFirstResponder(None);
         appkit::hover_view_at_fraction(&self.window, &mute_btn, 0.5, 0.5)?;
         appkit::pump_run_loop(0.15);
         if vol_slider.alphaValue() < 0.99 {
