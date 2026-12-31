@@ -105,7 +105,7 @@ Use Inter for text, with SF Symbols and native controls. Artwork provides the ma
 
 ## Search (search-first)
 
-- At launch, the search field is first responder and the main panel shows Home. Focusing the field must not wait for Keychain, network, or WebKit.
+- At launch, the search field is first responder and the main panel shows Home. Focusing the field must not wait for the saved sign-in, network, or WebKit.
 - Return submits the query. There is no search-as-you-type (`sendsWholeSearchString = YES`). Esc clears the field text but keeps the current results.
 - ↓ in the field moves focus to the track list and selects row 1.
 - Submitting clears the list immediately and shows a loading state. A response from an older query generation is never displayed.
@@ -471,7 +471,7 @@ The unreadable-response state is covered by parser tests with a fixture, not by 
 | A-6 | Open a multi-page fixture playlist and press `content.play`. | The first playable song starts, and the queue eventually contains each playable occurrence in playlist order. |
 | A-7 | Quit and relaunch. | `search.field` is focused and accepts a query before the playlists finish loading. The playlists then load without signing in again. |
 | A-8 | Revoke the app at Google Account → Security → Third-party access, then press ⌘R on a playlist. | The banner shows “Reconnect your Google account…”, the library shows the Expired card, and `topbar.account` reads “Reconnect”. |
-| A-9 | Choose Disconnect from the `topbar.account` menu and confirm. | The library is in the signed-out state, the main panel shows search, and the queue is unchanged. The Keychain lookup for the app’s service fails. |
+| A-9 | Choose Disconnect from the `topbar.account` menu and confirm. | The library is in the signed-out state, the main panel shows search, and the queue is unchanged. The saved `google-sign-in` file is gone. |
 | A-10 | Read-only build. | Add to Playlist, New Playlist, Remove from Playlist, `library.new`, and `bar.add` are absent. |
 
 Quota errors and write timeouts that occur after submission are verified with the fake `youtube.rs` responses from ARCHITECTURE.md, not in the VM.

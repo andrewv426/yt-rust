@@ -4,7 +4,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -19,17 +22,12 @@ pub const DEFAULT_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 pub const DEFAULT_REVOKE_ENDPOINT: &str = "https://oauth2.googleapis.com/revoke";
 pub const DEFAULT_REDIRECT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CALLBACK_PATH: &str = "/oauth2/callback";
-pub const DEFAULT_KEYCHAIN_SERVICE: &str = "com.yt-rust.oauth";
-pub const DEFAULT_KEYCHAIN_ACCOUNT: &str = "google-youtube-refresh-token";
 
 const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const CALLBACK_CONN_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_REFRESH_LEEWAY: Duration = Duration::from_secs(60);
-
-#[cfg(target_os = "macos")]
-const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OAuthScope {
@@ -62,8 +60,6 @@ pub struct OAuthClientConfig {
     pub callback_path: String,
     pub callback_timeout: Duration,
     pub http_timeout: Duration,
-    pub keychain_service: String,
-    pub keychain_account: String,
     pub prompt_consent: bool,
 }
 
@@ -83,8 +79,6 @@ impl fmt::Debug for OAuthClientConfig {
             .field("callback_path", &self.callback_path)
             .field("callback_timeout", &self.callback_timeout)
             .field("http_timeout", &self.http_timeout)
-            .field("keychain_service", &self.keychain_service)
-            .field("keychain_account", &self.keychain_account)
             .field("prompt_consent", &self.prompt_consent)
             .finish()
     }
@@ -121,8 +115,6 @@ impl OAuthClientConfig {
             callback_path: DEFAULT_CALLBACK_PATH.to_owned(),
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
-            keychain_service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
-            keychain_account: DEFAULT_KEYCHAIN_ACCOUNT.to_owned(),
             prompt_consent: true,
         }
     }
@@ -246,12 +238,6 @@ impl OAuthClientConfig {
         self
     }
 
-    pub fn with_keychain(mut self, service: impl Into<String>, account: impl Into<String>) -> Self {
-        self.keychain_service = service.into();
-        self.keychain_account = account.into();
-        self
-    }
-
     pub fn can_write(&self) -> bool {
         self.scopes.iter().any(|scope| scope.can_write())
     }
@@ -361,8 +347,8 @@ pub enum AuthError {
     LoopbackBind(String),
     #[error("failed to open system browser for sign-in: {0}")]
     BrowserLaunch(String),
-    #[error("Keychain error: {0}")]
-    Keychain(String),
+    #[error("could not access the saved sign-in: {0}")]
+    Storage(String),
     #[error("OAuth server returned error '{error}'{}", .description.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
     OAuthError {
         error: String,
@@ -380,61 +366,65 @@ pub trait CredentialStore: Send + Sync {
     fn delete_refresh_token(&self) -> Result<(), AuthError>;
 }
 
-#[cfg(target_os = "macos")]
+/// Keeps the refresh token in a file only this user can read.
 #[derive(Debug, Clone)]
-pub struct KeychainStore {
-    service: String,
-    account: String,
+pub struct FileCredentialStore {
+    path: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
-impl KeychainStore {
-    pub fn new(service: impl Into<String>, account: impl Into<String>) -> Self {
-        Self {
-            service: service.into(),
-            account: account.into(),
-        }
+impl FileCredentialStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn error(&self, err: io::Error) -> AuthError {
+        AuthError::Storage(format!("{}: {err}", self.path.display()))
     }
 }
 
-#[cfg(target_os = "macos")]
-impl CredentialStore for KeychainStore {
+impl CredentialStore for FileCredentialStore {
     fn load_refresh_token(&self) -> Result<Option<String>, AuthError> {
-        use security_framework::passwords::{generic_password, PasswordOptions};
-
-        let opts = PasswordOptions::new_generic_password(&self.service, &self.account);
-        match generic_password(opts) {
-            Ok(bytes) => {
-                let token = String::from_utf8(bytes).map_err(|_| {
-                    AuthError::Keychain("stored refresh token is not valid UTF-8".to_owned())
-                })?;
-                if token.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(token))
-                }
-            }
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-            Err(err) => Err(AuthError::Keychain(err.to_string())),
+        match fs::read_to_string(&self.path) {
+            Ok(token) => Ok(Some(token).filter(|token| !token.is_empty())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(self.error(err)),
         }
     }
 
     fn save_refresh_token(&self, token: &str) -> Result<(), AuthError> {
-        use security_framework::passwords::set_generic_password;
-
-        set_generic_password(&self.service, &self.account, token.as_bytes())
-            .map_err(|err| AuthError::Keychain(err.to_string()))
+        write_private_file(&self.path, token.as_bytes()).map_err(|err| self.error(err))
     }
 
     fn delete_refresh_token(&self) -> Result<(), AuthError> {
-        use security_framework::passwords::delete_generic_password;
-
-        match delete_generic_password(&self.service, &self.account) {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
-            Err(err) => Err(AuthError::Keychain(err.to_string())),
+        match fs::remove_file(&self.path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(self.error(err)),
+            _ => Ok(()),
         }
     }
+}
+
+/// Replaces `path` in one step with a file only this user can read.
+pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(contents)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[derive(Default)]
@@ -509,7 +499,7 @@ impl BrowserOpener for SystemBrowserOpener {
 struct AuthState {
     access_token: Option<AccessToken>,
     refresh_token: Option<String>,
-    tried_keychain_load: bool,
+    tried_stored_load: bool,
     epoch: u64,
 }
 
@@ -682,7 +672,7 @@ impl PendingSignIn {
         let rt_to_save = refresh_token.clone();
         spawn_blocking(move || store.save_refresh_token(&rt_to_save))
             .await
-            .map_err(|err| AuthError::Keychain(format!("keychain task panicked: {err}")))??;
+            .map_err(|err| AuthError::Storage(format!("credential task panicked: {err}")))??;
 
         let mut state = self.session.state.lock().expect("auth state lock poisoned");
         if *self.cancel_rx.borrow() {
@@ -700,7 +690,7 @@ impl PendingSignIn {
         );
         state.refresh_token = Some(refresh_token);
         state.access_token = Some(access_token.clone());
-        state.tried_keychain_load = true;
+        state.tried_stored_load = true;
         drop(state);
 
         self.session.clear_active_signin_if(self.signin_id);
@@ -714,15 +704,6 @@ pub struct Session {
 }
 
 impl Session {
-    #[cfg(target_os = "macos")]
-    pub fn new(config: OAuthClientConfig) -> Self {
-        let store = Arc::new(KeychainStore::new(
-            config.keychain_service.clone(),
-            config.keychain_account.clone(),
-        ));
-        Self::with_store(config, store)
-    }
-
     pub fn with_store(config: OAuthClientConfig, store: Arc<dyn CredentialStore>) -> Self {
         let http = Client::builder()
             .timeout(config.http_timeout)
@@ -792,7 +773,7 @@ impl Session {
             if state.refresh_token.is_some() {
                 return Ok(true);
             }
-            if state.tried_keychain_load {
+            if state.tried_stored_load {
                 return Ok(false);
             }
         }
@@ -803,7 +784,7 @@ impl Session {
             if state.refresh_token.is_some() {
                 return Ok(true);
             }
-            if state.tried_keychain_load {
+            if state.tried_stored_load {
                 return Ok(false);
             }
             state.epoch
@@ -812,13 +793,13 @@ impl Session {
         let store = Arc::clone(&self.inner.store);
         let loaded = spawn_blocking(move || store.load_refresh_token())
             .await
-            .map_err(|err| AuthError::Keychain(format!("keychain task panicked: {err}")))??;
+            .map_err(|err| AuthError::Storage(format!("credential task panicked: {err}")))??;
 
         let mut state = self.inner.state.lock().expect("auth state lock poisoned");
         if state.epoch != epoch_before {
             return Ok(state.refresh_token.is_some());
         }
-        state.tried_keychain_load = true;
+        state.tried_stored_load = true;
         let has_token = loaded.as_ref().is_some_and(|t| !t.is_empty());
         if has_token {
             state.refresh_token = loaded;
@@ -945,7 +926,7 @@ impl Session {
                 if !tok.needs_refresh() {
                     return Ok(tok.clone());
                 }
-            } else if state.tried_keychain_load && state.refresh_token.is_none() {
+            } else if state.tried_stored_load && state.refresh_token.is_none() {
                 return Err(AuthError::SignedOut);
             }
         }
@@ -973,7 +954,7 @@ impl Session {
                 }
             }
 
-            if state.refresh_token.is_none() && !state.tried_keychain_load {
+            if state.refresh_token.is_none() && !state.tried_stored_load {
                 Some(state.epoch)
             } else {
                 None
@@ -985,14 +966,14 @@ impl Session {
             let loaded = spawn_blocking(move || store.load_refresh_token())
                 .await
                 .map_err(|err| {
-                    AuthError::Keychain(format!("keychain task panicked: {err}"))
+                    AuthError::Storage(format!("credential task panicked: {err}"))
                 })??;
 
             let mut state = self.inner.state.lock().expect("auth state lock poisoned");
             if state.epoch != epoch_at_load {
                 return Err(AuthError::Disconnected);
             }
-            state.tried_keychain_load = true;
+            state.tried_stored_load = true;
             state.refresh_token = loaded.filter(|rt| !rt.is_empty());
             let rt = state.refresh_token.clone().ok_or(AuthError::SignedOut)?;
             (rt, state.epoch)
@@ -1038,7 +1019,7 @@ impl Session {
                         if state.epoch == epoch_before {
                             state.access_token = None;
                             state.refresh_token = None;
-                            state.tried_keychain_load = true;
+                            state.tried_stored_load = true;
                             self.inner.bump_epoch_locked(&mut state);
                             true
                         } else {
@@ -1084,7 +1065,7 @@ impl Session {
             let rt_clone = new_rt.clone();
             spawn_blocking(move || store.save_refresh_token(&rt_clone))
                 .await
-                .map_err(|err| AuthError::Keychain(format!("keychain task panicked: {err}")))??;
+                .map_err(|err| AuthError::Storage(format!("credential task panicked: {err}")))??;
         }
 
         let mut state = self.inner.state.lock().expect("auth state lock poisoned");
@@ -1111,7 +1092,7 @@ impl Session {
             self.inner.bump_epoch_locked(&mut state);
             let rt = state.refresh_token.take();
             let at = state.access_token.take().map(|t| t.as_str().to_owned());
-            state.tried_keychain_load = true;
+            state.tried_stored_load = true;
             (rt, at)
         };
 
@@ -1121,7 +1102,7 @@ impl Session {
                 let store = Arc::clone(&self.inner.store);
                 spawn_blocking(move || store.load_refresh_token())
                     .await
-                    .map_err(|err| AuthError::Keychain(format!("keychain task panicked: {err}")))?
+                    .map_err(|err| AuthError::Storage(format!("credential task panicked: {err}")))?
                     .ok()
                     .flatten()
             } else {
@@ -1131,7 +1112,7 @@ impl Session {
             let store = Arc::clone(&self.inner.store);
             spawn_blocking(move || store.delete_refresh_token())
                 .await
-                .map_err(|err| AuthError::Keychain(format!("keychain task panicked: {err}")))??;
+                .map_err(|err| AuthError::Storage(format!("credential task panicked: {err}")))??;
             loaded
         };
 
@@ -1595,6 +1576,30 @@ mod tests {
         let debug_str = format!("{token:?}");
         assert!(!debug_str.contains("ya29.secret-token-value"));
         assert!(debug_str.contains("[redacted]"));
+    }
+
+    #[test]
+    fn saved_sign_in_survives_relaunch_and_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("yt-rust-sign-in-{}", random_base64url(8)));
+        let path = dir.join("nested").join("google-sign-in");
+        let store = FileCredentialStore::new(&path);
+        assert_eq!(store.load_refresh_token().unwrap(), None);
+        store.delete_refresh_token().unwrap();
+
+        store.save_refresh_token("first").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        store.save_refresh_token("rotated").unwrap();
+
+        let relaunched = FileCredentialStore::new(&path);
+        assert_eq!(relaunched.load_refresh_token().unwrap().as_deref(), Some("rotated"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        relaunched.delete_refresh_token().unwrap();
+        assert_eq!(store.load_refresh_token().unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
