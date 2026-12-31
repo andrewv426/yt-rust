@@ -8,8 +8,7 @@ use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSButton, NSColor,
     NSCompositingOperation, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
     NSFocusRingType, NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName,
-    NSImageView, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSProgressIndicator,
+    NSImageView, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSProgressIndicator,
     NSResponder, NSScrollView, NSTableColumn, NSTableRowView, NSTableView, NSTableViewDataSource,
     NSTableViewDelegate, NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions,
@@ -25,40 +24,14 @@ use crate::app::{AccountState, App, Message, NewPlaylistSource, PlaylistSummary,
 
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
+use super::menu::{self, Entry, Item};
+use super::popup::Placement;
 use super::theme::{
     ActionButton, FocusRing, ButtonStyle, SurfaceView, canvas, hover, selection, ink2, ink,
     font_medium, font_regular, increase_contrast, inset_rect, install_tracking_area,
     is_pointer_in_view, make_label, make_spinner, make_wrapping_label, set_tinted_symbol,
     symbol_with_color, table_shows_focus_ring,
 };
-
-pub struct AccountMenuTargetIvars {
-    on_disconnect: RefCell<Option<Box<dyn Fn()>>>,
-    on_retry: RefCell<Option<Box<dyn Fn()>>>,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = AccountMenuTargetIvars]
-    pub struct AccountMenuTarget;
-
-    impl AccountMenuTarget {
-        #[unsafe(method(disconnectClicked:))]
-        fn disconnect_clicked(&self, _sender: Option<&NSObject>) {
-            if let Some(cb) = self.ivars().on_disconnect.borrow().as_ref() {
-                cb();
-            }
-        }
-
-        #[unsafe(method(retryClicked:))]
-        fn retry_clicked(&self, _sender: Option<&NSObject>) {
-            if let Some(cb) = self.ivars().on_retry.borrow().as_ref() {
-                cb();
-            }
-        }
-    }
-);
 
 pub struct SidebarItemButtonIvars {
     symbol_name: RefCell<String>,
@@ -858,7 +831,6 @@ impl LibraryTableView {
 }
 
 pub struct LibraryPanel {
-    mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     pub view: Retained<SurfaceView>,
     top_drag_view: Retained<SurfaceView>,
@@ -873,7 +845,7 @@ pub struct LibraryPanel {
     card_body: Retained<NSTextField>,
     pub card_button: Retained<ActionButton>,
     pub account_btn: Retained<SidebarItemButton>,
-    account_menu_target: Retained<AccountMenuTarget>,
+    on_request_disconnect: Rc<dyn Fn()>,
     skeleton_container: Retained<SurfaceView>,
     skeleton_tiles: Vec<(Retained<SurfaceView>, Retained<SurfaceView>)>,
     rail_mode: Cell<bool>,
@@ -1019,20 +991,6 @@ impl LibraryPanel {
         account_btn.setAccessibilityIdentifier(Some(ns_string!("library.account.hidden")));
         account_btn.setHidden(true);
 
-        let disc_cb = on_request_disconnect;
-        let send_retry = send.clone();
-        let account_menu_target: Retained<AccountMenuTarget> = unsafe {
-            msg_send![
-                super(AccountMenuTarget::alloc(mtm).set_ivars(AccountMenuTargetIvars {
-                    on_disconnect: RefCell::new(Some(Box::new(move || disc_cb()))),
-                    on_retry: RefCell::new(Some(Box::new(move || {
-                        send_retry(Message::RetryLoadPlaylists);
-                    }))),
-                })),
-                init
-            ]
-        };
-
         let skeleton_container = SurfaceView::new(mtm);
         skeleton_container.set_background(None);
         skeleton_container.setHidden(true);
@@ -1060,7 +1018,6 @@ impl LibraryPanel {
         view.addSubview(&account_btn);
 
         Self {
-            mtm,
             send,
             view,
             top_drag_view,
@@ -1075,7 +1032,7 @@ impl LibraryPanel {
             card_body,
             card_button,
             account_btn,
-            account_menu_target,
+            on_request_disconnect,
             skeleton_container,
             skeleton_tiles,
             rail_mode: Cell::new(false),
@@ -1458,57 +1415,22 @@ impl LibraryPanel {
                 self.account_btn.set_symbol("person", 15.0);
                 self.account_btn.set_problem(failed);
                 self.account_btn.set_label("Account", &tip);
-                let mtm = self.mtm;
                 let btn_weak = Weak::from_retained(&self.account_btn);
-                let target = self.account_menu_target.clone();
+                let send = self.send.clone();
+                let disconnect = self.on_request_disconnect.clone();
                 self.account_btn.set_on_click(move || {
                     let Some(btn) = btn_weak.load() else {
                         return;
                     };
-                    let menu = NSMenu::new(mtm);
-                    menu.setAutoenablesItems(false);
-                    let name_item = unsafe {
-                        NSMenuItem::initWithTitle_action_keyEquivalent(
-                            NSMenuItem::alloc(mtm),
-                            &NSString::from_str(&display_name),
-                            None,
-                            ns_string!(""),
-                        )
-                    };
-                    name_item.setEnabled(false);
-                    menu.addItem(&name_item);
-                    menu.addItem(&NSMenuItem::separatorItem(mtm));
-
+                    let mut entries = vec![Entry::Caption(display_name.clone())];
                     if failed {
-                        let retry_item = unsafe {
-                            NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(mtm),
-                                ns_string!("Try again"),
-                                Some(sel!(retryClicked:)),
-                                ns_string!(""),
-                            )
-                        };
-                        unsafe {
-                            retry_item.setTarget(Some(&target));
-                        }
-                        menu.addItem(&retry_item);
+                        let send = send.clone();
+                        let retry = move || send(Message::RetryLoadPlaylists);
+                        entries.push(Item::run("Try again", retry).into());
                     }
-
-                    let disc_item = unsafe {
-                        NSMenuItem::initWithTitle_action_keyEquivalent(
-                            NSMenuItem::alloc(mtm),
-                            ns_string!("Disconnect"),
-                            Some(sel!(disconnectClicked:)),
-                            ns_string!(""),
-                        )
-                    };
-                    unsafe {
-                        disc_item.setTarget(Some(&target));
-                    }
-                    menu.addItem(&disc_item);
-
-                    let pt = NSPoint::new(0.0, 0.0);
-                    menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&btn));
+                    let disconnect = disconnect.clone();
+                    entries.push(Item::run("Disconnect", move || disconnect()).into());
+                    menu::open_from_button(&btn, "Account", Placement::Above, entries);
                 });
             }
             "signing_in" => {

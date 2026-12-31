@@ -52,6 +52,7 @@ The views are in `macos/ui/`:
 | `main_panel.rs`, `home.rs` | Song lists, page headers, banner, loading and error states, and Home |
 | `player_bar.rs`, `queue_column.rs`, `room.rs` | Player strip with the playhead, queue, and listening room |
 | `sheets.rs` | Dialogs and the playlist picker |
+| `popup.rs`, `menu.rs`, `song_menu.rs` | The small window behind menus and the picker, the menus with their pointer and keyboard handling, and what the song, queue and playlist menus contain |
 | `theme.rs`, `accent.rs`, `art.rs` | Colour and type tokens, the colour sampled from a cover, and artwork loading |
 | `motion.rs`, `highlight.rs`, `flight.rs` | Springs and curves, the gliding row highlight, and the cover's movement between strip and room |
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
-use objc2_app_kit::{NSAppearanceCustomization, NSApplication, NSEventModifierFlags, NSWindow};
+use objc2_app_kit::{NSAppearanceCustomization, NSApplication, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_foundation::{NSSize, NSTimer, ns_string};
 use objc2_quartz_core::CALayer;
 
@@ -135,6 +135,7 @@ impl SelfTestRunner {
         self.run_step("Home from the View menu and play from a row", Self::check_home_shelves);
         self.run_step("search suggestions, keyboard navigation, and slash shortcut", Self::check_search_suggestions);
         self.run_step("Add to playlist picker short and long states", Self::check_add_to_playlist_pickers);
+        self.run_step("context menus with mouse and keyboard", Self::check_context_menus);
         self.run_step("player strip states", Self::check_player_strip_states);
         self.run_step("listening room, queue column, and keyboard reorder", Self::check_room_and_queue_ui);
         self.run_step("room flight, mid-flight reversal, resize, and track slides", Self::check_room_motion);
@@ -1064,6 +1065,234 @@ impl SelfTestRunner {
         })?;
 
         Ok(format!("{short_shot}, {long_shot}"))
+    }
+
+    fn wait_for_menu(&self, id: &str, open: bool) -> Result<(), String> {
+        let what = format!("{id} {}", if open { "open" } else { "closed" });
+        appkit::wait_until(&what, Duration::from_secs(3), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, id).is_some() == open
+        })
+    }
+
+    fn expect_menu(&self, id: &str, titles: &[&str]) -> Result<(), String> {
+        self.wait_for_menu(id, true)?;
+        let shown = appkit::menu_titles(self.mtm, &self.window, id);
+        if shown != titles {
+            return Err(format!("{id} should list {titles:?}, got {shown:?}"));
+        }
+        Ok(())
+    }
+
+    fn menu_window(&self, id: &str) -> Result<Retained<NSWindow>, String> {
+        appkit::find_visible_view_by_id(self.mtm, &self.window, id)
+            .and_then(|v| v.window())
+            .ok_or_else(|| format!("{id} has no window"))
+    }
+
+    fn menu_key(&self, chars: &str, code: u16) -> Result<(), String> {
+        let window = self.menu_window("menu")?;
+        appkit::send_app_key_event(self.mtm, &window, chars, code, NSEventModifierFlags::empty())
+    }
+
+    fn click_menu_item(&self, title: &str) -> Result<(), String> {
+        let id = format!("menu.item.{title}");
+        let item = appkit::find_visible_view_by_id(self.mtm, &self.window, &id)
+            .ok_or_else(|| format!("missing {id}"))?;
+        let window = item.window().ok_or("menu item has no window")?;
+        let pt = appkit::point_in_window_at_fraction(&item, 0.5, 0.5);
+        for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            appkit::send_app_mouse_event(self.mtm, &window, kind, pt, NSEventModifierFlags::empty())?;
+        }
+        Ok(())
+    }
+
+    fn hover_menu_item(&self, title: &str) -> Result<(), String> {
+        let id = format!("menu.item.{title}");
+        let item = appkit::find_visible_view_by_id(self.mtm, &self.window, &id)
+            .ok_or_else(|| format!("missing {id}"))?;
+        let window = item.window().ok_or("menu item has no window")?;
+        let list = unsafe { item.superview() }.ok_or("menu item has no list")?;
+        let row = appkit::view_frame_in_window(&item);
+        let all = appkit::view_frame_in_window(&list);
+        let fy = (row.origin.y + row.size.height * 0.5 - all.origin.y) / all.size.height;
+        let pt = appkit::point_in_window_at_fraction(&list, 0.5, fy);
+        appkit::move_mouse_over(&window, &list, pt)
+    }
+
+    fn check_context_menus(&mut self) -> Result<String, String> {
+        const SONG_MENU: [&str; 7] = [
+            "Play now", "Play next", "Add to queue", "Add to playlist", "Go to artist",
+            "Go to album", "Open on YouTube",
+        ];
+        // a wider window would reach past the guest screen, which cuts off the screenshots
+        let _ = appkit::resize_window(&self.window, 1024.0, 680.0);
+        let search_field = appkit::find_visible_view_by_id(self.mtm, &self.window, "search.field")
+            .ok_or("missing search.field")?;
+        appkit::focus_view(&self.window, &search_field);
+        appkit::submit_search_field(&self.window, &search_field, "playable")?;
+        let find_table = || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.table")
+                .and_then(|v| appkit::resolve_table_view(&v))
+        };
+        appkit::wait_until("search rows for the menu", Duration::from_secs(5), || {
+            find_table().is_some_and(|t| appkit::table_row_count(&t) > 2)
+        })?;
+        let table = find_table().ok_or("missing content.table")?;
+        let queue_len = || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
+                .and_then(|v| appkit::resolve_table_view(&v))
+                .map(|t| appkit::table_row_count(&t))
+        };
+        let toggle_queue = || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "bar.playerToggle")
+                .ok_or("missing bar.playerToggle".to_string())
+                .and_then(|t| appkit::click_control(&t))
+        };
+        if queue_len().is_none() {
+            toggle_queue()?;
+        }
+        appkit::wait_until("queue column open", Duration::from_secs(3), || queue_len().is_some())?;
+        appkit::pump_run_loop(0.6);
+
+        // a right click selects the row under it and opens the menu there
+        appkit::select_table_row(&table, 0)?;
+        appkit::right_click(self.mtm, &self.window, appkit::table_row_point(&table, 1))?;
+        self.expect_menu("menu", &SONG_MENU)?;
+        if table.selectedRow() != 1 {
+            return Err(format!("right click should select row 1, got {}", table.selectedRow()));
+        }
+        let song_shot =
+            appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "70-menu-song.png")?;
+
+        // resting on Add to playlist opens its list, and moving to another item closes it
+        self.hover_menu_item("Add to playlist")?;
+        self.wait_for_menu("menu.submenu", true)?;
+        let listed = appkit::menu_titles(self.mtm, &self.window, "menu.submenu");
+        if listed.first().map(String::as_str) != Some("Drive")
+            || listed.last().map(String::as_str) != Some("New playlist…")
+        {
+            return Err(format!("the playlist submenu lists {listed:?}"));
+        }
+        self.hover_menu_item("Focus")?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "71-menu-playlists.png")?;
+        self.hover_menu_item("Play next")?;
+        self.wait_for_menu("menu.submenu", false)?;
+
+        // Return runs the selected item, not Play Now from the menu bar
+        let before = queue_len().ok_or("queue closed")?;
+        self.menu_key("\u{f701}", 125)?;
+        self.menu_key("\r", 36)?;
+        self.wait_for_menu("menu", false)?;
+        appkit::wait_until("Add to queue by keyboard", Duration::from_secs(3), || {
+            queue_len() == Some(before + 1)
+        })?;
+        if !self.window.isKeyWindow() {
+            return Err("the main window should be key again after a menu closes".into());
+        }
+
+        // Right enters the submenu, Left leaves it, Escape closes everything
+        let ctrl = NSEventModifierFlags::Control;
+        let row_pt = appkit::table_row_point(&table, 2);
+        appkit::send_app_mouse_event(self.mtm, &self.window, NSEventType::LeftMouseDown, row_pt, ctrl)?;
+        self.expect_menu("menu", &SONG_MENU)?;
+        self.menu_key("a", 0)?;
+        self.menu_key("d", 2)?;
+        self.menu_key("\u{f701}", 125)?;
+        self.menu_key("\u{f703}", 124)?;
+        self.wait_for_menu("menu.submenu", true)?;
+        self.menu_key("\u{f702}", 123)?;
+        self.wait_for_menu("menu.submenu", false)?;
+        self.menu_key("\u{1b}", 53)?;
+        self.wait_for_menu("menu", false)?;
+
+        // a click elsewhere only closes the menu
+        appkit::right_click(self.mtm, &self.window, row_pt)?;
+        self.wait_for_menu("menu", true)?;
+        let other_row = appkit::table_row_point(&table, 0);
+        appkit::send_app_mouse_event(
+            self.mtm, &self.window, NSEventType::LeftMouseDown, other_row, NSEventModifierFlags::empty(),
+        )?;
+        self.wait_for_menu("menu", false)?;
+        if table.selectedRow() != 2 {
+            return Err("a click that closes a menu should not select a row".into());
+        }
+
+        // the queue's menu, near the window's right edge
+        let queue = appkit::find_visible_view_by_id(self.mtm, &self.window, "queue.table")
+            .and_then(|v| appkit::resolve_table_view(&v))
+            .ok_or("missing queue.table")?;
+        let before = appkit::table_row_count(&queue);
+        appkit::right_click(self.mtm, &self.window, appkit::table_row_point(&queue, before - 1))?;
+        self.expect_menu("menu", &["Play now", "Add to playlist", "Remove from queue", "Open on YouTube"])?;
+        self.hover_menu_item("Remove from queue")?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "72-menu-queue.png")?;
+        self.click_menu_item("Remove from queue")?;
+        self.wait_for_menu("menu", false)?;
+        appkit::wait_until("Remove from queue by click", Duration::from_secs(3), || {
+            queue_len() == Some(before - 1)
+        })?;
+        toggle_queue()?;
+
+        // text fields: select all, then cut
+        appkit::focus_view(&self.window, &search_field);
+        appkit::set_text_field_value(&self.window, &search_field, "daft")?;
+        let field_pt = appkit::point_in_window_at_fraction(&search_field, 0.2, 0.5);
+        for (choice, left) in [("Select all", "daft"), ("Cut", "")] {
+            appkit::right_click(self.mtm, &self.window, field_pt)?;
+            self.expect_menu("menu", &["Cut", "Copy", "Paste", "Select all"])?;
+            if choice == "Cut" {
+                appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "73-menu-text.png")?;
+            }
+            self.click_menu_item(choice)?;
+            self.wait_for_menu("menu", false)?;
+            let text = search_field
+                .retain()
+                .downcast::<objc2_app_kit::NSTextField>()
+                .map(|field| field.stringValue().to_string())
+                .unwrap_or_default();
+            if text != left {
+                return Err(format!("after {choice} the search field reads '{text}'"));
+            }
+        }
+
+        // the two buttons that open menus
+        let account = appkit::find_visible_view_by_id(self.mtm, &self.window, "topbar.account")
+            .ok_or("missing topbar.account")?;
+        appkit::click_control(&account)?;
+        self.expect_menu("menu", &["Disconnect"])?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "74-menu-account.png")?;
+        self.menu_key("\u{1b}", 53)?;
+        self.wait_for_menu("menu", false)?;
+
+        appkit::select_table_row_by_cell_id(
+            self.mtm, &self.window, "library.panel", "library.playlist.PL_DRIVE_001",
+        )?;
+        appkit::wait_until("playlist page open", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "content.more").is_some()
+        })?;
+        let more = appkit::find_visible_view_by_id(self.mtm, &self.window, "content.more")
+            .ok_or("missing content.more")?;
+        appkit::click_control(&more)?;
+        self.expect_menu("menu", &["Add to queue", "Reload", "Open on YouTube"])?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "75-menu-playlist.png")?;
+        self.menu_key("\u{1b}", 53)?;
+        self.wait_for_menu("menu", false)?;
+
+        // a Home row stays lit while its menu is open
+        appkit::invoke_menu_item_by_title(self.mtm, &["Home"])?;
+        appkit::wait_until("Home rows", Duration::from_secs(5), || {
+            appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.spbagny8OjM").is_some()
+        })?;
+        let row = appkit::find_visible_view_by_id(self.mtm, &self.window, "home.song.spbagny8OjM")
+            .ok_or("missing the first Quick pick")?;
+        let pt = appkit::point_in_window_at_fraction(&row, 0.4, 0.5);
+        appkit::right_click(self.mtm, &self.window, pt)?;
+        self.wait_for_menu("menu", true)?;
+        self.hover_menu_item("Play next")?;
+        appkit::capture_and_verify_screenshot(&self.window, &self.out_dir, "76-menu-home.png")?;
+        self.menu_key("\u{1b}", 53)?;
+        self.wait_for_menu("menu", false)?;
+        Ok(song_shot)
     }
 
     fn check_home_shelves(&mut self) -> Result<String, String> {

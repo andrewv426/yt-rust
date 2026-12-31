@@ -2,12 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::NSObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSBezierPath, NSBorderType, NSEvent,
-    NSFocusRingType, NSFontWeightSemibold, NSImageView, NSMenu, NSResponder, NSScrollView,
+    NSFocusRingType, NSFontWeightSemibold, NSImageView, NSResponder, NSScrollView,
     NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
@@ -17,6 +17,8 @@ use crate::model::{HomeFeed, HomeShelf, ShelfSong, Song, VideoId};
 
 use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::menu::{self, Entry, Menu};
+use super::popup::Placement;
 use super::theme::{
     ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, hover, ink2, ink,
     font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
@@ -63,7 +65,9 @@ pub struct HomeItemIvars {
     play_glyph: Retained<NSImageView>,
     eq: Retained<EqualizerView>,
     on_activate: RefCell<Option<Box<dyn Fn()>>>,
-    on_menu: RefCell<Option<Box<dyn Fn() -> Option<Retained<NSMenu>>>>>,
+    on_menu: RefCell<Option<Box<dyn Fn() -> Vec<Entry>>>>,
+    // keeps the row lit while its menu is open
+    menu_open: Cell<bool>,
 }
 
 define_class!(
@@ -146,7 +150,11 @@ define_class!(
         }
 
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _event: &NSEvent) {
+        fn mouse_down(&self, event: &NSEvent) {
+            if menu::is_context_click(event) {
+                self.open_context_menu(Some(event));
+                return;
+            }
             self.ivars().pressed.set(true);
         }
 
@@ -169,9 +177,15 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
         }
 
-        #[unsafe(method_id(menuForEvent:))]
-        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
-            self.ivars().on_menu.borrow().as_ref().and_then(|cb| cb())
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.open_context_menu(Some(event));
+        }
+
+        // Control-Return and the VoiceOver menu command
+        #[unsafe(method(showContextMenuForSelection:))]
+        fn show_context_menu_for_selection(&self, _sender: Option<&NSObject>) {
+            self.open_context_menu(None);
         }
 
         // labels and artwork would swallow clicks, so the whole row answers
@@ -236,6 +250,7 @@ impl HomeItemView {
             eq,
             on_activate: RefCell::new(None),
             on_menu: RefCell::new(None),
+            menu_open: Cell::new(false),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         view.setFocusRingType(NSFocusRingType::None);
@@ -328,7 +343,33 @@ impl HomeItemView {
         iv.eq.sync_accent();
     }
 
+    fn open_context_menu(&self, event: Option<&NSEvent>) {
+        let (Some(window), Some(rect)) = (self.window(), menu::screen_rect(self)) else {
+            return;
+        };
+        let Some(entries) = self.ivars().on_menu.borrow().as_ref().map(|cb| cb()) else {
+            return;
+        };
+        let placement = event.map_or(
+            Placement::At(NSPoint::new(rect.origin.x + 48.0, rect.origin.y + rect.size.height * 0.5)),
+            |event| menu::placement_for_click(event, &window),
+        );
+        let row = Weak::from_retained(&self.retain());
+        let menu = Menu { label: "Song", entries, placement, by_keyboard: event.is_none() };
+        menu.open_then(&window, move || {
+            if let Some(row) = row.load() {
+                row.ivars().menu_open.set(false);
+                row.set_hovered(is_pointer_in_view(&row));
+            }
+        });
+        self.set_hovered(true);
+        self.ivars().menu_open.set(true);
+    }
+
     fn set_hovered(&self, hovered: bool) {
+        if self.ivars().menu_open.get() {
+            return;
+        }
         if self.ivars().hovered.replace(hovered) != hovered {
             self.sync_visuals();
             self.setNeedsDisplay(true);
@@ -420,7 +461,7 @@ pub struct HomeView {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
-    song_menu: Rc<dyn Fn(&Song) -> Option<Retained<NSMenu>>>,
+    song_menu: Rc<dyn Fn(&Song) -> Vec<Entry>>,
     pub scroll: Retained<NSScrollView>,
     doc: Retained<SurfaceView>,
     sections: RefCell<Vec<Section>>,
@@ -436,7 +477,7 @@ impl HomeView {
         mtm: MainThreadMarker,
         send: Rc<dyn Fn(Message)>,
         art_cache: ArtCache,
-        song_menu: Rc<dyn Fn(&Song) -> Option<Retained<NSMenu>>>,
+        song_menu: Rc<dyn Fn(&Song) -> Vec<Entry>>,
     ) -> Self {
         let doc = SurfaceView::new(mtm);
         doc.set_background(None);

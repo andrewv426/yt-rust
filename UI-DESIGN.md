@@ -124,17 +124,37 @@ Search results, playlists, artist pages and album pages use the same list (`cont
 
 **Playlist, artist and album pages** start with a cover, the title, one line of facts such as "Private, 24 songs, 1 hr 38 min", and the Play (`content.play`) and Shuffle (`content.shuffle`) buttons. A playlist's ⋯ menu holds Add to queue, Reload and Open on YouTube.
 
-## Song menu
+## Menus in the window
 
-The context menu of a song has these items, in this order. The Song menu in the menu bar has the same actions, except the two links.
+Every menu inside the window is drawn by the app (`menu.rs`), in the same colours and type as the rest of it. Only the menu bar at the top of the screen is Apple's.
+
+| Opened from | Items |
+|---|---|
+| A song, by right-click or Control-click | The song menu below |
+| A queue row, the same way | Play now, Add to playlist ▸, Remove from queue, Open on YouTube |
+| A playlist's ⋯ button | Add to queue, Reload, Open on YouTube |
+| The account button | The channel name, Disconnect, and Try again when the playlists did not load |
+| A text field, by right-click or Control-click | Cut, Copy, Paste, Select all |
+
+- A menu opens at the pointer, or next to its button. It flips or moves when the screen has no room, and it may reach past the edge of the window.
+- The row it was opened on stays highlighted, and nothing behind the menu reacts to the pointer.
+- Resting on an item with ▸ opens its list beside it. The list stays open while the pointer travels toward it.
+- Pressing, dragging to an item and letting go chooses that item.
+- ↑ and ↓ move and skip disabled items. → opens a list and ← closes it. Return or Space chooses. Typing jumps to the item that starts with those letters.
+- Esc, a click elsewhere or switching apps closes the menu. The click that closes a menu does nothing else.
+- With several songs selected, the first line reads "3 songs".
+
+### Song menu
+
+The song menu has these items, in this order. The Song menu in the menu bar has the same actions, except the two links.
 
 | Item | Effect |
 |---|---|
 | Play now | Plays the selected songs right away |
 | Play next | Puts them right after the current song |
 | Add to queue | Puts them at the end |
-| Add to playlist ▸ | Lists writable playlists, then New playlist… |
-| Go to artist, Go to album | Opens that page |
+| Add to playlist ▸ | Lists writable playlists with their covers, then New playlist… |
+| Go to artist, Go to album | Opens that page. Shown for a single song. A song with several artists lists them. |
 | Remove from playlist | Asks first. Shown in playlists you can edit. |
 | Open on YouTube | Opens the video in the default browser |
 
@@ -186,7 +206,7 @@ Dialogs are 360 pt wide on the raised colour, with one solid button. Esc cancels
 
 If creating a playlist fails, the dialog stays open, keeps the name and explains the problem under the field.
 
-**Add to playlist** opens a small list next to the button you pressed (`popover.addToPlaylist`). It holds the playlists you can edit, in sidebar order, then New playlist… A filter field appears when there are more than eight playlists. Adding a song that is already in the playlist is allowed.
+**Add to playlist** opens a small list above or below the button you pressed (`popover.addToPlaylist`). It is the same kind of window as the menus, without an arrow. It holds the playlists you can edit, in sidebar order, then New playlist… A filter field appears when there are more than eight playlists. Adding a song that is already in the playlist is allowed.
 
 A removed row dims until YouTube confirms, then disappears. If the removal fails, the row returns and the banner explains.
 
@@ -222,7 +242,7 @@ The app follows the system appearance. Every value is in `src/macos/ui/theme.rs`
 | Token | Dark | Light | Use |
 |---|---|---|---|
 | canvas | `#0f0f0e` | `#fbfbf9` | The window |
-| raised | `#1b1b19` | `#ffffff` | Dialogs, the picker, suggestions |
+| raised | `#1b1b19` | `#ffffff` | Dialogs, menus, the picker, suggestions |
 | ink | `#edece9` | `#171715` | Text, icons, solid buttons, focus rings |
 | ink2 | `#9b9992` | `#5f5d57` | Secondary text |
 | ink3 | `#66645e` | `#98968f` | Disabled controls only |
@@ -255,7 +275,7 @@ Inter 4.1 is bundled in `resources/Fonts`. Sizes of 20 pt and more use Inter Dis
 
 - Room title 40 pt, page title 32 pt, section title 15 pt semibold.
 - Body 13 pt, secondary text 12 and 11 pt.
-- Corners: small covers 3 pt, large covers 4 pt, rows and buttons 6 pt, dialogs and popovers 8 pt.
+- Corners: small covers 3 pt, large covers 4 pt, rows and buttons 6 pt, dialogs, menus and the picker 8 pt. A highlighted menu item has 5 pt corners.
 - Icons are SF Symbols, drawn in ink.
 
 ## Motion
@@ -278,7 +298,7 @@ The playhead is one linear animation that ends when the song does. It restarts o
 
 Every render lays out all views and resets their frames. An animated view frame would therefore jump. Animations run on separate `CALayer`s instead, and start from the position on screen, so an interrupted one continues from there. The sidebar and queue widths are the exception. A display link steps them through their spring during layout.
 
-## Menus and keyboard
+## Menu bar and keyboard
 
 | Menu | Items |
 |---|---|
@@ -310,11 +330,12 @@ The self-test finds views by these ids, so renaming one means changing the test 
 
 - **Sidebar:** `library.panel`, `library.toggle`, `library.new`, `library.card`, `library.connect`, `library.playlist.<PlaylistId>`, `topbar.home`, `topbar.account`
 - **Toolbar:** `content.back`, `search.field`, `search.suggestions`, `search.suggestion.<n>`, `toolbar.title`, `toolbar.play`
-- **Page:** `home.view`, `home.shelf.<n>`, `home.shelf.<n>.showAll`, `home.song.<VideoId>`, `content.header`, `content.play`, `content.shuffle`, `content.table`, `content.loading`, `content.state`, `content.state.title`, `content.state.action`, `content.footer`, `search.match.<n>`, `track.artist`, `track.album`, `banner`, `banner.action`
+- **Page:** `home.view`, `home.shelf.<n>`, `home.shelf.<n>.showAll`, `home.song.<VideoId>`, `content.header`, `content.play`, `content.shuffle`, `content.more`, `content.table`, `content.loading`, `content.state`, `content.state.title`, `content.state.action`, `content.footer`, `search.match.<n>`, `track.artist`, `track.album`, `banner`, `banner.action`
 - **Strip:** `bar.artwork`, `bar.title`, `bar.subtitle`, `bar.add`, `bar.playerToggle`, `toast`, `player.notice`, `player.notice.title`, `player.notice.skip`, `player.notice.youtube`, `transport.shuffle`, `transport.previous`, `transport.playPause`, `transport.next`, `transport.repeat`, `transport.seek`, `transport.elapsed`, `transport.volume`
 - **Room:** `player.pane`, `player.artwork`, `player.title`, `player.subtitle`, `player.album`, `player.quality`, `player.close`
 - **Queue:** `queue.pane`, `queue.header`, `queue.table`, `queue.empty`
 - **Dialogs:** `sheet.scrim`, `sheet.newPlaylist`, `sheet.remove` and `sheet.disconnect` with their `.cancel` and `.create` or `.confirm` buttons, `sheet.newPlaylist.name`, `popover.addToPlaylist` with `.search`, `.table` and `.newPlaylist`
+- **Menus:** `menu`, `menu.submenu`, `menu.item.<title>`
 
 ## Acceptance criteria
 
@@ -356,7 +377,7 @@ The self-test finds views by these ids, so renaming one means changing the test 
 |---|---|---|
 | L-1 | Resize to 860×640 with the queue open. | The sidebar is a rail, the album column is hidden, and every transport control is inside the window. |
 | L-2 | Relaunch. | The window frame and the sidebar width return, and the queue is empty. |
-| L-3 | Switch between light and dark while a song plays. | Every part changes at once, including the accent, the room and open popovers. |
+| L-3 | Switch between light and dark while a song plays. | Every part changes at once, including the accent, the room and an open menu or picker. |
 | L-4 | Turn on Increase Contrast. | Secondary text and hairlines get stronger. |
 | L-5 | Turn on Reduce Motion while a song plays. | The equalizer becomes a speaker symbol, and panels open without a spring. |
 | L-6 | Open the room, then close it halfway through. | The cover turns back from where it is. |

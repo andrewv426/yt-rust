@@ -31,22 +31,21 @@ use super::motion::{
     HOVER_DURATION, add_slide_fade, presented_opacity, reduce_motion, snapshot_view_contents,
     without_implicit_actions,
 };
+use super::popup::{POPUP_CLOSE_DURATION, POPUP_RADIUS, draw_popup_background, set_popup_shadow};
 use super::theme::{
-    font_regular, hairline, ink, ink2, inset_rect, install_tracking_area, is_pointer_in_view,
-    make_label, raised, selection, set_tinted_symbol,
+    font_regular, ink, ink2, install_tracking_area, is_pointer_in_view,
+    make_label, selection, set_tinted_symbol,
 };
 
 const POP_PAD: f64 = 6.0;
 const ROW_H: f64 = 34.0;
 const HEADER_H: f64 = 26.0;
-const POP_RADIUS: f64 = 8.0;
 const ROW_RADIUS: f64 = 5.0;
 const ART_SIZE: f64 = 20.0;
 const ART_RADIUS: f64 = 3.0;
 const POP_GAP_Y: f64 = 2.0;
 const WINDOW_MARGIN: f64 = 8.0;
 const MIN_POP_W: f64 = 260.0;
-const CLOSE_DURATION: f64 = 0.08;
 
 #[derive(Clone, PartialEq)]
 enum SuggestionItem {
@@ -115,21 +114,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let bg_path =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, POP_RADIUS, POP_RADIUS);
-            raised().setFill();
-            bg_path.fill();
-
-            let inset = inset_rect(bounds, 0.5, 0.5);
-            let border = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                inset,
-                POP_RADIUS - 0.5,
-                POP_RADIUS - 0.5,
-            );
-            hairline().setStroke();
-            border.setLineWidth(1.0);
-            border.stroke();
-
+            draw_popup_background(bounds);
             self.sync_shadow();
         }
 
@@ -152,13 +137,6 @@ impl SuggestionsView {
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         view.setWantsLayer(true);
-        if let Some(layer) = view.layer() {
-            layer.setMasksToBounds(false);
-            let black = NSColor::blackColor().CGColor();
-            layer.setShadowColor(Some(&black));
-            layer.setShadowRadius(16.0);
-            layer.setShadowOffset(NSSize::new(0.0, 8.0));
-        }
         view.sync_shadow();
         view.setAccessibilityElement(false);
         view.setAccessibilityRole(Some(unsafe { NSAccessibilityListRole }));
@@ -170,7 +148,7 @@ impl SuggestionsView {
 
     fn sync_shadow(&self) {
         if let Some(layer) = self.layer() {
-            layer.setShadowOpacity(if is_view_dark(self) { 0.45 } else { 0.13 });
+            set_popup_shadow(&layer, is_view_dark(self));
         }
     }
 
@@ -492,15 +470,11 @@ impl SuggestionsOverlay {
         };
         let ghost = CALayer::new();
         let dark = is_view_dark(&self.view);
-        let black = NSColor::blackColor().CGColor();
         without_implicit_actions(|| {
             ghost.setFrame(frame);
-            ghost.setCornerRadius(POP_RADIUS);
+            ghost.setCornerRadius(POPUP_RADIUS);
             ghost.setMasksToBounds(false);
-            ghost.setShadowColor(Some(&black));
-            ghost.setShadowOpacity(if dark { 0.45 } else { 0.13 });
-            ghost.setShadowRadius(16.0);
-            ghost.setShadowOffset(NSSize::new(0.0, 8.0));
+            set_popup_shadow(&ghost, dark);
             unsafe { ghost.setContents(Some(&picture)) };
             ghost.setOpacity(from_op);
             root_layer.addSublayer(&ghost);
@@ -508,7 +482,7 @@ impl SuggestionsOverlay {
         let token = self.ghost_gen.get().wrapping_add(1);
         self.ghost_gen.set(token);
         *self.ghost_layer.borrow_mut() = Some(ghost.clone());
-        add_slide_fade(&ghost, from_op, 0.0, 0.0, CLOSE_DURATION);
+        add_slide_fade(&ghost, from_op, 0.0, 0.0, POPUP_CLOSE_DURATION);
         let gen_ref = self.ghost_gen.clone();
         let slot = self.ghost_layer.clone();
         let done = RcBlock::new(move |_t: NonNull<NSTimer>| {
@@ -521,7 +495,7 @@ impl SuggestionsOverlay {
             }
         });
         let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(CLOSE_DURATION, false, &done)
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(POPUP_CLOSE_DURATION, false, &done)
         };
         *self.ghost_timer.borrow_mut() = Some(timer);
     }

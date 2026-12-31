@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use block2::RcBlock;
@@ -9,15 +9,15 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSApplication, NSBackingStoreType,
-    NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventType,
-    NSFocusRingType, NSFontWeightRegular, NSImageView, NSModalResponse, NSPopover,
-    NSPopoverBehavior, NSPopoverDelegate, NSResponder, NSScrollView, NSTableColumn,
+    NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent,
+    NSFocusRingType, NSFontWeightRegular, NSImageView, NSModalResponse,
+    NSResponder, NSScrollView, NSTableColumn,
     NSTableRowView, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
     NSText, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSUserInterfaceItemIdentification, NSView, NSViewController, NSWindow, NSWindowStyleMask,
+    NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSDictionary, NSEdgeInsets, NSIndexSet, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge,
+    NSDictionary, NSEdgeInsets, NSIndexSet, NSNotification, NSNumber, NSPoint, NSRect,
     NSSize, NSString, ns_string,
 };
 
@@ -26,6 +26,8 @@ use crate::model::{PlaylistId, PlaylistItemId, Song};
 
 use super::accent::is_view_dark;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::menu::{self, screen_rect};
+use super::popup::{Placement, Popup, place, screen_for};
 use super::theme::{
     ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, hover, raised, hairline,
     selection, ink2, ink, font_regular, font_semibold, hex_color, inset_rect, make_label,
@@ -41,7 +43,7 @@ const PICKER_PADDING: f64 = 6.0;
 const PICKER_ROW_HEIGHT: f64 = 34.0;
 const PICKER_FILTER_THRESHOLD: usize = 8;
 const PICKER_MAX_VISIBLE_ROWS: usize = 10;
-const NEW_PLAYLIST_ITEM_TITLE: &str = "New playlist…";
+pub const NEW_PLAYLIST_ITEM_TITLE: &str = "New playlist…";
 const KEY_CODE_RETURN: u16 = 36;
 const KEY_CODE_ENTER: u16 = 76;
 const KEY_CODE_ESCAPE: u16 = 53;
@@ -66,13 +68,6 @@ enum ModalMode {
     NewPlaylist,
     Remove(RemoveConfirmState),
     Disconnect,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PopoverCloseAction {
-    None,
-    RestoreFocus,
-    SuppressRestore,
 }
 
 fn is_valid_playlist_name(name: &str) -> bool {
@@ -1439,12 +1434,6 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty_rect: NSRect) {
-            raised().setFill();
-            NSBezierPath::bezierPathWithRect(self.bounds()).fill();
-        }
-
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&NSObject>) {
             if let Some(cb) = self.ivars().on_cancel.borrow().as_ref() {
@@ -1502,38 +1491,32 @@ impl PickerPassthroughView {
     }
 }
 
-pub struct PickerPopoverDelegateIvars {
-    on_closed: RefCell<Option<Box<dyn Fn()>>>,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = PickerPopoverDelegateIvars]
-    pub struct PickerPopoverDelegate;
-
-    unsafe impl NSObjectProtocol for PickerPopoverDelegate {}
-
-    unsafe impl NSPopoverDelegate for PickerPopoverDelegate {
-        #[unsafe(method(popoverDidClose:))]
-        fn popover_did_close(&self, _notification: &NSNotification) {
-            if let Some(cb) = self.ivars().on_closed.borrow().as_ref() {
-                cb();
-            }
-        }
-    }
-);
-
 pub struct AddToPlaylistPopover {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
-    active_popover: Rc<RefCell<Option<Retained<NSPopover>>>>,
-    active_delegate: Rc<RefCell<Option<Retained<PickerTableDelegate>>>>,
-    active_field_delegate: Rc<RefCell<Option<Retained<PickerFieldDelegate>>>>,
-    active_popover_delegate: Rc<RefCell<Option<Retained<PickerPopoverDelegate>>>>,
-    return_focus: Rc<RefCell<Option<Weak<NSView>>>>,
-    close_action: Rc<Cell<PopoverCloseAction>>,
+    open: Rc<RefCell<Option<OpenPicker>>>,
+}
+
+struct OpenPicker {
+    popup: Popup,
+    return_focus: Weak<NSView>,
+    // the table and the filter field hold these weakly
+    _table_delegate: Retained<PickerTableDelegate>,
+    _field_delegate: Option<Retained<PickerFieldDelegate>>,
+}
+
+fn close_picker(open: &RefCell<Option<OpenPicker>>, restore_focus: bool) {
+    let picker = open.borrow_mut().take();
+    if let Some(picker) = picker {
+        picker.popup.dismiss();
+        if restore_focus
+            && let Some(view) = picker.return_focus.load()
+            && let Some(win) = view.window()
+        {
+            restore_focus_view(&win, Some(&picker.return_focus));
+        }
+    }
 }
 
 impl AddToPlaylistPopover {
@@ -1546,41 +1529,16 @@ impl AddToPlaylistPopover {
             mtm,
             send,
             art_cache,
-            active_popover: Rc::new(RefCell::new(None)),
-            active_delegate: Rc::new(RefCell::new(None)),
-            active_field_delegate: Rc::new(RefCell::new(None)),
-            active_popover_delegate: Rc::new(RefCell::new(None)),
-            return_focus: Rc::new(RefCell::new(None)),
-            close_action: Rc::new(Cell::new(PopoverCloseAction::None)),
+            open: Rc::new(RefCell::new(None)),
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.active_popover.borrow().as_ref().is_some_and(|p| {
-            p.isShown()
-                && p.contentViewController()
-                    .is_some_and(|vc| vc.view().window().is_some_and(|w| w.isVisible()))
-        })
+        self.open.borrow().as_ref().is_some_and(|picker| picker.popup.is_visible())
     }
 
     pub fn close(&self) {
-        if self.active_popover.borrow().is_some() {
-            self.close_action.set(PopoverCloseAction::RestoreFocus);
-        }
-        if let Some(pop) = self.active_popover.borrow_mut().take() {
-            pop.close();
-        }
-        *self.active_delegate.borrow_mut() = None;
-        *self.active_field_delegate.borrow_mut() = None;
-        *self.active_popover_delegate.borrow_mut() = None;
-        if let Some(weak) = self.return_focus.borrow_mut().take() {
-            if let Some(v) = weak.load() {
-                if let Some(win) = v.window() {
-                    restore_focus_view(&win, Some(&weak));
-                }
-            }
-        }
-        self.close_action.set(PopoverCloseAction::None);
+        close_picker(&self.open, true);
     }
 
     pub fn show(
@@ -1588,21 +1546,18 @@ impl AddToPlaylistPopover {
         songs: Vec<Song>,
         playlists: Vec<PlaylistSummary>,
         anchor: &NSView,
-        preferred_edge: NSRectEdge,
-        restore_focus_to: Option<&NSView>,
+        side: fn(NSRect) -> Placement,
     ) {
         self.close();
-        if songs.is_empty() || anchor.window().is_none() {
+        let (Some(host), Some(anchor_rect)) = (anchor.window(), screen_rect(anchor)) else {
+            return;
+        };
+        if songs.is_empty() {
             return;
         }
 
         let writable_playlists = picker_playlists(&build_picker_items(&playlists, ""));
         let show_filter = picker_shows_filter(writable_playlists.len());
-        *self.return_focus.borrow_mut() = restore_focus_to
-            .or(Some(anchor))
-            .map(Weak::new);
-        self.close_action.set(PopoverCloseAction::None);
-
         let mtm = self.mtm;
         let pop_w = PICKER_WIDTH;
         let inner_w = pop_w - PICKER_PADDING * 2.0;
@@ -1819,76 +1774,22 @@ impl AddToPlaylistPopover {
         container.addSubview(&sep);
         container.addSubview(&new_btn);
 
-        let popover = NSPopover::new(mtm);
-        popover.setBehavior(NSPopoverBehavior::Transient);
-        let vc = NSViewController::new(mtm);
-        vc.setView(&container);
-        popover.setContentViewController(Some(&vc));
-        popover.setContentSize(NSSize::new(pop_w, pop_h));
-
         let send_choose = self.send.clone();
         let songs_choose = songs.clone();
         let td_weak = Weak::from_retained(&td);
         let table_weak = Weak::from_retained(&table);
         let empty_weak = Weak::from_retained(&empty_label);
 
-        let finish_close = {
-            let active_pop_r = self.active_popover.clone();
-            let active_del_r = self.active_delegate.clone();
-            let active_fd_r = self.active_field_delegate.clone();
-            let active_pd_r = self.active_popover_delegate.clone();
-            let rf_r = self.return_focus.clone();
-            let ca_r = self.close_action.clone();
-            Rc::new(move |requested: Option<PopoverCloseAction>| {
-                if let Some(action) = requested {
-                    ca_r.set(action);
-                }
-                let action = ca_r.replace(PopoverCloseAction::None);
-                let is_esc_event = NSApplication::sharedApplication(mtm)
-                    .currentEvent()
-                    .is_some_and(|e| {
-                        e.r#type() == NSEventType::KeyDown && e.keyCode() == KEY_CODE_ESCAPE
-                    });
-                let pop = active_pop_r.borrow_mut().take();
-                let weak_focus = rf_r.borrow_mut().take();
-                if let Some(p) = pop {
-                    p.setDelegate(None);
-                    p.close();
-                }
-                *active_del_r.borrow_mut() = None;
-                *active_fd_r.borrow_mut() = None;
-                *active_pd_r.borrow_mut() = None;
-
-                if action == PopoverCloseAction::RestoreFocus
-                    || (action == PopoverCloseAction::None && is_esc_event)
-                {
-                    if let Some(w) = weak_focus
-                        && let Some(v) = w.load()
-                        && let Some(win) = v.window()
-                    {
-                        restore_focus_view(&win, Some(&w));
-                    }
-                }
-            })
+        let cancel_popover: Rc<dyn Fn()> = {
+            let open = self.open.clone();
+            Rc::new(move || close_picker(&open, true))
         };
-
-        let pop_del: Retained<PickerPopoverDelegate> = unsafe {
-            let fc = finish_close.clone();
-            msg_send![
-                super(PickerPopoverDelegate::alloc(mtm).set_ivars(PickerPopoverDelegateIvars {
-                    on_closed: RefCell::new(Some(Box::new(move || fc(None)))),
-                })),
-                init
-            ]
-        };
-        let pd_proto: &ProtocolObject<dyn NSPopoverDelegate> = ProtocolObject::from_ref(&*pop_del);
-        popover.setDelegate(Some(pd_proto));
 
         let commit_row = {
             let td_w = td_weak.clone();
             let send_c = send_choose.clone();
             let s_c = songs_choose.clone();
-            let fc = finish_close.clone();
+            let close = cancel_popover.clone();
             Rc::new(move |idx: isize| {
                 if let Some(td_ref) = td_w.load() {
                     if let Some(pl) = td_ref.ivars().filtered.borrow().get(idx as usize).cloned() {
@@ -1896,15 +1797,10 @@ impl AddToPlaylistPopover {
                             playlist_id: pl.id,
                             songs: s_c.clone(),
                         });
-                        fc(Some(PopoverCloseAction::RestoreFocus));
+                        close();
                     }
                 }
             })
-        };
-
-        let cancel_popover: Rc<dyn Fn()> = {
-            let fc = finish_close.clone();
-            Rc::new(move || fc(Some(PopoverCloseAction::RestoreFocus)))
         };
 
         {
@@ -1920,17 +1816,9 @@ impl AddToPlaylistPopover {
         {
             let send_new = self.send.clone();
             let s_new = songs;
-            let fc = finish_close.clone();
-            let rf_n = self.return_focus.clone();
+            let close = cancel_popover.clone();
             new_btn.set_on_click(move || {
-                let weak_focus = rf_n.borrow_mut().take();
-                fc(Some(PopoverCloseAction::SuppressRestore));
-                if let Some(w) = weak_focus
-                    && let Some(v) = w.load()
-                    && let Some(win) = v.window()
-                {
-                    restore_focus_view(&win, Some(&w));
-                }
+                close();
                 send_new(Message::OpenNewPlaylistSheet {
                     source: NewPlaylistSource::AddSongs(s_new.clone()),
                 });
@@ -2025,12 +1913,38 @@ impl AddToPlaylistPopover {
             fd
         });
 
-        *self.active_delegate.borrow_mut() = Some(td);
-        *self.active_field_delegate.borrow_mut() = field_delegate;
-        *self.active_popover_delegate.borrow_mut() = Some(pop_del);
-        *self.active_popover.borrow_mut() = Some(popover.clone());
+        let size = NSSize::new(pop_w, pop_h);
+        let placement = side(anchor_rect);
+        let frame = place(placement, size, screen_for(mtm, placement, &host));
+        let popup = Popup::show(mtm, &host, &container, frame, true);
+        {
+            let open = self.open.clone();
+            let leave = Rc::new(move || {
+                // the filter field's own menu takes key status for a moment
+                let in_menu = open
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|picker| menu::is_open_from(picker.popup.window()));
+                if !in_menu {
+                    close_picker(&open, false);
+                }
+                !in_menu
+            });
+            popup.set_on_click_outside({
+                let leave = leave.clone();
+                move || leave()
+            });
+            popup.set_on_resign_key(move || {
+                leave();
+            });
+        }
+        *self.open.borrow_mut() = Some(OpenPicker {
+            popup,
+            return_focus: Weak::new(anchor),
+            _table_delegate: td,
+            _field_delegate: field_delegate,
+        });
 
-        popover.showRelativeToRect_ofView_preferredEdge(anchor.bounds(), anchor, preferred_edge);
         if let Some(win) = container.window() {
             if let Some((search_box, filter_field)) = filter_views {
                 let _ = win.makeFirstResponder(Some(&filter_field));

@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityCustomAction, NSAnimationContext, NSBezierPath, NSClipView,
     NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFocusRingType, NSMenu, NSMenuItem, NSResponder, NSScrollView, NSTableColumn,
+    NSFocusRingType, NSResponder, NSScrollView, NSTableColumn,
     NSTableRowView, NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView,
@@ -23,16 +23,18 @@ use objc2_foundation::{
     NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 
-use crate::app::{App, Message, NewPlaylistSource, PlaybackStatus, PlaylistSummary};
-use crate::model::{EntryId, Song, VideoId};
+use crate::app::{App, Message, PlaybackStatus};
+use crate::model::{EntryId, Song};
 use crate::queue::QueueEntry;
 
 use super::accent::{RoomFill, current_accent_color, is_view_dark};
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
+use super::menu::{self, Entry};
 use super::motion::{
     HOVER_DURATION, highlight_spring, presented_position, reduce_motion, without_implicit_actions,
 };
+use super::song_menu::SongMenus;
 use super::theme::{
     ActionButton, ButtonStyle, EqualizerView, SurfaceView, selection, font_medium,
     font_mono_digits, font_regular, font_semibold, format_accessible_duration, hairline,
@@ -764,7 +766,7 @@ impl QueueTableDelegate {
 type MoveRowCb = RefCell<Option<Box<dyn Fn(usize, isize) -> bool>>>;
 type EntryIdCb = RefCell<Option<Box<dyn Fn(usize) -> Option<EntryId>>>>;
 type DropEntryCb = RefCell<Option<Box<dyn Fn(EntryId, usize)>>>;
-type ContextMenuCb = RefCell<Option<Box<dyn Fn(isize) -> Option<Retained<NSMenu>>>>>;
+type ContextMenuCb = RefCell<Option<Box<dyn Fn() -> Option<Vec<Entry>>>>>;
 
 struct ActiveDrag {
     session: DragSession,
@@ -909,6 +911,10 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if menu::is_context_click(event) {
+                self.open_context_menu(Some(event));
+                return;
+            }
             let mods = event.modifierFlags();
             let multi_mod = mods.intersects(
                 NSEventModifierFlags::Command
@@ -1142,24 +1148,26 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
         }
 
-        #[unsafe(method_id(menuForEvent:))]
-        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
-            let pt = self.convertPoint_fromView(event.locationInWindow(), None);
-            let row = self.rowAtPoint(pt);
-            if row >= 0 && !self.isRowSelected(row) {
-                let set = NSIndexSet::indexSetWithIndex(row as usize);
-                self.selectRowIndexes_byExtendingSelection(&set, false);
-            }
-            self.ivars()
-                .on_context_menu
-                .borrow()
-                .as_ref()
-                .and_then(|cb| cb(row))
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.open_context_menu(Some(event));
+        }
+
+        // Control-Return and the VoiceOver menu command
+        #[unsafe(method(showContextMenuForSelection:))]
+        fn show_context_menu_for_selection(&self, _sender: Option<&NSObject>) {
+            self.open_context_menu(None);
         }
     }
 );
 
 impl QueueTableView {
+    fn open_context_menu(&self, event: Option<&NSEvent>) {
+        menu::open_for_table(self, event, "Song", || {
+            self.ivars().on_context_menu.borrow().as_ref().and_then(|cb| cb())
+        });
+    }
+
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(QueueTableIvars::default());
         let tv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -1418,162 +1426,6 @@ impl QueueTableView {
     }
 }
 
-pub struct QueueMenuTargetIvars {
-    send: Rc<dyn Fn(Message)>,
-    write_enabled: Cell<bool>,
-    can_write: Cell<bool>,
-    writable_playlists: RefCell<Vec<PlaylistSummary>>,
-    target_songs: RefCell<Vec<Song>>,
-    target_entry_ids: RefCell<Vec<EntryId>>,
-    target_video: RefCell<Option<VideoId>>,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = QueueMenuTargetIvars]
-    pub struct QueueMenuTarget;
-
-    impl QueueMenuTarget {
-        #[unsafe(method(playSelected:))]
-        fn play_selected(&self, _sender: Option<&NSObject>) {
-            if let Some(id) = self.ivars().target_entry_ids.borrow().first().copied() {
-                (self.ivars().send)(Message::PlayQueueEntry(id));
-            }
-        }
-
-        #[unsafe(method(removeSelected:))]
-        fn remove_selected(&self, _sender: Option<&NSObject>) {
-            let ids = self.ivars().target_entry_ids.borrow().clone();
-            if !ids.is_empty() {
-                (self.ivars().send)(Message::RemoveFromQueue(ids));
-            }
-        }
-
-        #[unsafe(method(openOnYouTube:))]
-        fn open_on_youtube(&self, _sender: Option<&NSObject>) {
-            if let Some(vid) = self.ivars().target_video.borrow().clone() {
-                (self.ivars().send)(Message::OpenOnYouTube(vid));
-            }
-        }
-
-        #[unsafe(method(addToSpecificPlaylist:))]
-        fn add_to_specific_playlist(&self, sender: Option<&NSMenuItem>) {
-            let Some(item) = sender else {
-                return;
-            };
-            let idx = item.tag() as usize;
-            let songs = self.ivars().target_songs.borrow().clone();
-            if let Some(pl) = self.ivars().writable_playlists.borrow().get(idx).cloned()
-                && !songs.is_empty()
-            {
-                (self.ivars().send)(Message::AddSongsToPlaylist {
-                    playlist_id: pl.id,
-                    songs,
-                });
-            }
-        }
-
-        #[unsafe(method(newPlaylistWithSongs:))]
-        fn new_playlist_with_songs(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::OpenNewPlaylistSheet {
-                    source: NewPlaylistSource::AddSongs(songs),
-                });
-            }
-        }
-    }
-);
-
-fn build_queue_context_menu(mtm: MainThreadMarker, target: &QueueMenuTarget) -> Retained<NSMenu> {
-    let menu = NSMenu::new(mtm);
-    menu.setAutoenablesItems(false);
-
-    let play = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Play now"),
-            Some(sel!(playSelected:)),
-            ns_string!(""),
-        )
-    };
-    unsafe { play.setTarget(Some(target)) };
-    menu.addItem(&play);
-
-    if target.ivars().write_enabled.get() {
-        let add_item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                ns_string!("Add to playlist"),
-                None,
-                ns_string!(""),
-            )
-        };
-        let can_write = target.ivars().can_write.get();
-        add_item.setEnabled(can_write);
-        if can_write {
-            let sub = NSMenu::new(mtm);
-            sub.setAutoenablesItems(false);
-            let playlists = target.ivars().writable_playlists.borrow();
-            for (idx, pl) in playlists.iter().enumerate() {
-                let pitem = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(&pl.title),
-                        Some(sel!(addToSpecificPlaylist:)),
-                        ns_string!(""),
-                    )
-                };
-                pitem.setTag(idx as isize);
-                unsafe { pitem.setTarget(Some(target)) };
-                sub.addItem(&pitem);
-            }
-            if !playlists.is_empty() {
-                sub.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-            let new_item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    ns_string!("New playlist…"),
-                    Some(sel!(newPlaylistWithSongs:)),
-                    ns_string!(""),
-                )
-            };
-            unsafe { new_item.setTarget(Some(target)) };
-            sub.addItem(&new_item);
-            add_item.setSubmenu(Some(&sub));
-        }
-        menu.addItem(&add_item);
-    }
-
-    let remove = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Remove from queue"),
-            Some(sel!(removeSelected:)),
-            ns_string!(""),
-        )
-    };
-    unsafe { remove.setTarget(Some(target)) };
-    menu.addItem(&remove);
-
-    menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-    let yt = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Open on YouTube"),
-            Some(sel!(openOnYouTube:)),
-            ns_string!(""),
-        )
-    };
-    unsafe { yt.setTarget(Some(target)) };
-    menu.addItem(&yt);
-
-    menu
-}
-
 pub struct QueueColumn {
     pub view: Retained<SurfaceView>,
     header_group: Retained<NSView>,
@@ -1584,7 +1436,7 @@ pub struct QueueColumn {
     scroll_view: Retained<NSScrollView>,
     pub queue_table: Retained<QueueTableView>,
     queue_delegate: Retained<QueueTableDelegate>,
-    menu_target: Retained<QueueMenuTarget>,
+    menus: Rc<SongMenus>,
     art_cache: ArtCache,
     last_current_id: Cell<Option<EntryId>>,
     last_rows: RefCell<Vec<QueueRowModel>>,
@@ -1672,20 +1524,12 @@ impl QueueColumn {
         scroll_view.setDocumentView(Some(&queue_table));
         scroll_view.setHidden(true);
 
-        let menu_target: Retained<QueueMenuTarget> = unsafe {
-            msg_send![
-                super(QueueMenuTarget::alloc(mtm).set_ivars(QueueMenuTargetIvars {
-                    send: send.clone(),
-                    write_enabled: Cell::new(true),
-                    can_write: Cell::new(false),
-                    writable_playlists: RefCell::new(Vec::new()),
-                    target_songs: RefCell::new(Vec::new()),
-                    target_entry_ids: RefCell::new(Vec::new()),
-                    target_video: RefCell::new(None),
-                })),
-                init
-            ]
-        };
+        let menus = Rc::new(SongMenus::new(
+            send.clone(),
+            art_cache.clone(),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+        ));
 
         {
             let tv_weak = Weak::from_retained(&queue_table);
@@ -1798,16 +1642,9 @@ impl QueueColumn {
         {
             let tv_weak = Weak::from_retained(&queue_table);
             let qd_weak = Weak::from_retained(&queue_delegate);
-            let mt_weak = Weak::from_retained(&menu_target);
-            *queue_table.ivars().on_context_menu.borrow_mut() = Some(Box::new(move |row| {
-                let (Some(tv), Some(qd), Some(mt)) =
-                    (tv_weak.load(), qd_weak.load(), mt_weak.load())
-                else {
-                    return None;
-                };
-                if row < 0 {
-                    return None;
-                }
+            let menus = menus.clone();
+            *queue_table.ivars().on_context_menu.borrow_mut() = Some(Box::new(move || {
+                let (tv, qd) = (tv_weak.load()?, qd_weak.load()?);
                 let indices = tv.selectedRowIndexes();
                 let rows = qd.ivars().rows.borrow();
                 let mut songs = Vec::new();
@@ -1820,14 +1657,7 @@ impl QueueColumn {
                     }
                     cur = indices.indexGreaterThanIndex(cur);
                 }
-                if ids.is_empty() {
-                    return None;
-                }
-                let first_vid = songs.first().map(|s| s.video_id.clone());
-                *mt.ivars().target_songs.borrow_mut() = songs;
-                *mt.ivars().target_entry_ids.borrow_mut() = ids;
-                *mt.ivars().target_video.borrow_mut() = first_vid;
-                Some(build_queue_context_menu(mtm, &mt))
+                (!ids.is_empty()).then(|| menus.queue_menu(songs, ids))
             }));
         }
 
@@ -1859,7 +1689,7 @@ impl QueueColumn {
             scroll_view,
             queue_table,
             queue_delegate,
-            menu_target,
+            menus,
             art_cache,
             last_current_id: Cell::new(None),
             last_rows: RefCell::new(Vec::new()),
@@ -2006,16 +1836,7 @@ impl QueueColumn {
                 .update_appearance(&self.queue_table);
         }
 
-        {
-            let mt = self.menu_target.ivars();
-            mt.write_enabled.set(app.write_enabled);
-            mt.can_write.set(app.can_write_playlists());
-            *mt.writable_playlists.borrow_mut() = app
-                .writable_playlists()
-                .into_iter()
-                .cloned()
-                .collect();
-        }
+        self.menus.sync(app);
 
         let entries = app.queue.entries();
         let up_count = app

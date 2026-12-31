@@ -5,11 +5,14 @@ pub mod highlight;
 pub mod home;
 pub mod library;
 pub mod main_panel;
+pub mod menu;
 pub mod motion;
 pub mod player_bar;
+pub mod popup;
 pub mod queue_column;
 pub mod room;
 pub mod sheets;
+pub mod song_menu;
 pub mod suggestions;
 pub mod theme;
 pub mod topbar;
@@ -34,7 +37,7 @@ use objc2_app_kit::{
     NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRectEdge, NSRunLoop,
+    NSDictionary, NSNotification, NSNumber, NSPoint, NSRect, NSRunLoop,
     NSRunLoopCommonModes, NSSize, NSString, NSUserDefaults, ns_string,
 };
 use objc2_quartz_core::CADisplayLink;
@@ -55,6 +58,7 @@ use main_panel::{ContinuationHookState, MainPanel};
 use player_bar::PlayerBar;
 use queue_column::{QUEUE_COL_W, QueueColumn};
 use room::RoomPanel;
+use popup::Placement;
 use sheets::{AddToPlaylistPopover, LocalModalState, MainPanelModalHost, RemoveConfirmState};
 use suggestions::SuggestionsOverlay;
 use theme::{SurfaceView, canvas, hairline};
@@ -1106,15 +1110,15 @@ impl Ui {
                     .into_iter()
                     .cloned()
                     .collect();
-                let edge = if anchor
+                let side = if anchor
                     .accessibilityIdentifier()
                     .is_some_and(|s| s.to_string() == "bar.add")
                 {
-                    NSRectEdge::MaxY
+                    Placement::Above
                 } else {
-                    NSRectEdge::MinX
+                    Placement::Below
                 };
-                pop.show(songs, playlists, anchor, edge, Some(anchor));
+                pop.show(songs, playlists, anchor, side);
             })
         };
         main_panel.set_on_add_to_playlist(on_add_to_playlist.clone());
@@ -1702,6 +1706,7 @@ impl Ui {
             let sug_click = sug.clone();
             let app_click = app_ref.clone();
             let field_click = field_w.clone();
+            menu::install_text_field_menu(self.mtm);
             self.suggestions.install_event_monitor(
                 &self.window,
                 self.topbar.search_box_view(),

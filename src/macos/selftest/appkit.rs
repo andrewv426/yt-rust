@@ -7,12 +7,12 @@ use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{MainThreadMarker, Message as _, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSAppearanceCustomization, NSApplication, NSBitmapImageRep, NSButton,
-    NSColorSpace, NSControl, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
+    NSColorSpace, NSControl, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
     NSResponder, NSScreen, NSScrollView, NSSlider, NSTableView, NSText, NSTextField, NSView,
     NSWindow,
 };
 use objc2_foundation::{
-    NSIntersectionRect, NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    NSDefaultRunLoopMode, NSIntersectionRect, NSData, NSDate, NSIndexSet, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
 };
 
 /// Pump the main AppKit run loop for `secs` without blocking UI, WebKit, or timers.
@@ -616,6 +616,89 @@ pub fn hover_view_at_fraction(window: &NSWindow, view: &NSView, fx: f64, fy: f64
         .ok_or_else(|| format!("hitTest returned None at ({:.1}, {:.1})", pt.x, pt.y))?;
     let _: () = unsafe { msg_send![&*target, mouseMoved: &*ev] };
     pump_run_loop(0.08);
+    Ok(())
+}
+
+/// Sends one mouse event through the app's queue, so windows and event monitors treat it like a real one.
+pub fn send_app_mouse_event(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    kind: NSEventType,
+    pt: NSPoint,
+    flags: NSEventModifierFlags,
+) -> Result<(), String> {
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        pt,
+        flags,
+        NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        1,
+        1,
+        1.0,
+    )
+    .ok_or("failed to create mouse NSEvent")?;
+    let app = NSApplication::sharedApplication(mtm);
+    // a window ignores a right click that did not come from the event queue
+    app.postEvent_atStart(&event, true);
+    let queued = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        NSEventMask::from_type(kind),
+        None,
+        unsafe { NSDefaultRunLoopMode },
+        true,
+    );
+    app.sendEvent(&*queued.ok_or("the mouse event never reached the queue")?);
+    pump_run_loop(0.05);
+    Ok(())
+}
+
+pub fn right_click(mtm: MainThreadMarker, window: &NSWindow, pt: NSPoint) -> Result<(), String> {
+    for kind in [NSEventType::RightMouseDown, NSEventType::RightMouseUp] {
+        send_app_mouse_event(mtm, window, kind, pt, NSEventModifierFlags::empty())?;
+    }
+    Ok(())
+}
+
+pub fn table_row_point(table: &NSTableView, row: usize) -> NSPoint {
+    let rect = table.convertRect_toView(table.rectOfRow(row as isize), None);
+    NSPoint::new(rect.origin.x + 120.0, rect.origin.y + rect.size.height * 0.5)
+}
+
+/// Titles of the items in an open menu, from top to bottom. `id` is "menu" or "menu.submenu".
+pub fn menu_titles(mtm: MainThreadMarker, window: &NSWindow, id: &str) -> Vec<String> {
+    let Some(root) = find_visible_view_by_id(mtm, window, id) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    collect_views_matching(
+        &root,
+        &|view| view_identifier(view).is_some_and(|s| s.starts_with("menu.item.")),
+        &mut items,
+    );
+    items.sort_by(|a, b| view_frame_in_window(b).origin.y.total_cmp(&view_frame_in_window(a).origin.y));
+    items
+        .iter()
+        .filter_map(|v| view_identifier(v)?.strip_prefix("menu.item.").map(str::to_string))
+        .collect()
+}
+
+/// Deliver a synthetic `mouseMoved:` event at `pt` straight to `view`.
+pub fn move_mouse_over(window: &NSWindow, view: &NSView, pt: NSPoint) -> Result<(), String> {
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::MouseMoved,
+        pt,
+        NSEventModifierFlags::empty(),
+        NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        0,
+        0,
+        0.0,
+    )
+    .ok_or("failed to create MouseMoved NSEvent")?;
+    let _: () = unsafe { msg_send![view, mouseMoved: &*event] };
+    pump_run_loop(0.05);
     Ok(())
 }
 

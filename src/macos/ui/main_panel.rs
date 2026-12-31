@@ -10,20 +10,19 @@ use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSButton,
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
     NSEventModifierFlags, NSFocusRingType, NSFontWeightRegular,
-    NSImageView, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
+    NSImageView, NSLineBreakMode, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
     NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSView, NSViewBoundsDidChangeNotification, NSWorkspace,
+    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSEdgeInsets, NSIndexSet, NSMutableIndexSet, NSRange, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
-    NSURL, ns_string,
+    ns_string,
 };
 
 use crate::app::{
     AccountGeneration, App, BannerAction, BannerKind, CatalogContent, CatalogErrorKind,
-    CatalogGeneration, ContinuationState, HomeState, Message, NewPlaylistSource, PlaybackStatus,
+    CatalogGeneration, ContinuationState, HomeState, Message, PlaybackStatus,
     PlaylistContentState, PlaylistEntry, PlaylistItemKind, PlaylistLoadError, PlaylistSummary,
     SearchErrorKind, SearchGeneration, SearchState, SidebarSelection, UnavailableReason,
 };
@@ -35,8 +34,11 @@ use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
 use super::highlight::RowHighlight;
 use super::home::HomeView;
+use super::menu::{self, Entry};
 use super::motion::add_content_enter;
+use super::popup::Placement;
 use super::sheets::RemoveConfirmState;
+use super::song_menu::{OpenPlaylist, SongMenus, SongTargets};
 use super::theme::{
     ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, hairline, hover, selection,
     ink2, canvas, ink, font_medium, font_mono_digits, font_regular, font_semibold,
@@ -1460,7 +1462,7 @@ pub struct TrackTableIvars {
     on_activate: RefCell<Option<Box<dyn Fn()>>>,
     on_delete: RefCell<Option<Box<dyn Fn()>>>,
     on_space: RefCell<Option<Box<dyn Fn()>>>,
-    on_context_menu: RefCell<Option<Box<dyn Fn(isize) -> Option<Retained<NSMenu>>>>>,
+    on_context_menu: RefCell<Option<Box<dyn Fn() -> Option<Vec<Entry>>>>>,
     highlight: RowHighlight,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
@@ -1620,24 +1622,35 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
         }
 
-        #[unsafe(method_id(menuForEvent:))]
-        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
-            let pt = self.convertPoint_fromView(event.locationInWindow(), None);
-            let row = self.rowAtPoint(pt);
-            if row >= 0 && !self.isRowSelected(row) {
-                let set = NSIndexSet::indexSetWithIndex(row as usize);
-                self.selectRowIndexes_byExtendingSelection(&set, false);
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if menu::is_context_click(event) {
+                self.open_context_menu(Some(event));
+                return;
             }
-            self.ivars()
-                .on_context_menu
-                .borrow()
-                .as_ref()
-                .and_then(|cb| cb(row))
+            let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.open_context_menu(Some(event));
+        }
+
+        // Control-Return and the VoiceOver menu command
+        #[unsafe(method(showContextMenuForSelection:))]
+        fn show_context_menu_for_selection(&self, _sender: Option<&NSObject>) {
+            self.open_context_menu(None);
         }
     }
 );
 
 impl TrackTableView {
+    fn open_context_menu(&self, event: Option<&NSEvent>) {
+        menu::open_for_table(self, event, "Song", || {
+            self.ivars().on_context_menu.borrow().as_ref().and_then(|cb| cb())
+        });
+    }
+
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TrackTableIvars::default());
         let tv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -1701,143 +1714,6 @@ impl TrackTableView {
         }
     }
 }
-
-pub struct SongMenuTargetIvars {
-    send: Rc<dyn Fn(Message)>,
-    write_enabled: Cell<bool>,
-    can_write: Cell<bool>,
-    writable_playlists: RefCell<Vec<PlaylistSummary>>,
-    target_songs: RefCell<Vec<Song>>,
-    target_first_video: RefCell<Option<VideoId>>,
-    target_playlist: RefCell<Option<(PlaylistId, String, bool)>>,
-    target_remove_items: RefCell<Vec<(PlaylistItemId, String)>>,
-    target_catalog: RefCell<Vec<CatalogRequest>>,
-    on_toast: Rc<dyn Fn(&str)>,
-    on_request_remove: Rc<dyn Fn(RemoveConfirmState)>,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = SongMenuTargetIvars]
-    pub struct SongMenuTarget;
-
-    impl SongMenuTarget {
-        #[unsafe(method(playNow:))]
-        fn play_now(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::PlayNow(songs));
-            }
-        }
-
-        #[unsafe(method(playNext:))]
-        fn play_next(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::PlayNext(songs));
-                (self.ivars().on_toast)("Playing next");
-            }
-        }
-
-        #[unsafe(method(addToQueue:))]
-        fn add_to_queue(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::AddToQueue(songs));
-                (self.ivars().on_toast)("Added to queue");
-            }
-        }
-
-        #[unsafe(method(addToSpecificPlaylist:))]
-        fn add_to_specific_playlist(&self, sender: Option<&NSMenuItem>) {
-            let Some(item) = sender else {
-                return;
-            };
-            let idx = item.tag() as usize;
-            let songs = self.ivars().target_songs.borrow().clone();
-            if let Some(pl) = self.ivars().writable_playlists.borrow().get(idx).cloned() {
-                if !songs.is_empty() {
-                    (self.ivars().send)(Message::AddSongsToPlaylist {
-                        playlist_id: pl.id,
-                        songs,
-                    });
-                }
-            }
-        }
-
-        #[unsafe(method(newPlaylistWithSongs:))]
-        fn new_playlist_with_songs(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::OpenNewPlaylistSheet {
-                    source: NewPlaylistSource::AddSongs(songs),
-                });
-            }
-        }
-
-        #[unsafe(method(removeFromPlaylist:))]
-        fn remove_from_playlist(&self, _sender: Option<&NSObject>) {
-            let Some((pid, ptitle, true)) = self.ivars().target_playlist.borrow().clone() else {
-                return;
-            };
-            let items = self.ivars().target_remove_items.borrow().clone();
-            if items.is_empty() {
-                return;
-            }
-            let first_title = items[0].1.clone();
-            let item_ids: Vec<PlaylistItemId> = items.into_iter().map(|(id, _)| id).collect();
-            (self.ivars().on_request_remove)(RemoveConfirmState {
-                playlist_id: pid,
-                playlist_title: ptitle,
-                item_ids,
-                first_song_title: first_title,
-            });
-        }
-
-        #[unsafe(method(openCatalog:))]
-        fn open_catalog(&self, sender: Option<&NSMenuItem>) {
-            let Some(item) = sender else {
-                return;
-            };
-            let request = self.ivars().target_catalog.borrow().get(item.tag() as usize).cloned();
-            if let Some(request) = request {
-                (self.ivars().send)(Message::OpenCatalog(request));
-            }
-        }
-
-        #[unsafe(method(openOnYouTube:))]
-        fn open_on_youtube(&self, _sender: Option<&NSObject>) {
-            if let Some(vid) = self.ivars().target_first_video.borrow().clone() {
-                (self.ivars().send)(Message::OpenOnYouTube(vid));
-            }
-        }
-
-        #[unsafe(method(playlistAddAllToQueue:))]
-        fn playlist_add_all_to_queue(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::AddToQueue(songs));
-                (self.ivars().on_toast)("Added to queue");
-            }
-        }
-
-        #[unsafe(method(playlistReload:))]
-        fn playlist_reload(&self, _sender: Option<&NSObject>) {
-            (self.ivars().send)(Message::Reload);
-        }
-
-        #[unsafe(method(playlistOpenOnYouTube:))]
-        fn playlist_open_on_youtube(&self, _sender: Option<&NSObject>) {
-            if let Some((pid, _, _)) = self.ivars().target_playlist.borrow().clone() {
-                let url_str = format!("https://www.youtube.com/playlist?list={}", pid.0);
-                if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url_str)) {
-                    NSWorkspace::sharedWorkspace().openURL(&url);
-                }
-            }
-        }
-    }
-);
 
 pub struct MainPanelObserverIvars {
     on_bounds_changed: RefCell<Option<Box<dyn Fn()>>>,
@@ -2141,7 +2017,7 @@ pub struct MainPanel {
     loading_label: Rc<RefCell<String>>,
     spinner_timer: RefCell<Option<Retained<NSTimer>>>,
     // Menu target & observer
-    menu_target: Retained<SongMenuTarget>,
+    menus: Rc<SongMenus>,
     observer: Retained<MainPanelObserver>,
     // Callbacks
     on_focus_search: CbSlot<dyn Fn()>,
@@ -2268,6 +2144,7 @@ impl MainPanel {
 
         let playlist_more_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
         playlist_more_btn.set_symbol("ellipsis", 15.0, "Playlist options");
+        playlist_more_btn.setAccessibilityIdentifier(Some(ns_string!("content.more")));
 
         let match_btns: Vec<Retained<SearchMatchView>> = (0..MAX_SEARCH_MATCHES.min(2))
             .map(|i| {
@@ -2350,24 +2227,12 @@ impl MainPanel {
         table_view.addTableColumn(&col_album);
         table_view.addTableColumn(&col_dur);
 
-        let menu_target: Retained<SongMenuTarget> = unsafe {
-            msg_send![
-                super(SongMenuTarget::alloc(mtm).set_ivars(SongMenuTargetIvars {
-                    send: send.clone(),
-                    write_enabled: Cell::new(true),
-                    can_write: Cell::new(false),
-                    writable_playlists: RefCell::new(Vec::new()),
-                    target_songs: RefCell::new(Vec::new()),
-                    target_first_video: RefCell::new(None),
-                    target_playlist: RefCell::new(None),
-                    target_remove_items: RefCell::new(Vec::new()),
-                    target_catalog: RefCell::new(Vec::new()),
-                    on_toast: on_toast.clone(),
-                    on_request_remove: on_request_remove.clone(),
-                })),
-                init
-            ]
-        };
+        let menus = Rc::new(SongMenus::new(
+            send.clone(),
+            art_cache.clone(),
+            on_toast.clone(),
+            on_request_remove.clone(),
+        ));
 
         let table_delegate: Retained<TrackTableDelegate> = unsafe {
             msg_send![
@@ -2434,17 +2299,17 @@ impl MainPanel {
         {
             let tv_w = Weak::from_retained(&table_view);
             let td_w = Weak::from_retained(&table_delegate);
-            let mt_w = Weak::from_retained(&menu_target);
+            let menus = menus.clone();
             let req_rem = on_request_remove.clone();
             *table_view.ivars().on_delete.borrow_mut() = Some(Box::new(move || {
-                let (Some(tv), Some(td), Some(mt)) = (tv_w.load(), td_w.load(), mt_w.load())
-                else {
+                let (Some(tv), Some(td)) = (tv_w.load(), td_w.load()) else {
                     return;
                 };
-                if !mt.ivars().write_enabled.get() || !mt.ivars().can_write.get() {
+                if !menus.write_enabled.get() || !menus.can_write.get() {
                     return;
                 }
-                let Some((pid, ptitle, true)) = mt.ivars().target_playlist.borrow().clone() else {
+                let Some(playlist) = menus.open_playlist.borrow().clone().filter(|p| p.writable)
+                else {
                     return;
                 };
                 let rows = td.ivars().rows.borrow();
@@ -2467,8 +2332,8 @@ impl MainPanel {
                 }
                 if !item_ids.is_empty() {
                     req_rem(RemoveConfirmState {
-                        playlist_id: pid,
-                        playlist_title: ptitle,
+                        playlist_id: playlist.id,
+                        playlist_title: playlist.title,
                         item_ids,
                         first_song_title: first_title.unwrap_or_default(),
                     });
@@ -2484,16 +2349,10 @@ impl MainPanel {
         {
             let tv_w = Weak::from_retained(&table_view);
             let td_w = Weak::from_retained(&table_delegate);
-            let mt_w = Weak::from_retained(&menu_target);
-            *table_view.ivars().on_context_menu.borrow_mut() = Some(Box::new(move |row| {
-                let (Some(tv), Some(td), Some(mt)) = (tv_w.load(), td_w.load(), mt_w.load())
-                else {
-                    return None;
-                };
-                if row < 0 {
-                    return None;
-                }
-                build_song_menu_for_selection(mtm, &tv, &td, &mt)
+            let menus = menus.clone();
+            *table_view.ivars().on_context_menu.borrow_mut() = Some(Box::new(move || {
+                let (tv, td) = (tv_w.load()?, td_w.load()?);
+                Some(menus.song_menu(selected_targets(&tv, &td)))
             }));
         }
 
@@ -2501,67 +2360,13 @@ impl MainPanel {
         {
             let btn_w = Weak::from_retained(&playlist_more_btn);
             let td_w = Weak::from_retained(&table_delegate);
-            let mt_w = Weak::from_retained(&menu_target);
+            let menus = menus.clone();
             playlist_more_btn.set_on_click(move || {
-                let (Some(btn), Some(td), Some(mt)) =
-                    (btn_w.load(), td_w.load(), mt_w.load())
-                else {
+                let (Some(btn), Some(td)) = (btn_w.load(), td_w.load()) else {
                     return;
                 };
-                let songs: Vec<Song> = td
-                    .ivars()
-                    .rows
-                    .borrow()
-                    .iter()
-                    .filter_map(|m| m.song().cloned())
-                    .collect();
-                *mt.ivars().target_songs.borrow_mut() = songs.clone();
-
-                let menu = NSMenu::new(mtm);
-                menu.setAutoenablesItems(false);
-
-                let add_q = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        ns_string!("Add to queue"),
-                        Some(sel!(playlistAddAllToQueue:)),
-                        ns_string!(""),
-                    )
-                };
-                add_q.setEnabled(!songs.is_empty());
-                unsafe { add_q.setTarget(Some(&*mt)) };
-                menu.addItem(&add_q);
-
-                let reload = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        ns_string!("Reload"),
-                        Some(sel!(playlistReload:)),
-                        ns_string!(""),
-                    )
-                };
-                unsafe { reload.setTarget(Some(&*mt)) };
-                menu.addItem(&reload);
-
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-                let open_yt = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        ns_string!("Open on YouTube"),
-                        Some(sel!(playlistOpenOnYouTube:)),
-                        ns_string!(""),
-                    )
-                };
-                unsafe { open_yt.setTarget(Some(&*mt)) };
-                menu.addItem(&open_yt);
-
-                let b = btn.bounds();
-                menu.popUpMenuPositioningItem_atLocation_inView(
-                    None,
-                    NSPoint::new(0.0, b.size.height + 4.0),
-                    Some(&btn),
-                );
+                let songs = td.ivars().rows.borrow().iter().filter_map(|m| m.song().cloned()).collect();
+                menu::open_from_button(&btn, "Playlist", Placement::Below, menus.playlist_menu(songs));
             });
         }
 
@@ -2630,20 +2435,12 @@ impl MainPanel {
         state_view.addSubview(&state_action_btn);
 
         let home = {
-            let target = menu_target.clone();
+            let menus = menus.clone();
             HomeView::new(
                 mtm,
                 send.clone(),
                 art_cache.clone(),
-                Rc::new(move |song: &Song| {
-                    Some(build_song_menu(
-                        mtm,
-                        &target,
-                        vec![song.clone()],
-                        Some(song.video_id.clone()),
-                        Vec::new(),
-                    ))
-                }),
+                Rc::new(move |song: &Song| menus.song_menu(SongTargets::one(song))),
             )
         };
 
@@ -2722,7 +2519,7 @@ impl MainPanel {
             loading_since: Rc::new(Cell::new(None)),
             loading_label: Rc::new(RefCell::new(String::new())),
             spinner_timer: RefCell::new(None),
-            menu_target,
+            menus,
             observer,
             on_focus_search: Rc::new(RefCell::new(None)),
             on_announce: Rc::new(RefCell::new(None)),
@@ -2907,10 +2704,7 @@ impl MainPanel {
     }
 
     pub fn selected_playlist_items(&self) -> Option<(PlaylistId, String, Vec<(PlaylistItemId, String)>)> {
-        let (pid, ptitle, writable) = self.menu_target.ivars().target_playlist.borrow().clone()?;
-        if !writable {
-            return None;
-        }
+        let playlist = self.menus.open_playlist.borrow().clone().filter(|p| p.writable)?;
         let rows = self.table_delegate.ivars().rows.borrow();
         let items: Vec<(PlaylistItemId, String)> = collect_selected_rows(&self.table_view)
             .into_iter()
@@ -2927,7 +2721,7 @@ impl MainPanel {
         if items.is_empty() {
             None
         } else {
-            Some((pid, ptitle, items))
+            Some((playlist.id, playlist.title, items))
         }
     }
 
@@ -3312,14 +3106,7 @@ impl MainPanel {
         let write_caps = (app.write_enabled, app.can_write_playlists());
         let write_caps_changed = self.last_write_caps.replace(write_caps) != write_caps;
         {
-            let mt = self.menu_target.ivars();
-            mt.write_enabled.set(write_caps.0);
-            mt.can_write.set(write_caps.1);
-            *mt.writable_playlists.borrow_mut() = app
-                .writable_playlists()
-                .into_iter()
-                .cloned()
-                .collect();
+            self.menus.sync(app);
             let td = self.table_delegate.ivars();
             td.write_enabled.set(write_caps.0);
             td.can_write.set(write_caps.1);
@@ -3432,7 +3219,7 @@ impl MainPanel {
                 self.set_playlist_header_widgets(true);
                 self.playlist_more_btn.setHidden(true);
                 self.header_view.setHidden(false);
-                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+                *self.menus.open_playlist.borrow_mut() = None;
 
                 let kind = view.request.kind();
                 let page = match &view.content {
@@ -3550,7 +3337,7 @@ impl MainPanel {
             }
             (None, SidebarSelection::Home) => {
                 self.is_playlist_mode.set(false);
-                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+                *self.menus.open_playlist.borrow_mut() = None;
                 self.set_search_header_widgets(false);
                 self.header_view.setHidden(true);
                 self.show_table.set(false);
@@ -3595,7 +3382,7 @@ impl MainPanel {
             }
             (None, SidebarSelection::Search) => {
                 self.is_playlist_mode.set(false);
-                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+                *self.menus.open_playlist.borrow_mut() = None;
                 let has_matches = !app.search_matches.is_empty();
                 self.set_search_header_widgets(has_matches);
                 self.header_view.setHidden(!has_matches);
@@ -3703,8 +3490,8 @@ impl MainPanel {
                 let summary = app.playlists().iter().find(|p| &p.id == pid);
                 let (title, fallback_sub) = app.window_title_and_subtitle();
                 let writable = summary.is_some_and(|s| s.writable) && app.can_write_playlists();
-                *self.menu_target.ivars().target_playlist.borrow_mut() =
-                    Some((pid.clone(), title.clone(), writable));
+                *self.menus.open_playlist.borrow_mut() =
+                    Some(OpenPlaylist { id: pid.clone(), title: title.clone(), writable });
 
                 self.art_cache.bind_art_sized(
                     &self.playlist_cover,
@@ -4244,229 +4031,22 @@ fn collect_selected_rows(tv: &NSTableView) -> Vec<usize> {
     out
 }
 
-fn build_song_menu_for_selection(
-    mtm: MainThreadMarker,
-    tv: &TrackTableView,
-    td: &TrackTableDelegate,
-    target: &SongMenuTarget,
-) -> Option<Retained<NSMenu>> {
-    let selected = collect_selected_rows(tv);
-    if selected.is_empty() {
-        return None;
-    }
+fn selected_targets(tv: &TrackTableView, td: &TrackTableDelegate) -> SongTargets {
     let rows = td.ivars().rows.borrow();
-    let mut songs = Vec::new();
-    let mut first_vid = None;
-    let mut rem_items = Vec::new();
-    for idx in selected {
-        let Some(m) = rows.get(idx) else {
-            continue;
-        };
-        if let Some(s) = m.song() {
-            songs.push(s.clone());
+    let mut targets = SongTargets::default();
+    for model in collect_selected_rows(tv).into_iter().filter_map(|idx| rows.get(idx)) {
+        targets.songs.extend(model.song().cloned());
+        if targets.first_video.is_none() {
+            targets.first_video = model.video_id().cloned();
         }
-        if first_vid.is_none() {
-            first_vid = m.video_id().cloned();
-        }
-        if let Some(iid) = m.playlist_item_id() {
-            let title = m
+        if let Some(id) = model.playlist_item_id() {
+            let title = model
                 .song()
-                .map(|s| s.title.clone())
-                .unwrap_or_else(|| "Unavailable video".to_string());
-            rem_items.push((iid.clone(), title));
+                .map_or_else(|| "Unavailable video".to_string(), |s| s.title.clone());
+            targets.playlist_items.push((id.clone(), title));
         }
     }
-
-    Some(build_song_menu(mtm, target, songs, first_vid, rem_items))
-}
-
-fn build_song_menu(
-    mtm: MainThreadMarker,
-    target: &SongMenuTarget,
-    songs: Vec<Song>,
-    first_vid: Option<VideoId>,
-    rem_items: Vec<(PlaylistItemId, String)>,
-) -> Retained<NSMenu> {
-    *target.ivars().target_songs.borrow_mut() = songs.clone();
-    *target.ivars().target_first_video.borrow_mut() = first_vid.clone();
-    *target.ivars().target_remove_items.borrow_mut() = rem_items.clone();
-
-    let menu = NSMenu::new(mtm);
-    menu.setAutoenablesItems(false);
-
-    let has_playable = !songs.is_empty();
-
-    let play_now = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Play now"),
-            Some(sel!(playNow:)),
-            ns_string!(""),
-        )
-    };
-    play_now.setEnabled(has_playable);
-    unsafe { play_now.setTarget(Some(target)) };
-    menu.addItem(&play_now);
-
-    let play_next = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Play next"),
-            Some(sel!(playNext:)),
-            ns_string!(""),
-        )
-    };
-    play_next.setEnabled(has_playable);
-    unsafe { play_next.setTarget(Some(target)) };
-    menu.addItem(&play_next);
-
-    let add_q = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Add to queue"),
-            Some(sel!(addToQueue:)),
-            ns_string!(""),
-        )
-    };
-    add_q.setEnabled(has_playable);
-    unsafe { add_q.setTarget(Some(target)) };
-    menu.addItem(&add_q);
-
-    if target.ivars().write_enabled.get() {
-        let add_pl = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                ns_string!("Add to playlist"),
-                None,
-                ns_string!(""),
-            )
-        };
-        let can_add = has_playable && target.ivars().can_write.get();
-        add_pl.setEnabled(can_add);
-        if can_add {
-            let sub = NSMenu::new(mtm);
-            sub.setAutoenablesItems(false);
-            let playlists = target.ivars().writable_playlists.borrow();
-            for (idx, pl) in playlists.iter().enumerate() {
-                let pitem = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(&pl.title),
-                        Some(sel!(addToSpecificPlaylist:)),
-                        ns_string!(""),
-                    )
-                };
-                pitem.setTag(idx as isize);
-                unsafe { pitem.setTarget(Some(target)) };
-                sub.addItem(&pitem);
-            }
-            if !playlists.is_empty() {
-                sub.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-            let new_item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    ns_string!("New playlist…"),
-                    Some(sel!(newPlaylistWithSongs:)),
-                    ns_string!(""),
-                )
-            };
-            unsafe { new_item.setTarget(Some(target)) };
-            sub.addItem(&new_item);
-            add_pl.setSubmenu(Some(&sub));
-        }
-        menu.addItem(&add_pl);
-    }
-
-    menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-    let mut requests = Vec::new();
-    if let [song] = songs.as_slice() {
-        let artist_requests: Vec<CatalogRequest> =
-            (0..song.artists.len()).filter_map(|i| song.artist_request(i)).collect();
-        let direct = (artist_requests.len() == 1).then_some(0);
-        let go_artist = catalog_menu_item(mtm, target, "Go to artist", direct);
-        go_artist.setEnabled(!artist_requests.is_empty());
-        if artist_requests.len() > 1 {
-            let sub = NSMenu::new(mtm);
-            sub.setAutoenablesItems(false);
-            for (i, request) in artist_requests.iter().enumerate() {
-                sub.addItem(&catalog_menu_item(mtm, target, request.title(), Some(i)));
-            }
-            go_artist.setSubmenu(Some(&sub));
-        }
-        requests.extend(artist_requests);
-        menu.addItem(&go_artist);
-
-        let album_request = song.album_request();
-        let go_album = catalog_menu_item(
-            mtm,
-            target,
-            "Go to album",
-            album_request.as_ref().map(|_| requests.len()),
-        );
-        go_album.setEnabled(album_request.is_some());
-        requests.extend(album_request);
-        menu.addItem(&go_album);
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-    }
-    *target.ivars().target_catalog.borrow_mut() = requests;
-
-    if target.ivars().write_enabled.get()
-        && target
-            .ivars()
-            .target_playlist
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, _, w)| *w)
-    {
-        let rem = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                ns_string!("Remove from playlist"),
-                Some(sel!(removeFromPlaylist:)),
-                ns_string!(""),
-            )
-        };
-        rem.setEnabled(!rem_items.is_empty());
-        unsafe { rem.setTarget(Some(target)) };
-        menu.addItem(&rem);
-    }
-
-    let yt = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Open on YouTube"),
-            Some(sel!(openOnYouTube:)),
-            ns_string!(""),
-        )
-    };
-    yt.setEnabled(first_vid.is_some());
-    unsafe { yt.setTarget(Some(target)) };
-    menu.addItem(&yt);
-
-    menu
-}
-
-fn catalog_menu_item(
-    mtm: MainThreadMarker,
-    target: &SongMenuTarget,
-    title: &str,
-    tag: Option<usize>,
-) -> Retained<NSMenuItem> {
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            tag.map(|_| sel!(openCatalog:)),
-            ns_string!(""),
-        )
-    };
-    if let Some(tag) = tag {
-        item.setTag(tag as isize);
-    }
-    unsafe { item.setTarget(Some(target)) };
-    item
+    targets
 }
 
 fn track_flex_column_widths(avail_w: f64, hide_album: bool) -> (f64, f64, f64) {
