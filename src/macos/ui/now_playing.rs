@@ -1121,7 +1121,7 @@ impl NowPlayingPanel {
         for r in 0..count {
             if let Some(view) = self.queue_table.viewAtColumn_row_makeIfNecessary(0, r, false) {
                 if let Ok(cell) = view.downcast::<QueueCellView>() {
-                    cell.ivars().eq.stop_timer();
+                    cell.ivars().eq.set_playing(false);
                 }
             }
         }
@@ -1451,12 +1451,13 @@ impl NowPlayingPanel {
             app.player.status,
             PlaybackStatus::Playing | PlaybackStatus::Buffering
         );
-        let models: Vec<QueueRowModel> = entries
-            .iter()
-            .map(|e| QueueRowModel {
+        let models: Vec<QueueRowModel> = app
+            .queue
+            .entries_with_played()
+            .map(|(e, is_played)| QueueRowModel {
                 entry: e.clone(),
                 is_current: cur_id == Some(e.id),
-                is_played: app.queue.is_played(e.id),
+                is_played,
                 is_playing: cur_id == Some(e.id) && is_playing,
             })
             .collect();

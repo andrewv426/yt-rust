@@ -443,7 +443,7 @@ impl HomeView {
             section.title.removeFromSuperview();
             section.toggle.removeFromSuperview();
             for item in section.items {
-                item.ivars().eq.stop_timer();
+                item.ivars().eq.set_playing(false);
                 item.removeFromSuperview();
             }
         }
