@@ -1,6 +1,6 @@
 # yt-rust for macOS
 
-Build one Rust application with an AppKit window, a native playlist sidebar, a searchable track list, and a native audio engine that streams YouTube's audio-only formats. The Now Playing panel shows album artwork and the stream's codec and bitrate beside the queue. Playback continues with the panel closed, the window minimized or the app hidden. Google sign-in connects the user's YouTube library. The app needs a registered Google desktop OAuth client and the YouTube Data API enabled in its project.
+Build one Rust application with an AppKit window, a native playlist sidebar, a searchable track list, and a native audio engine that streams YouTube's audio-only formats. A strip along the bottom holds the current song and the transport. The queue opens as a column on the right, and the listening room shows the large cover with the stream's codec and bitrate. Playback continues while the window is minimized or the app is hidden. [UI-DESIGN.md](UI-DESIGN.md) describes the interface. Google sign-in connects the user's YouTube library. The app needs a registered Google desktop OAuth client and the YouTube Data API enabled in its project.
 
 ## What the client can play
 
@@ -32,7 +32,8 @@ Two separate Google sign-ins exist. The OAuth grant reads and edits playlists th
 | Module | Owns | Interface |
 |---|---|---|
 | `app.rs` | Main-thread application state, active query and page, library selection, and queue. Serializes input from views, workers, and player callbacks. | `App::update(&mut self, message: Message) -> Vec<Effect>` |
-| `queue.rs` | Queue order, selected entry, shuffle history, and repeat mode. One instance lives in `App`. | `Queue::advance(&mut self, cause: AdvanceCause) -> Option<EntryId>` |
+| `queue.rs` | Queue order, selected entry, shuffle history, and repeat mode. One instance lives in `App`. | `Queue::advance(&mut self, cause: AdvanceCause) -> Option<EntryId>` and `Queue::move_entry(id, to_index)` |
+| `suggest.rs` | Matching typed text against songs and playlists already in memory, ignoring case and accents. It sends no requests. | `suggest(query, playlists, loaded_playlists) -> Suggestions` |
 | `auth.rs` | Pending browser sign-in, saved refresh credential, access-token expiry, and one refresh operation shared by concurrent callers. | `Session::access_token(&self) -> Result<AccessToken, AuthError>` (async) |
 | `song_search.rs` | Signed-out YouTube Music requests, the Songs filter, response parsing, and search continuation tokens. | Async `search_songs(query: &str) -> Result<Page<Song>, SearchError>`, `more_songs(token: &str) -> Result<Page<Song>, SearchError>` and `explore() -> Result<HomeFeed, SearchError>` |
 | `catalog.rs` | Artist and album pages from the public catalog: top matches from unfiltered signed-out search, artist song lists, album tracks in order, and name lookups for songs without browse IDs. | Async `search_matches(client, query)` and `load_page(client, &CatalogRequest) -> CatalogPage` |
@@ -40,7 +41,22 @@ Two separate Google sign-ins exist. The OAuth grant reads and edits playlists th
 | `my_mix.rs` | The signed-in listener's My Mix for Home's Quick picks. YouTube Music's web client rejects the app's OAuth token, so this uses the TV client's `next` endpoint, which accepts it. | Async `MixClient::my_mix(access_token: &str) -> Result<Vec<ShelfSong>, SearchError>` |
 | `youtube.rs` | One reusable YouTube Data API client, playlist requests, pagination, and conversion of responses into domain types. | Async `my_playlists`, `playlist_entries`, `create_playlist`, `add_video`, `remove_entry` |
 | `audio/` | Stream resolution (reusing the Google OAuth session on `TVHTML5` for Premium audio, with anonymous fallbacks), the JavaScriptCore challenge solver, range-buffered HTTP reads, WebM/Opus and MP4/AAC decoding, and the rodio output engine. Owns media time and observed transport state. | `AudioPlayer::send(PlayerCommand)` and a `PlayerEvent` callback tagged with the load generation |
-| `macos/` | Window, menus, and row views. | Render from `App`, execute effects, and forward player events as messages. |
+| `macos/` | Window, menus, and views. | Render from `App`, execute effects, and forward player events as messages. |
+
+The views are in `macos/ui/`:
+
+| File | Contents |
+|---|---|
+| `ui.rs` (one level up) | The window, the menus, the widths of the three columns, and `Ui::render` |
+| `library.rs`, `topbar.rs`, `suggestions.rs` | Sidebar, toolbar, and the list under the search field |
+| `main_panel.rs`, `home.rs` | Song lists, page headers, banner, loading and error states, and Home |
+| `player_bar.rs`, `queue_column.rs`, `room.rs` | Player strip with the playhead, queue, and listening room |
+| `sheets.rs` | Dialogs and the playlist picker |
+| `popup.rs`, `menu.rs`, `song_menu.rs` | The small window behind menus and the picker, the menus with their pointer and keyboard handling, and what the song, queue and playlist menus contain |
+| `theme.rs`, `accent.rs`, `art.rs` | Colour and type tokens, the colour sampled from a cover, and artwork loading |
+| `motion.rs`, `highlight.rs`, `flight.rs` | Springs and curves, the gliding row highlight, and the cover's movement between strip and room |
+
+`Ui::render` lays out every view and resets its frame, so an animated view frame would jump. Animate separate `CALayer`s, and start from the presentation layer. The widths of the sidebar and the queue are the exception. A display link steps them through a spring and passes each value to the layout.
 
 Give `VideoId`, `PlaylistId`, `PlaylistItemId`, and local queue `EntryId` distinct Rust types. Two entries can reference the same video. Removing a playlist row uses its server-issued playlist-item ID, while skipping a queued occurrence uses its local entry ID. Preserve playlist order and represent unavailable rows explicitly. Each collection read returns `Page<T> { items, next_page_token }`.
 
@@ -62,7 +78,7 @@ AppKit retains the title, artist labels, and artwork view for up to 96 recently 
 
 Load the sidebar with `playlists.list(mine=true)` and the selected playlist with `playlistItems.list`. Support creating a private playlist and adding or removing a selected occurrence. Serialize edits per playlist. If a write times out after submission, reload the affected collection before offering a retry to avoid duplicate inserts. [Playlist entries](https://developers.google.com/youtube/v3/docs/playlistItems/list)
 
-**Play a selection.** Double-clicking a row selects its queue entry and opens the Now Playing panel. The engine thread resolves a stream, opens a `BufferedHttpStream` that fetches 256 KB ranges with three workers (prioritizing the block the decoder is waiting on), and starts a decoder thread. The decoder demuxes with symphonia (MKV for WebM, ISO-MP4 for M4A), decodes Opus with `rusty-opus` and AAC with symphonia, and fills a 4-second PCM buffer. The rodio source never blocks the output callback. An empty buffer plays silence and reports Buffering. Loud masters are attenuated toward YouTube's `loudnessDb` target, and quiet ones are never boosted. Seeks clear the buffer and reposition the demuxer. Tag each load with a generation and accept its end event only once. Repeat-one applies on natural end, while explicit Next advances. Previous follows actual play history in shuffle mode. If no client can play a song, or the stream or output device fails, keep the row selected and offer Skip or Open on YouTube.
+**Play a selection.** Double-clicking a row selects its queue entry and shows it in the player strip. The engine thread resolves a stream, opens a `BufferedHttpStream` that fetches 256 KB ranges with three workers (prioritizing the block the decoder is waiting on), and starts a decoder thread. The decoder demuxes with symphonia (MKV for WebM, ISO-MP4 for M4A), decodes Opus with `rusty-opus` and AAC with symphonia, and fills a 4-second PCM buffer. The rodio source never blocks the output callback. An empty buffer plays silence and reports Buffering. Loud masters are attenuated toward YouTube's `loudnessDb` target, and quiet ones are never boosted. Seeks clear the buffer and reposition the demuxer. Tag each load with a generation and accept its end event only once. Repeat-one applies on natural end, while explicit Next advances. Previous follows actual play history in shuffle mode. If no client can play a song, or the stream or output device fails, keep the row selected and offer Skip or Open on YouTube.
 
 **Publish to macOS Now Playing.** `macos/now_playing_center.rs` sets `MPNowPlayingInfoCenter` for the current entry (title, artists, album, duration, elapsed time, playback rate, and artwork once the thumbnail is cached) and registers `MPRemoteCommandCenter` handlers. Media keys, Control Center and MediaRemote apps such as Notched can then see the track and drive play, pause, next, previous, seek and stop. The center republishes on track, state, artwork or seek changes, not on every progress tick. System consumers only see the app from the bundled `.app`, whose bundle ID (`app.ytrust.YtRust`) identifies it; a bare `cargo run` has no identity. This path is implemented but not yet verified against a live packaged app.
 

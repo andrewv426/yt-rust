@@ -17,9 +17,8 @@ use objc2_app_kit::{
     NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
     NSAccessibilityNotificationUserInfoKey, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn,
-    NSAlertStyle, NSAppearance, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSModalResponseOK,
-    NSOpenPanel, NSWorkspace,
+    NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSModalResponseOK, NSOpenPanel, NSWorkspace,
 };
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSDictionary, NSNotification, NSNumber,
@@ -359,7 +358,7 @@ impl RuntimeController {
                     .remove_playlist_items(account_gen, mutation_id, playlist_id, item_ids);
             }
             // the column is layout only; audio keeps playing while it is hidden
-            Effect::SetPlayerColumnVisible(_) => {}
+            Effect::SetQueueOpen(_) => {}
             Effect::LoadVideo {
                 load_gen,
                 entry_id: _,
@@ -564,7 +563,7 @@ impl RuntimeController {
     }
 }
 
-fn player_event_message(event: PlayerEvent) -> Message {
+pub(crate) fn player_event_message(event: PlayerEvent) -> Message {
     match event {
         PlayerEvent::StreamResolved { generation, quality } => Message::PlayerStreamResolved {
             load_gen: LoadGeneration(generation.0),
@@ -628,12 +627,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mtm = MainThreadMarker::new().ok_or("AppKit requires the main thread")?;
     let ns_app = NSApplication::sharedApplication(mtm);
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        ns_app.setAppearance(Some(&dark));
-    }
 
     #[cfg(debug_assertions)]
     let selftest_active = std::env::var_os("YTRUST_SELFTEST").is_some_and(|v| !v.is_empty());
+    #[cfg(debug_assertions)]
+    if selftest_active {
+        let name = match std::env::var("YTRUST_SELFTEST_APPEARANCE").as_deref() {
+            Ok("light") => Some(unsafe { objc2_app_kit::NSAppearanceNameAqua }),
+            Ok("dark") => Some(unsafe { objc2_app_kit::NSAppearanceNameDarkAqua }),
+            _ => None,
+        };
+        if let Some(name) = name
+            && let Some(look) = objc2_app_kit::NSAppearance::appearanceNamed(name)
+        {
+            ns_app.setAppearance(Some(&look));
+        }
+    }
 
     let write_enabled = !is_readonly_env();
 
@@ -697,7 +706,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(debug_assertions)]
     if selftest_active {
-        crate::macos::selftest::start(mtm, controller.ui.window());
+        let ctrl_d = Rc::downgrade(&controller);
+        let ctrl_g = Rc::downgrade(&controller);
+        crate::macos::selftest::start(
+            mtm,
+            controller.ui.window(),
+            Rc::new(move |msg| {
+                if let Some(c) = ctrl_d.upgrade() {
+                    c.dispatch(msg);
+                }
+            }),
+            Rc::new(move || {
+                ctrl_g
+                    .upgrade()
+                    .map(|c| c.app.borrow().player.load_gen)
+                    .unwrap_or(LoadGeneration(0))
+            }),
+        );
     } else {
         controller.start_control_socket();
         controller.start_initial_auth_restore();

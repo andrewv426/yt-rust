@@ -7,39 +7,44 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath,
+    NSAccessibility, NSBezierPath, NSButton,
     NSColor, NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSFontWeightSemibold, NSImageView, NSLineBreakMode, NSMenu,
-    NSMenuItem, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
+    NSEventModifierFlags, NSFocusRingType, NSFontWeightRegular,
+    NSImageView, NSLineBreakMode, NSProgressIndicator, NSResponder, NSScrollView, NSTableColumn, NSTableRowView,
     NSTableView, NSTableViewAnimationOptions, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSView, NSViewBoundsDidChangeNotification, NSWorkspace,
+    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSIndexSet, NSMutableIndexSet, NSRange, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
-    NSURL, ns_string,
+    NSEdgeInsets, NSIndexSet, NSMutableIndexSet, NSRange, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    ns_string,
 };
 
 use crate::app::{
     AccountGeneration, App, BannerAction, BannerKind, CatalogContent, CatalogErrorKind,
-    CatalogGeneration, ContinuationState, HomeState, Message, NewPlaylistSource, PlaybackStatus,
+    CatalogGeneration, ContinuationState, HomeState, Message, PlaybackStatus,
     PlaylistContentState, PlaylistEntry, PlaylistItemKind, PlaylistLoadError, PlaylistSummary,
     SearchErrorKind, SearchGeneration, SearchState, SidebarSelection, UnavailableReason,
 };
 use crate::catalog::MAX_SEARCH_MATCHES;
 use crate::model::{CatalogKind, CatalogRequest, PlaylistId, PlaylistItemId, Song, VideoId};
 
+
+use super::accent::current_accent_color;
 use super::art::{ArtCache, ArtFallbackKind, ArtView};
+use super::highlight::RowHighlight;
 use super::home::HomeView;
+use super::menu::{self, Entry};
+use super::motion::add_content_enter;
+use super::popup::Placement;
 use super::sheets::RemoveConfirmState;
+use super::song_menu::{OpenPlaylist, SongMenus, SongTargets};
 use super::theme::{
-    ActionButton, ButtonStyle, EqualizerView, SurfaceView, color_accent, color_divider,
-    color_elevated, color_highlight, color_inline_error_bg, color_inline_error_border, color_on_pill, color_pill,
-    color_row_hover, color_row_selected, color_subdued, color_surface, color_text,
-    font_medium, font_mono_digits, font_regular, font_semibold, format_accessible_duration,
-    format_duration, increase_contrast, inset_rect, install_tracking_area, make_label,
-    make_spinner, make_wrapping_label, reduce_motion, symbol_image_semibold, symbol_with_color,
-    table_hovered_row,
+    ActionButton, FocusRing, ButtonStyle, EqualizerView, SurfaceView, hairline, hover, selection,
+    ink2, canvas, ink, font_medium, font_mono_digits, font_regular, font_semibold,
+    format_accessible_duration, format_duration, increase_contrast, inset_rect,
+    install_tracking_area, is_pointer_in_view, make_label, make_spinner, make_wrapping_label,
+    reduce_motion, set_tinted_symbol, table_shows_focus_ring,
 };
 
 mod rows;
@@ -78,15 +83,456 @@ impl TrackRowModel {
     }
 }
 
-pub struct TrackRowViewIvars {
+const TRACK_ROW_H: f64 = 40.0;
+const TRACK_COL_INDEX_W: f64 = 46.0;
+const TRACK_COL_DUR_W: f64 = 92.0;
+const TRACK_ROW_PAD_X: f64 = 10.0;
+// labels draw their text 2 pt in and 1 pt higher than a drawn link
+const LINK_X: f64 = 2.0;
+const LINK_Y: f64 = -1.0;
+const TRACK_GAP: f64 = 12.0;
+const TRACK_ART_SZ: f64 = 28.0;
+const MAIN_PAD_X: f64 = 24.0;
+const HEADER_TOP_PAD: f64 = 8.0;
+const HEADER_BOTTOM_GAP: f64 = 24.0;
+const SEARCH_MATCH_BOTTOM_GAP: f64 = 20.0;
+const COL_HEADER_H: f64 = 32.0;
+const COL_HEADER_BOTTOM_GAP: f64 = 4.0;
+
+pub struct LinkButtonIvars {
     hovered: Cell<bool>,
+    ring: FocusRing,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    on_click: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = LinkButtonIvars]
+    pub struct LinkButton;
+
+    impl LinkButton {
+        #[unsafe(method(handleClick:))]
+        fn handle_click(&self, _sender: Option<&NSObject>) {
+            if self.isEnabled()
+                && let Some(cb) = self.ivars().on_click.borrow().as_ref()
+            {
+                cb();
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if event
+                .charactersIgnoringModifiers()
+                .is_some_and(|c| c.to_string() == " ")
+            {
+                let mtm = MainThreadMarker::from(self);
+                let handled = objc2_app_kit::NSApplication::sharedApplication(mtm)
+                    .mainMenu()
+                    .is_some_and(|menu| menu.performKeyEquivalent(event));
+                if handled {
+                    return;
+                }
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            let now_hovered = is_pointer_in_view(self);
+            if self.ivars().hovered.replace(now_hovered) != now_hovered {
+                NSView::setNeedsDisplay(self, true);
+            }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let ns_text = self.title();
+            if ns_text.length() == 0 {
+                return;
+            }
+            let bounds = self.bounds();
+            let hovered = self.ivars().hovered.get() && self.isEnabled();
+            let fg = if hovered { ink() } else { ink2() };
+            let font = font_regular(13.0);
+            let attrs = link_text_attrs(&font, &fg);
+            let measured: NSSize = unsafe { msg_send![&*ns_text, sizeWithAttributes: &*attrs] };
+            let draw_w = measured.width.ceil().min(bounds.size.width);
+            let y = ((bounds.size.height - measured.height) * 0.5).round().max(0.0);
+            let rect = NSRect::new(
+                NSPoint::new(0.0, y),
+                NSSize::new(bounds.size.width, measured.height.ceil()),
+            );
+            let _: () = unsafe { msg_send![&*ns_text, drawInRect: rect, withAttributes: &*attrs] };
+            if hovered && draw_w > 0.0 {
+                let baseline = y + font.ascender();
+                fg.setFill();
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(0.0, (baseline + 3.0).round()),
+                    NSSize::new(draw_w, 1.0),
+                ));
+            }
+        }
+    }
+);
+
+impl LinkButton {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(LinkButtonIvars {
+            hovered: Cell::new(false),
+            ring: FocusRing::new(1.0, 3.0),
+            tracking_area: RefCell::new(None),
+            on_click: RefCell::new(None),
+        });
+        let btn: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(40.0, 18.0))]
+        };
+        btn.setBordered(false);
+        btn.setTitle(ns_string!(""));
+        btn.setFocusRingType(NSFocusRingType::None);
+        unsafe {
+            btn.setTarget(Some(&btn));
+            btn.setAction(Some(sel!(handleClick:)));
+        }
+        btn
+    }
+
+    fn set_label_text(&self, text: &str) {
+        let title = NSString::from_str(text);
+        self.setTitle(&title);
+        self.setAccessibilityLabel(Some(&title));
+        NSView::setNeedsDisplay(self, true);
+    }
+
+    fn fitting_width(&self) -> f64 {
+        let text = self.title();
+        let attrs = link_text_attrs(&font_regular(13.0), &ink());
+        let measured: NSSize = unsafe { msg_send![&*text, sizeWithAttributes: &*attrs] };
+        measured.width.ceil()
+    }
+
+    fn set_on_click(&self, cb: impl Fn() + 'static) {
+        *self.ivars().on_click.borrow_mut() = Some(Box::new(cb));
+    }
+}
+
+fn link_text_attrs(
+    font: &objc2_app_kit::NSFont,
+    color: &NSColor,
+) -> Retained<objc2_foundation::NSDictionary<objc2_foundation::NSAttributedStringKey, objc2::runtime::AnyObject>> {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
+        NSParagraphStyleAttributeName,
+    };
+    use objc2_foundation::NSDictionary;
+    let para = NSMutableParagraphStyle::new();
+    para.setAlignment(NSTextAlignment::Left);
+    para.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    unsafe {
+        let keys: [&objc2_foundation::NSAttributedStringKey; 3] = [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ];
+        let font_obj: &AnyObject = &*(font as *const objc2_app_kit::NSFont as *const AnyObject);
+        let color_obj: &AnyObject = &*(color as *const NSColor as *const AnyObject);
+        let para_obj: &AnyObject = &*(&*para as *const NSMutableParagraphStyle as *const AnyObject);
+        NSDictionary::from_slices(&keys, &[font_obj, color_obj, para_obj])
+    }
+}
+
+pub struct SearchMatchViewIvars {
+    hovered: Cell<bool>,
+    ring: FocusRing,
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    art: Retained<ArtView>,
+    title_label: Retained<NSTextField>,
+    subtitle_label: Retained<NSTextField>,
+    on_click: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SearchMatchViewIvars]
+    pub struct SearchMatchView;
+
+    impl SearchMatchView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(handleClick:))]
+        fn handle_click(&self, _sender: Option<&NSObject>) {
+            if self.isEnabled()
+                && let Some(cb) = self.ivars().on_click.borrow().as_ref()
+            {
+                cb();
+            }
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            install_tracking_area(
+                self,
+                &self.ivars().tracking_area,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow,
+            );
+            let now_hovered = is_pointer_in_view(self);
+            if self.ivars().hovered.replace(now_hovered) != now_hovered {
+                NSView::setNeedsDisplay(self, true);
+            }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(true);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hovered.set(false);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.ivars().ring.set_focused(self, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().ring.sync(self);
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            if self.ivars().hovered.get() && self.isEnabled() {
+                hover().setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), 6.0, 6.0)
+                    .fill();
+            }
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            let w = self.bounds().size.width;
+            self.ivars()
+                .art
+                .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(48.0, 48.0)));
+            let tw = (w - 60.0 - 8.0).max(20.0);
+            self.ivars()
+                .title_label
+                .setFrame(NSRect::new(NSPoint::new(60.0, 7.0), NSSize::new(tw, 17.0)));
+            self.ivars()
+                .subtitle_label
+                .setFrame(NSRect::new(NSPoint::new(60.0, 25.0), NSSize::new(tw, 16.0)));
+        }
+    }
+);
+
+impl SearchMatchView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let art = ArtView::new(mtm, 3.0);
+        let title_label = make_label(mtm, "", &font_medium(13.0), &ink());
+        let subtitle_label = make_label(mtm, "", &font_regular(12.0), &ink2());
+        title_label.setAccessibilityElement(false);
+        subtitle_label.setAccessibilityElement(false);
+        let this = Self::alloc(mtm).set_ivars(SearchMatchViewIvars {
+            hovered: Cell::new(false),
+            ring: FocusRing::new(2.0, 6.0),
+            tracking_area: RefCell::new(None),
+            art: art.clone(),
+            title_label: title_label.clone(),
+            subtitle_label: subtitle_label.clone(),
+            on_click: RefCell::new(None),
+        });
+        let btn: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(160.0, 48.0))]
+        };
+        btn.setBordered(false);
+        btn.setTitle(ns_string!(""));
+        btn.setFocusRingType(NSFocusRingType::None);
+        btn.addSubview(&art);
+        btn.addSubview(&title_label);
+        btn.addSubview(&subtitle_label);
+        unsafe {
+            btn.setTarget(Some(&btn));
+            btn.setAction(Some(sel!(handleClick:)));
+        }
+        btn
+    }
+
+    fn bind(&self, target: &crate::model::CatalogTarget, art_cache: &ArtCache) {
+        let iv = self.ivars();
+        let is_artist = target.kind == CatalogKind::Artist;
+        iv.art.set_corner_radius(if is_artist { 24.0 } else { 3.0 });
+        let fallback = if is_artist {
+            ArtFallbackKind::Song
+        } else {
+            ArtFallbackKind::Playlist
+        };
+        art_cache.bind_art_sized(&iv.art, target.thumbnail_url.as_deref(), 120, fallback);
+        iv.title_label.setStringValue(&NSString::from_str(&target.title));
+        iv.title_label.setTextColor(Some(&ink()));
+        iv.subtitle_label
+            .setStringValue(&NSString::from_str(target.kind.label()));
+        iv.subtitle_label.setTextColor(Some(&ink2()));
+        self.setTitle(&NSString::from_str(&target.title));
+        let ax = format!(
+            "Go to {} {}",
+            target.kind.label().to_lowercase(),
+            target.title
+        );
+        self.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
+        self.setToolTip(target.subtitle.as_deref().map(NSString::from_str).as_deref());
+    }
+
+    fn fitting_width(&self) -> f64 {
+        let title_w = self.ivars().title_label.sizeThatFits(NSSize::new(260.0, 20.0)).width.ceil();
+        let sub_w = self.ivars().subtitle_label.sizeThatFits(NSSize::new(260.0, 20.0)).width.ceil();
+        60.0 + title_w.max(sub_w).clamp(48.0, 240.0) + 8.0
+    }
+
+    fn set_on_click(&self, cb: impl Fn() + 'static) {
+        *self.ivars().on_click.borrow_mut() = Some(Box::new(cb));
+    }
+}
+
+pub struct ScrollHeaderViewIvars {
+    scroll_target: RefCell<Option<Weak<NSScrollView>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ScrollHeaderViewIvars]
+    pub struct ScrollHeaderView;
+
+    impl ScrollHeaderView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            canvas().setFill();
+            NSBezierPath::bezierPathWithRect(self.bounds()).fill();
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            if let Some(sv) = self.ivars().scroll_target.borrow().as_ref().and_then(|w| w.load())
+                && !sv.isHidden()
+            {
+                sv.scrollWheel(event);
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), scrollWheel: event] };
+        }
+    }
+);
+
+impl ScrollHeaderView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ScrollHeaderViewIvars {
+            scroll_target: RefCell::new(None),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        view.setWantsLayer(true);
+        view
+    }
+
+    fn set_scroll_target(&self, sv: &NSScrollView) {
+        *self.ivars().scroll_target.borrow_mut() = Some(Weak::new(sv));
+    }
+}
+
+pub struct TrackRowViewIvars {
     removing: Cell<bool>,
 }
 
 impl Default for TrackRowViewIvars {
     fn default() -> Self {
         Self {
-            hovered: Cell::new(false),
             removing: Cell::new(false),
         }
     }
@@ -102,28 +548,39 @@ define_class!(
         #[unsafe(method(setSelected:))]
         fn set_selected(&self, selected: bool) {
             let _: () = unsafe { msg_send![super(self), setSelected: selected] };
-            self.sync_row_visuals();
+            let hovered = self.is_hovered_in_table();
+            self.sync_row_visuals(hovered);
             self.setNeedsDisplay(true);
         }
 
         #[unsafe(method(drawSelectionInRect:))]
         fn draw_selection_in_rect(&self, _dirty_rect: NSRect) {
-            let bounds = inset_rect(self.bounds(), 4.0, 1.0);
-            color_row_selected().setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 4.0, 4.0).fill();
+            let bounds = self.bounds();
+            let table = unsafe { self.superview() }.and_then(|sv| sv.downcast::<TrackTableView>().ok());
+            let row = table.as_ref().map(|tv| tv.rowForView(self)).unwrap_or(-1);
+            let skip_fill = table
+                .as_ref()
+                .is_some_and(|tv| row >= 0 && tv.ivars().highlight.owns_selection(row));
+            if !skip_fill {
+                selection().setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 6.0, 6.0).fill();
+            }
+            if let Some(tv) = table.as_ref()
+                && table_shows_focus_ring(tv)
+            {
+                ink().setStroke();
+                let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    inset_rect(bounds, 1.0, 1.0),
+                    5.0,
+                    5.0,
+                );
+                ring.setLineWidth(2.0);
+                ring.stroke();
+            }
         }
 
         #[unsafe(method(drawBackgroundInRect:))]
-        fn draw_background_in_rect(&self, _dirty_rect: NSRect) {
-            if self.isSelected() || self.ivars().removing.get() {
-                return;
-            }
-            if self.ivars().hovered.get() {
-                let bounds = inset_rect(self.bounds(), 4.0, 1.0);
-                color_row_hover().setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 4.0, 4.0).fill();
-            }
-        }
+        fn draw_background_in_rect(&self, _dirty_rect: NSRect) {}
     }
 );
 
@@ -135,28 +592,30 @@ impl TrackRowView {
         rv
     }
 
-    fn bind(&self, model: &TrackRowModel) {
+    fn is_hovered_in_table(&self) -> bool {
+        let Some(tv) = unsafe { self.superview() }.and_then(|sv| sv.downcast::<TrackTableView>().ok())
+        else {
+            return false;
+        };
+        let row = tv.rowForView(self);
+        row >= 0 && tv.ivars().highlight.hovered_row() == Some(row)
+    }
+
+    fn bind(&self, model: &TrackRowModel, hovered: bool) {
         self.setAccessibilityLabel(Some(&NSString::from_str(&model.ax_description())));
         self.setAlphaValue(if model.removing { 0.40 } else { 1.0 });
         self.ivars().removing.set(model.removing);
-        self.sync_row_visuals();
+        self.sync_row_visuals(hovered);
     }
 
-    fn set_hovered(&self, hovered: bool) {
-        if self.ivars().hovered.replace(hovered) == hovered {
-            return;
-        }
-        self.sync_row_visuals();
-        self.setNeedsDisplay(true);
-    }
-
-    fn sync_row_visuals(&self) {
+    fn sync_row_visuals(&self, hovered: bool) {
         let selected = self.isSelected();
-        let active = !self.ivars().removing.get() && (self.ivars().hovered.get() || selected);
+        let active_hover = !self.ivars().removing.get() && hovered;
+        let show_add = !self.ivars().removing.get() && (hovered || selected);
         let subviews = self.subviews();
         for sv in subviews.iter() {
             match sv.downcast::<IndexCellView>() {
-                Ok(ic) => ic.set_revealed(active),
+                Ok(ic) => ic.set_revealed(active_hover),
                 Err(sv) => match sv.downcast::<TitleCellHost>() {
                     Ok(host) => {
                         if let Some(title) = host.title() {
@@ -165,7 +624,7 @@ impl TrackRowView {
                     }
                     Err(sv) => {
                         if let Ok(dc) = sv.downcast::<DurationCellView>() {
-                            dc.set_revealed(active);
+                            dc.set_revealed(show_add);
                         }
                     }
                 },
@@ -199,17 +658,19 @@ define_class!(
         fn layout(&self) {
             let _: () = unsafe { msg_send![super(self), layout] };
             let b = self.bounds();
+            let cy = (b.size.height - 16.0) * 0.5;
             self.ivars().num_label.setFrame(NSRect::new(
-                NSPoint::new(0.0, ((b.size.height - 16.0) * 0.5).round()),
-                NSSize::new((b.size.width - 4.0).max(16.0), 16.0),
+                NSPoint::new(TRACK_ROW_PAD_X, cy.round()),
+                NSSize::new(24.0, 16.0),
             ));
+            // 16 pt eq has 2 pt inset around its 12 pt bars, so x=20 aligns right with #
             self.ivars().eq.setFrame(NSRect::new(
-                NSPoint::new((b.size.width - 16.0) * 0.5, (b.size.height - 16.0) * 0.5),
+                NSPoint::new(TRACK_ROW_PAD_X + 10.0, cy),
                 NSSize::new(16.0, 16.0),
             ));
             self.ivars().play_btn.setFrame(NSRect::new(
-                NSPoint::new((b.size.width - 28.0) * 0.5, (b.size.height - 28.0) * 0.5),
-                NSSize::new(28.0, 28.0),
+                NSPoint::new(TRACK_ROW_PAD_X + 2.0, (b.size.height - 24.0) * 0.5),
+                NSSize::new(24.0, 24.0),
             ));
         }
     }
@@ -217,12 +678,12 @@ define_class!(
 
 impl IndexCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let num_label = make_label(mtm, "", &font_mono_digits(13.0), &color_subdued());
+        let num_label = make_label(mtm, "", &font_mono_digits(12.0), &ink2());
         num_label.setAlignment(NSTextAlignment::Right);
         let eq = EqualizerView::new(mtm);
         eq.setHidden(true);
         let play_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        play_btn.set_symbol("play.fill", 12.0, "Play");
+        play_btn.set_symbol("play.fill", 11.0, "Play");
         play_btn.setAlphaValue(0.0);
 
         let ivars = IndexCellIvars {
@@ -235,7 +696,7 @@ impl IndexCellView {
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let v: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(40.0, 56.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(TRACK_COL_INDEX_W, TRACK_ROW_H))]
         };
         v.addSubview(&num_label);
         v.addSubview(&eq);
@@ -252,7 +713,7 @@ impl IndexCellView {
             self.ivars().num_label.setHidden(false);
             return;
         }
-        if revealed {
+        if revealed && !self.ivars().is_current.get() {
             self.ivars().play_btn.setAlphaValue(1.0);
             self.ivars().num_label.setHidden(true);
             self.ivars().eq.set_playing(false);
@@ -277,9 +738,8 @@ pub struct TitleCellIvars {
     bound_kind: RefCell<Option<PlaylistItemKind>>,
     art: Retained<ArtView>,
     title: Retained<NSTextField>,
-    subtitle: Retained<NSTextField>,
-    credits: RefCell<Vec<Retained<ActionButton>>>,
     is_current: Cell<bool>,
+    is_playing: Cell<bool>,
     is_playable: Cell<bool>,
 }
 
@@ -299,57 +759,144 @@ define_class!(
         fn layout(&self) {
             let _: () = unsafe { msg_send![super(self), layout] };
             let b = self.bounds();
-            self.ivars()
-                .art
-                .setFrame(NSRect::new(NSPoint::new(2.0, 8.0), NSSize::new(40.0, 40.0)));
-            let tx = 52.0;
-            let tw = (b.size.width - tx - 8.0).max(40.0);
-            self.ivars()
-                .title
-                .setFrame(NSRect::new(NSPoint::new(tx, 10.0), NSSize::new(tw, 17.0)));
-            self.ivars()
-                .subtitle
-                .setFrame(NSRect::new(NSPoint::new(tx, 29.0), NSSize::new(tw, 16.0)));
-            let mut x = tx - 4.0;
-            let right = b.size.width - 4.0;
-            for btn in self.ivars().credits.borrow().iter().filter(|b| !b.isHidden()) {
-                let w = btn.fitting_width().min((right - x).max(0.0));
-                btn.setFrame(NSRect::new(NSPoint::new(x, 28.0), NSSize::new(w, 18.0)));
-                x += w;
-            }
+            self.ivars().art.setFrame(NSRect::new(
+                NSPoint::new(0.0, (b.size.height - TRACK_ART_SZ) * 0.5),
+                NSSize::new(TRACK_ART_SZ, TRACK_ART_SZ),
+            ));
+            let tx = TRACK_ART_SZ + TRACK_GAP;
+            let tw = (b.size.width - tx - TRACK_GAP).max(0.0);
+            self.ivars().title.setFrame(NSRect::new(
+                NSPoint::new(tx, ((b.size.height - 18.0) * 0.5).round()),
+                NSSize::new(tw, 18.0),
+            ));
         }
     }
 );
 
 impl TitleCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let art = ArtView::new(mtm, 4.0);
-        let title = make_label(mtm, "", &font_medium(14.0), &color_text());
-        let subtitle = make_label(mtm, "", &font_regular(13.0), &color_subdued());
+        let art = ArtView::new(mtm, 3.0);
+        let title = make_label(mtm, "", &font_medium(13.0), &ink());
         let ivars = TitleCellIvars {
             bound_kind: RefCell::new(None),
             art: art.clone(),
             title: title.clone(),
-            subtitle: subtitle.clone(),
-            credits: RefCell::new(Vec::new()),
             is_current: Cell::new(false),
+            is_playing: Cell::new(false),
             is_playable: Cell::new(true),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let v: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(240.0, 56.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(240.0, TRACK_ROW_H))]
         };
         v.addSubview(&art);
         v.addSubview(&title);
-        v.addSubview(&subtitle);
         v
     }
 
-    fn bind_credits(&self, song: Option<&Song>, send: &Rc<dyn Fn(Message)>) {
+    fn bind(&self, model: &TrackRowModel, selected: bool, art_cache: &ArtCache) {
+        let iv = self.ivars();
+        if iv.bound_kind.borrow().as_ref() != Some(&model.kind) {
+            match &model.kind {
+                PlaylistItemKind::Playable(song) => {
+                    iv.title.setFont(Some(&font_medium(13.0)));
+                    iv.title.setStringValue(&NSString::from_str(&song.title));
+                    iv.art.setAlphaValue(1.0);
+                    art_cache.bind_art(
+                        &iv.art,
+                        song.thumbnail_url.as_deref(),
+                        ArtFallbackKind::Song,
+                    );
+                }
+                PlaylistItemKind::Unavailable { reason, .. } => {
+                    let title = match reason {
+                        UnavailableReason::Private => "Private video",
+                        UnavailableReason::Deleted => "Deleted video",
+                        UnavailableReason::Other => "Unavailable video",
+                    };
+                    iv.title.setFont(Some(&font_regular(13.0)));
+                    iv.title.setStringValue(&NSString::from_str(title));
+                    iv.art.setAlphaValue(0.5);
+                    art_cache.bind_art(&iv.art, None, ArtFallbackKind::Unavailable);
+                }
+            }
+            *iv.bound_kind.borrow_mut() = Some(model.kind.clone());
+        }
+        iv.is_playable.set(model.song().is_some());
+        iv.is_current.set(model.is_current_video);
+        iv.is_playing.set(model.is_playing);
+        self.set_selected(selected);
+    }
+
+    fn set_selected(&self, _selected: bool) {
+        let color = if !self.ivars().is_playable.get() {
+            ink2()
+        } else if self.ivars().is_current.get() {
+            if self.ivars().is_playing.get() {
+                current_accent_color()
+            } else {
+                ink2()
+            }
+        } else {
+            ink()
+        };
+        self.ivars().title.setTextColor(Some(&color));
+    }
+}
+
+pub struct ArtistCellIvars {
+    credits: RefCell<Vec<Retained<LinkButton>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ArtistCellIvars]
+    pub struct ArtistCellView;
+
+    impl ArtistCellView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            let b = self.bounds();
+            let mut x = LINK_X;
+            let right = (b.size.width - TRACK_GAP).max(0.0);
+            let y = ((b.size.height - 18.0) * 0.5).round() + LINK_Y;
+            for btn in self.ivars().credits.borrow().iter().filter(|b| !b.isHidden()) {
+                let avail = (right - x).max(0.0);
+                if avail <= 4.0 {
+                    btn.setFrame(NSRect::ZERO);
+                    continue;
+                }
+                let w = btn.fitting_width().min(avail);
+                btn.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, 18.0)));
+                x += w + 4.0;
+            }
+        }
+    }
+);
+
+impl ArtistCellView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ArtistCellIvars {
+            credits: RefCell::new(Vec::new()),
+        });
+        let v: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(140.0, TRACK_ROW_H))]
+        };
+        v
+    }
+
+    fn bind(&self, song: Option<&Song>, send: &Rc<dyn Fn(Message)>) {
         let artists = song.map(|s| s.artists.as_slice()).unwrap_or_default();
         let mut pool = self.ivars().credits.borrow_mut();
         while pool.len() < artists.len() {
-            let btn = ActionButton::new(self.mtm(), ButtonStyle::Text);
+            let btn = LinkButton::new(self.mtm());
             btn.setAccessibilityIdentifier(Some(ns_string!("track.artist")));
             self.addSubview(&btn);
             pool.push(btn);
@@ -359,7 +906,11 @@ impl TitleCellView {
                 btn.setHidden(true);
                 continue;
             };
-            let label = if i + 1 < artists.len() { format!("{},", credit.name) } else { credit.name.clone() };
+            let label = if i + 1 < artists.len() {
+                format!("{},", credit.name)
+            } else {
+                credit.name.clone()
+            };
             btn.set_label_text(&label);
             let ax = format!("Go to artist {}", credit.name);
             btn.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
@@ -373,58 +924,7 @@ impl TitleCellView {
                 }
             });
         }
-        self.ivars().subtitle.setHidden(!artists.is_empty());
         self.setNeedsLayout(true);
-    }
-
-    fn bind(
-        &self,
-        model: &TrackRowModel,
-        selected: bool,
-        art_cache: &ArtCache,
-        send: &Rc<dyn Fn(Message)>,
-    ) {
-        let iv = self.ivars();
-        if iv.bound_kind.borrow().as_ref() != Some(&model.kind) {
-            match &model.kind {
-                PlaylistItemKind::Playable(song) => {
-                    iv.title.setStringValue(&NSString::from_str(&song.title));
-                    iv.subtitle.setStringValue(ns_string!("Unknown artist"));
-                    art_cache.bind_art(
-                        &iv.art,
-                        song.thumbnail_url.as_deref(),
-                        ArtFallbackKind::Song,
-                    );
-                }
-                PlaylistItemKind::Unavailable { reason, .. } => {
-                    let title = match reason {
-                        UnavailableReason::Private => "Private video",
-                        UnavailableReason::Deleted => "Deleted video",
-                        UnavailableReason::Other => "Unavailable video",
-                    };
-                    iv.title.setStringValue(&NSString::from_str(title));
-                    iv.subtitle.setStringValue(ns_string!("Unavailable"));
-                    art_cache.bind_art(&iv.art, None, ArtFallbackKind::Unavailable);
-                }
-            }
-            self.bind_credits(model.song(), send);
-            *iv.bound_kind.borrow_mut() = Some(model.kind.clone());
-        }
-        iv.is_playable.set(model.song().is_some());
-        iv.is_current.set(model.is_current_video);
-        self.set_selected(selected);
-        iv.subtitle.setTextColor(Some(&color_subdued()));
-    }
-
-    fn set_selected(&self, selected: bool) {
-        let color = if !self.ivars().is_playable.get() {
-            color_subdued()
-        } else if self.ivars().is_current.get() && !selected {
-            color_accent()
-        } else {
-            color_text()
-        };
-        self.ivars().title.setTextColor(Some(&color));
     }
 }
 
@@ -457,8 +957,7 @@ impl TitleCellHost {
 }
 
 pub struct AlbumCellIvars {
-    label: Retained<NSTextField>,
-    link: Retained<ActionButton>,
+    link: Retained<LinkButton>,
 }
 
 define_class!(
@@ -477,14 +976,13 @@ define_class!(
         fn layout(&self) {
             let _: () = unsafe { msg_send![super(self), layout] };
             let b = self.bounds();
-            self.ivars().label.setFrame(NSRect::new(
-                NSPoint::new(4.0, ((b.size.height - 16.0) * 0.5).round()),
-                NSSize::new((b.size.width - 8.0).max(20.0), 16.0),
-            ));
             let link = &self.ivars().link;
             link.setFrame(NSRect::new(
-                NSPoint::new(0.0, ((b.size.height - 18.0) * 0.5).round()),
-                NSSize::new(link.fitting_width().min((b.size.width - 4.0).max(20.0)), 18.0),
+                NSPoint::new(LINK_X, ((b.size.height - 18.0) * 0.5).round() + LINK_Y),
+                NSSize::new(
+                    link.fitting_width().min((b.size.width - TRACK_GAP - LINK_X).max(0.0)),
+                    18.0,
+                ),
             ));
         }
     }
@@ -492,17 +990,12 @@ define_class!(
 
 impl AlbumCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let label = make_label(mtm, "—", &font_regular(13.0), &color_subdued());
-        let link = ActionButton::new(mtm, ButtonStyle::Text);
+        let link = LinkButton::new(mtm);
         link.setAccessibilityIdentifier(Some(ns_string!("track.album")));
-        let this = Self::alloc(mtm).set_ivars(AlbumCellIvars {
-            label: label.clone(),
-            link: link.clone(),
-        });
+        let this = Self::alloc(mtm).set_ivars(AlbumCellIvars { link: link.clone() });
         let v: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(140.0, 56.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(140.0, TRACK_ROW_H))]
         };
-        v.addSubview(&label);
         v.addSubview(&link);
         v
     }
@@ -510,7 +1003,6 @@ impl AlbumCellView {
     fn bind(&self, song: Option<&Song>, send: &Rc<dyn Fn(Message)>) {
         let request = song.and_then(Song::album_request);
         let link = &self.ivars().link;
-        self.ivars().label.setHidden(request.is_some());
         link.setHidden(request.is_none());
         if let Some(request) = request {
             let name = request.title().to_string();
@@ -526,10 +1018,11 @@ impl AlbumCellView {
 }
 
 pub struct DurationCellIvars {
-    more_btn: Retained<ActionButton>,
+    add_btn: Retained<ActionButton>,
     duration_label: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
     removing: Cell<bool>,
+    can_add: Cell<bool>,
 }
 
 define_class!(
@@ -548,16 +1041,16 @@ define_class!(
         fn layout(&self) {
             let _: () = unsafe { msg_send![super(self), layout] };
             let b = self.bounds();
-            self.ivars().more_btn.setFrame(NSRect::new(
-                NSPoint::new(2.0, 14.0),
+            self.ivars().add_btn.setFrame(NSRect::new(
+                NSPoint::new(0.0, (b.size.height - 28.0) * 0.5),
                 NSSize::new(28.0, 28.0),
             ));
             self.ivars().duration_label.setFrame(NSRect::new(
-                NSPoint::new(32.0, ((b.size.height - 16.0) * 0.5).round()),
-                NSSize::new((b.size.width - 42.0).max(32.0), 16.0),
+                NSPoint::new(38.0, ((b.size.height - 16.0) * 0.5).round()),
+                NSSize::new(44.0, 16.0),
             ));
             self.ivars().spinner.setFrame(NSRect::new(
-                NSPoint::new((b.size.width - 26.0).max(34.0), 20.0),
+                NSPoint::new(b.size.width - TRACK_ROW_PAD_X - 16.0, (b.size.height - 16.0) * 0.5),
                 NSSize::new(16.0, 16.0),
             ));
         }
@@ -566,44 +1059,43 @@ define_class!(
 
 impl DurationCellView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let more_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        more_btn.set_symbol("ellipsis", 14.0, "More options");
-        more_btn.setAlphaValue(0.0);
+        let add_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        add_btn.set_symbol("plus", 14.0, "Add to playlist");
+        add_btn.setAlphaValue(0.0);
 
-        let duration_label = make_label(mtm, "—", &font_mono_digits(13.0), &color_subdued());
+        let duration_label = make_label(mtm, "—", &font_mono_digits(12.0), &ink2());
         duration_label.setAlignment(NSTextAlignment::Right);
 
         let spinner = make_spinner(mtm, NSControlSize::Small);
         spinner.setHidden(true);
 
         let ivars = DurationCellIvars {
-            more_btn: more_btn.clone(),
+            add_btn: add_btn.clone(),
             duration_label: duration_label.clone(),
             spinner: spinner.clone(),
             removing: Cell::new(false),
+            can_add: Cell::new(false),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let v: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(90.0, 56.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(TRACK_COL_DUR_W, TRACK_ROW_H))]
         };
-        v.addSubview(&more_btn);
+        v.addSubview(&add_btn);
         v.addSubview(&duration_label);
         v.addSubview(&spinner);
         v
     }
 
     fn set_revealed(&self, revealed: bool) {
-        if self.ivars().removing.get() {
-            self.ivars().more_btn.clear_hover();
-            self.ivars().more_btn.setAlphaValue(0.0);
-            self.ivars().more_btn.setEnabled(false);
+        if self.ivars().removing.get() || !self.ivars().can_add.get() {
+            self.ivars().add_btn.clear_hover();
+            self.ivars().add_btn.setAlphaValue(0.0);
         } else {
-            self.ivars().more_btn.setEnabled(true);
             if !revealed {
-                self.ivars().more_btn.clear_hover();
+                self.ivars().add_btn.clear_hover();
             }
             self.ivars()
-                .more_btn
+                .add_btn
                 .setAlphaValue(if revealed { 1.0 } else { 0.0 });
         }
     }
@@ -663,6 +1155,8 @@ impl PlaylistTitles {
     }
 }
 
+type AddToPlaylistFn = Rc<dyn Fn(Vec<Song>, &NSView)>;
+
 pub struct TrackTableDelegateIvars {
     mtm: MainThreadMarker,
     send: Rc<dyn Fn(Message)>,
@@ -670,7 +1164,9 @@ pub struct TrackTableDelegateIvars {
     rows: RefCell<Vec<TrackRowModel>>,
     source: RefCell<Option<TableSource>>,
     playlist_titles: RefCell<PlaylistTitles>,
-    on_row_more: Rc<dyn Fn(&NSView)>,
+    on_row_add: RefCell<Option<AddToPlaylistFn>>,
+    write_enabled: Cell<bool>,
+    can_write: Cell<bool>,
 }
 
 define_class!(
@@ -721,7 +1217,7 @@ define_class!(
                 table_view.downcast_ref::<TrackTableView>(),
                 row_view.downcast_ref::<TrackRowView>(),
             ) {
-                rv.set_hovered(tv.ivars().hovered_row.get() == Some(row));
+                rv.sync_row_visuals(tv.ivars().highlight.hovered_row() == Some(row));
             }
         }
 
@@ -733,7 +1229,16 @@ define_class!(
             _row: isize,
         ) {
             if let Some(rv) = row_view.downcast_ref::<TrackRowView>() {
-                rv.set_hovered(false);
+                rv.sync_row_visuals(false);
+            }
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn table_view_selection_did_change(&self, notification: &NSNotification) {
+            if let Some(obj) = notification.object()
+                && let Ok(tv) = obj.downcast::<TrackTableView>()
+            {
+                tv.refresh_hover();
             }
         }
     }
@@ -749,7 +1254,13 @@ impl TrackTableDelegate {
             rv.setIdentifier(Some(id));
             rv
         };
-        rv.bind(self.ivars().rows.borrow().get(usize::try_from(row).ok()?)?);
+        let hovered = table_view
+            .downcast_ref::<TrackTableView>()
+            .is_some_and(|tv| tv.ivars().highlight.hovered_row() == Some(row));
+        rv.bind(
+            self.ivars().rows.borrow().get(usize::try_from(row).ok()?)?,
+            hovered,
+        );
         Some(rv.into_super())
     }
 
@@ -781,7 +1292,7 @@ impl TrackTableDelegate {
                 cell.ivars()
                     .num_label
                     .setStringValue(&NSString::from_str(&num_str));
-                cell.ivars().num_label.setTextColor(Some(&color_subdued()));
+                cell.ivars().num_label.setTextColor(Some(&ink2()));
 
                 let playable = model.song().is_some();
                 cell.ivars().is_playable.set(playable);
@@ -791,7 +1302,7 @@ impl TrackTableDelegate {
                 if let Some(song) = model.song().cloned() {
                     cell.ivars().play_btn.set_symbol(
                         "play.fill",
-                        12.0,
+                        11.0,
                         &format!("Play {}", song.title),
                     );
                     let send = self.ivars().send.clone();
@@ -799,7 +1310,7 @@ impl TrackTableDelegate {
                         .play_btn
                         .set_on_click(move || send(Message::PlayFromRow(row_idx)));
                 } else {
-                    cell.ivars().play_btn.set_symbol("play.fill", 12.0, "Unavailable");
+                    cell.ivars().play_btn.set_symbol("play.fill", 11.0, "Unavailable");
                     cell.ivars().play_btn.set_on_click(|| {});
                 }
 
@@ -812,7 +1323,11 @@ impl TrackTableDelegate {
                     cell.ivars().eq.setHidden(true);
                     cell.ivars().num_label.setHidden(false);
                 }
-                cell.set_revealed(table_view.isRowSelected(row));
+                let hovered = !model.removing
+                    && table_view
+                        .downcast_ref::<TrackTableView>()
+                        .is_some_and(|tv| tv.ivars().highlight.hovered_row() == Some(row));
+                cell.set_revealed(hovered);
                 Some(cell.into_super())
             }
             "title" => {
@@ -850,13 +1365,22 @@ impl TrackTableDelegate {
                         .unwrap_or_else(|| TitleCellView::new(self.ivars().mtm))
                 };
                 host.show(&title);
-                title.bind(
-                    model,
-                    table_view.isRowSelected(row),
-                    &self.ivars().art_cache,
-                    &self.ivars().send,
-                );
+                title.bind(model, table_view.isRowSelected(row), &self.ivars().art_cache);
                 Some(host.into_super())
+            }
+            "artist" => {
+                let id = ns_string!("TrackArtistCell");
+                let cell = if let Some(reused) =
+                    unsafe { table_view.makeViewWithIdentifier_owner(id, None) }
+                {
+                    reused.downcast::<ArtistCellView>().ok()?
+                } else {
+                    let c = ArtistCellView::new(self.ivars().mtm);
+                    c.setIdentifier(Some(id));
+                    c
+                };
+                cell.bind(model.song(), &self.ivars().send);
+                Some(cell.into_super())
             }
             "album" => {
                 let id = ns_string!("TrackAlbumCell");
@@ -869,7 +1393,6 @@ impl TrackTableDelegate {
                     c.setIdentifier(Some(id));
                     c
                 };
-                cell.ivars().label.setTextColor(Some(&color_subdued()));
                 cell.bind(model.song(), &self.ivars().send);
                 Some(cell.into_super())
             }
@@ -885,7 +1408,13 @@ impl TrackTableDelegate {
                     c
                 };
                 let removing = model.removing;
+                let write_enabled = self.ivars().write_enabled.get();
+                let can_write = self.ivars().can_write.get();
+                let can_add = model.song().is_some() && write_enabled && !removing;
                 cell.ivars().removing.set(removing);
+                cell.ivars().can_add.set(can_add);
+                cell.ivars().add_btn.setHidden(!can_add);
+                cell.ivars().add_btn.setEnabled(can_add && can_write);
                 if removing {
                     cell.ivars().duration_label.setHidden(true);
                     cell.ivars().spinner.setHidden(false);
@@ -903,23 +1432,25 @@ impl TrackTableDelegate {
                         .setStringValue(&NSString::from_str(&dur_str));
                     cell.ivars()
                         .duration_label
-                        .setTextColor(Some(&color_subdued()));
+                        .setTextColor(Some(&ink2()));
                 }
-                let ax_more = model
-                    .song()
-                    .map(|s| format!("More options for {}", s.title))
-                    .unwrap_or_else(|| "More options".to_string());
-                cell.ivars()
-                    .more_btn
-                    .set_symbol("ellipsis", 14.0, &ax_more);
-                let on_more = self.ivars().on_row_more.clone();
-                let btn_weak = Weak::from_retained(&cell.ivars().more_btn);
-                cell.ivars().more_btn.set_on_click(move || {
-                    if let Some(btn) = btn_weak.load() {
-                        on_more(&btn);
-                    }
-                });
-                cell.set_revealed(table_view.isRowSelected(row));
+                if let Some(song) = model.song().cloned() {
+                    let ax_add = format!("Add {} to playlist", song.title);
+                    cell.ivars().add_btn.set_symbol("plus", 14.0, &ax_add);
+                    let on_add_slot = self.ivars().on_row_add.borrow().clone();
+                    let btn_weak = Weak::from_retained(&cell.ivars().add_btn);
+                    cell.ivars().add_btn.set_on_click(move || {
+                        if let (Some(cb), Some(btn)) = (&on_add_slot, btn_weak.load()) {
+                            cb(vec![song.clone()], &btn);
+                        }
+                    });
+                } else {
+                    cell.ivars().add_btn.set_on_click(|| {});
+                }
+                let hovered = table_view
+                    .downcast_ref::<TrackTableView>()
+                    .is_some_and(|tv| tv.ivars().highlight.hovered_row() == Some(row));
+                cell.set_revealed(!removing && (hovered || table_view.isRowSelected(row)));
                 Some(cell.into_super())
             }
             _ => None,
@@ -931,8 +1462,8 @@ pub struct TrackTableIvars {
     on_activate: RefCell<Option<Box<dyn Fn()>>>,
     on_delete: RefCell<Option<Box<dyn Fn()>>>,
     on_space: RefCell<Option<Box<dyn Fn()>>>,
-    on_context_menu: RefCell<Option<Box<dyn Fn(isize) -> Option<Retained<NSMenu>>>>>,
-    hovered_row: Cell<Option<isize>>,
+    on_context_menu: RefCell<Option<Box<dyn Fn() -> Option<Vec<Entry>>>>>,
+    highlight: RowHighlight,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
@@ -943,7 +1474,7 @@ impl Default for TrackTableIvars {
             on_delete: RefCell::new(None),
             on_space: RefCell::new(None),
             on_context_menu: RefCell::new(None),
-            hovered_row: Cell::new(None),
+            highlight: RowHighlight::new(0.0, 0.0, 6.0),
             tracking_area: RefCell::new(None),
         }
     }
@@ -1017,6 +1548,31 @@ define_class!(
             self.clear_hover();
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.ivars().highlight.update_appearance(self);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok {
+                self.redraw_selected_rows();
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            let ok: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok {
+                self.redraw_selected_rows();
+            }
+            ok
+        }
+
         #[unsafe(method(reloadData))]
         fn reload_data(&self) {
             self.clear_hover();
@@ -1066,32 +1622,44 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
         }
 
-        #[unsafe(method_id(menuForEvent:))]
-        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
-            let pt = self.convertPoint_fromView(event.locationInWindow(), None);
-            let row = self.rowAtPoint(pt);
-            if row >= 0 && !self.isRowSelected(row) {
-                let set = NSIndexSet::indexSetWithIndex(row as usize);
-                self.selectRowIndexes_byExtendingSelection(&set, false);
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if menu::is_context_click(event) {
+                self.open_context_menu(Some(event));
+                return;
             }
-            self.ivars()
-                .on_context_menu
-                .borrow()
-                .as_ref()
-                .and_then(|cb| cb(row))
+            let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.open_context_menu(Some(event));
+        }
+
+        // Control-Return and the VoiceOver menu command
+        #[unsafe(method(showContextMenuForSelection:))]
+        fn show_context_menu_for_selection(&self, _sender: Option<&NSObject>) {
+            self.open_context_menu(None);
         }
     }
 );
 
 impl TrackTableView {
+    fn open_context_menu(&self, event: Option<&NSEvent>) {
+        menu::open_for_table(self, event, "Song", || {
+            self.ivars().on_context_menu.borrow().as_ref().and_then(|cb| cb())
+        });
+    }
+
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TrackTableIvars::default());
         let tv: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         tv.setStyle(NSTableViewStyle::Plain);
-        tv.setRowHeight(56.0);
+        tv.setWantsLayer(true);
+        tv.setRowHeight(TRACK_ROW_H);
         tv.setHeaderView(None);
         tv.setBackgroundColor(&NSColor::clearColor());
-        tv.setIntercellSpacing(NSSize::new(0.0, 2.0));
+        tv.setIntercellSpacing(NSSize::new(0.0, 0.0));
         tv.setAllowsMultipleSelection(true);
         tv.setAllowsEmptySelection(true);
         tv.setAllowsTypeSelect(false);
@@ -1108,181 +1676,48 @@ impl TrackTableView {
     }
 
     fn refresh_hover(&self) {
-        self.set_hovered_row(table_hovered_row(self));
+        let (prev, next) = self.ivars().highlight.refresh(self);
+        if prev != next {
+            self.sync_row(prev, false);
+            self.sync_row(next, true);
+        }
     }
 
     fn clear_hover(&self) {
-        self.set_hovered_row(None);
+        if let Some(prev) = self.ivars().highlight.clear(self) {
+            self.sync_row(Some(prev), false);
+        }
     }
 
-    fn set_hovered_row(&self, next: Option<isize>) {
-        let prev = self.ivars().hovered_row.replace(next);
-        if prev == next {
+    fn sync_row(&self, row: Option<isize>, hovered: bool) {
+        let Some(r) = row else {
             return;
+        };
+        if r >= 0
+            && r < self.numberOfRows()
+            && let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false)
+            && let Ok(trv) = rv.downcast::<TrackRowView>()
+        {
+            trv.sync_row_visuals(hovered);
         }
+    }
+
+    fn redraw_selected_rows(&self) {
         let count = self.numberOfRows();
-        if let Some(r) = prev {
-            if r >= 0 && r < count {
-                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
-                    if let Ok(trv) = rv.downcast::<TrackRowView>() {
-                        trv.set_hovered(false);
-                    }
-                }
-            }
-        }
-        if let Some(r) = next {
-            if r >= 0 && r < count {
-                if let Some(rv) = self.rowViewAtRow_makeIfNecessary(r, false) {
-                    if let Ok(trv) = rv.downcast::<TrackRowView>() {
-                        trv.set_hovered(true);
-                    }
-                }
+        for idx in collect_selected_rows(self) {
+            let row = idx as isize;
+            if row < count
+                && let Some(rv) = self.rowViewAtRow_makeIfNecessary(row, false)
+            {
+                rv.setNeedsDisplay(true);
             }
         }
     }
 }
-
-pub struct SongMenuTargetIvars {
-    send: Rc<dyn Fn(Message)>,
-    write_enabled: Cell<bool>,
-    can_write: Cell<bool>,
-    writable_playlists: RefCell<Vec<PlaylistSummary>>,
-    target_songs: RefCell<Vec<Song>>,
-    target_first_video: RefCell<Option<VideoId>>,
-    target_playlist: RefCell<Option<(PlaylistId, String, bool)>>,
-    target_remove_items: RefCell<Vec<(PlaylistItemId, String)>>,
-    target_catalog: RefCell<Vec<CatalogRequest>>,
-    on_toast: Rc<dyn Fn(&str)>,
-    on_request_remove: Rc<dyn Fn(RemoveConfirmState)>,
-}
-
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = SongMenuTargetIvars]
-    pub struct SongMenuTarget;
-
-    impl SongMenuTarget {
-        #[unsafe(method(playNow:))]
-        fn play_now(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::PlayNow(songs));
-            }
-        }
-
-        #[unsafe(method(playNext:))]
-        fn play_next(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::PlayNext(songs));
-                (self.ivars().on_toast)("Playing next");
-            }
-        }
-
-        #[unsafe(method(addToQueue:))]
-        fn add_to_queue(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::AddToQueue(songs));
-                (self.ivars().on_toast)("Added to queue");
-            }
-        }
-
-        #[unsafe(method(addToSpecificPlaylist:))]
-        fn add_to_specific_playlist(&self, sender: Option<&NSMenuItem>) {
-            let Some(item) = sender else {
-                return;
-            };
-            let idx = item.tag() as usize;
-            let songs = self.ivars().target_songs.borrow().clone();
-            if let Some(pl) = self.ivars().writable_playlists.borrow().get(idx).cloned() {
-                if !songs.is_empty() {
-                    (self.ivars().send)(Message::AddSongsToPlaylist {
-                        playlist_id: pl.id,
-                        songs,
-                    });
-                }
-            }
-        }
-
-        #[unsafe(method(newPlaylistWithSongs:))]
-        fn new_playlist_with_songs(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::OpenNewPlaylistSheet {
-                    source: NewPlaylistSource::AddSongs(songs),
-                });
-            }
-        }
-
-        #[unsafe(method(removeFromPlaylist:))]
-        fn remove_from_playlist(&self, _sender: Option<&NSObject>) {
-            let Some((pid, ptitle, true)) = self.ivars().target_playlist.borrow().clone() else {
-                return;
-            };
-            let items = self.ivars().target_remove_items.borrow().clone();
-            if items.is_empty() {
-                return;
-            }
-            let first_title = items[0].1.clone();
-            let item_ids: Vec<PlaylistItemId> = items.into_iter().map(|(id, _)| id).collect();
-            (self.ivars().on_request_remove)(RemoveConfirmState {
-                playlist_id: pid,
-                playlist_title: ptitle,
-                item_ids,
-                first_song_title: first_title,
-            });
-        }
-
-        #[unsafe(method(openCatalog:))]
-        fn open_catalog(&self, sender: Option<&NSMenuItem>) {
-            let Some(item) = sender else {
-                return;
-            };
-            let request = self.ivars().target_catalog.borrow().get(item.tag() as usize).cloned();
-            if let Some(request) = request {
-                (self.ivars().send)(Message::OpenCatalog(request));
-            }
-        }
-
-        #[unsafe(method(openOnYouTube:))]
-        fn open_on_youtube(&self, _sender: Option<&NSObject>) {
-            if let Some(vid) = self.ivars().target_first_video.borrow().clone() {
-                (self.ivars().send)(Message::OpenOnYouTube(vid));
-            }
-        }
-
-        #[unsafe(method(playlistAddAllToQueue:))]
-        fn playlist_add_all_to_queue(&self, _sender: Option<&NSObject>) {
-            let songs = self.ivars().target_songs.borrow().clone();
-            if !songs.is_empty() {
-                (self.ivars().send)(Message::AddToQueue(songs));
-                (self.ivars().on_toast)("Added to queue");
-            }
-        }
-
-        #[unsafe(method(playlistReload:))]
-        fn playlist_reload(&self, _sender: Option<&NSObject>) {
-            (self.ivars().send)(Message::Reload);
-        }
-
-        #[unsafe(method(playlistOpenOnYouTube:))]
-        fn playlist_open_on_youtube(&self, _sender: Option<&NSObject>) {
-            if let Some((pid, _, _)) = self.ivars().target_playlist.borrow().clone() {
-                let url_str = format!("https://www.youtube.com/playlist?list={}", pid.0);
-                if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url_str)) {
-                    NSWorkspace::sharedWorkspace().openURL(&url);
-                }
-            }
-        }
-    }
-);
 
 pub struct MainPanelObserverIvars {
     on_bounds_changed: RefCell<Option<Box<dyn Fn()>>>,
     on_spinner_timer: RefCell<Option<Box<dyn Fn()>>>,
-    on_toast_timer: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 define_class!(
@@ -1305,45 +1740,263 @@ define_class!(
                 cb();
             }
         }
+    }
+);
 
-        #[unsafe(method(toastTimerFired:))]
-        fn toast_timer_fired(&self, _timer: Option<&NSTimer>) {
-            if let Some(cb) = self.ivars().on_toast_timer.borrow().as_ref() {
-                cb();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkeletonKind {
+    Home,
+    Tracks,
+}
+
+const SKELETON_WIDTHS: [f64; 10] = [0.46, 0.62, 0.38, 0.55, 0.70, 0.42, 0.58, 0.50, 0.64, 0.40];
+const HOME_TWO_COL_MIN_W: f64 = 720.0;
+const HOME_COL_GAP: f64 = 40.0;
+const HOME_HEADER_H: f64 = 32.0;
+const HOME_HEADER_GAP: f64 = 4.0;
+const HOME_ROW_H: f64 = 52.0;
+const HOME_ART_SZ: f64 = 40.0;
+const HOME_ROW_GAP: f64 = 12.0;
+
+pub struct SkeletonViewIvars {
+    kind: Cell<SkeletonKind>,
+    left_heading: Retained<NSTextField>,
+    right_heading: Retained<NSTextField>,
+}
+
+define_class!(
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SkeletonViewIvars]
+    pub struct SkeletonView;
+
+    impl SkeletonView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            match self.ivars().kind.get() {
+                SkeletonKind::Home => {
+                    let two_col = w >= HOME_TWO_COL_MIN_W;
+                    let inner_w = (w - MAIN_PAD_X * 2.0).max(160.0);
+                    let col_w = if two_col {
+                        (inner_w - HOME_COL_GAP) * 0.5
+                    } else {
+                        inner_w
+                    };
+                    let start_y = HEADER_TOP_PAD + HOME_HEADER_H + HOME_HEADER_GAP;
+                    let count = (((h - start_y) / HOME_ROW_H).floor() as usize).clamp(1, 10);
+                    selection().setFill();
+                    let cols = if two_col { 2 } else { 1 };
+                    for c in 0..cols {
+                        let cx = MAIN_PAD_X + (c as f64) * (col_w + HOME_COL_GAP);
+                        for i in 0..count {
+                            let ry = start_y + (i as f64) * HOME_ROW_H;
+                            fill_rounded(cx, ry + 6.0, HOME_ART_SZ, HOME_ART_SZ, 3.0);
+                            let tx = cx + HOME_ART_SZ + HOME_ROW_GAP;
+                            let dur_w = 26.0;
+                            let mid_w = (col_w - HOME_ART_SZ - HOME_ROW_GAP * 2.0 - dur_w).max(40.0);
+                            let idx = i + c * 3;
+                            fill_rounded(
+                                tx,
+                                ry + 16.0,
+                                mid_w * SKELETON_WIDTHS[idx % SKELETON_WIDTHS.len()],
+                                9.0,
+                                3.0,
+                            );
+                            fill_rounded(
+                                tx,
+                                ry + 33.0,
+                                mid_w * SKELETON_WIDTHS[(idx + 3) % SKELETON_WIDTHS.len()] * 0.55,
+                                7.0,
+                                3.0,
+                            );
+                            fill_rounded(cx + col_w - dur_w, ry + 22.5, dur_w, 7.0, 3.0);
+                        }
+                    }
+                }
+                SkeletonKind::Tracks => {
+                    let hide_album = w <= 600.0;
+                    let scroll_x = (MAIN_PAD_X - TRACK_ROW_PAD_X).max(0.0);
+                    let scroll_w = (w - scroll_x * 2.0).max(200.0);
+                    let (title_w, artist_w, album_w) =
+                        track_flex_column_widths(scroll_w, hide_album);
+                    hairline().setFill();
+                    NSBezierPath::fillRect(NSRect::new(
+                        NSPoint::new(scroll_x, COL_HEADER_H - 1.0),
+                        NSSize::new(scroll_w, 1.0),
+                    ));
+                    let start_y = COL_HEADER_H + COL_HEADER_BOTTOM_GAP;
+                    let count = (((h - start_y) / TRACK_ROW_H).floor() as usize).clamp(1, 14);
+                    let title_x = scroll_x + TRACK_COL_INDEX_W + TRACK_ART_SZ + TRACK_GAP;
+                    let artist_x = scroll_x + TRACK_COL_INDEX_W + title_w;
+                    let album_x = artist_x + artist_w;
+                    let title_max = (title_w - TRACK_ART_SZ - TRACK_GAP * 2.0).max(20.0);
+                    let artist_max = (artist_w - TRACK_GAP).max(20.0);
+                    let album_max = (album_w - TRACK_GAP).max(20.0);
+                    let dur_w = 26.0;
+                    selection().setFill();
+                    for i in 0..count {
+                        let ry = start_y + (i as f64) * TRACK_ROW_H;
+                        fill_rounded(
+                            scroll_x + TRACK_COL_INDEX_W,
+                            ry + 6.0,
+                            TRACK_ART_SZ,
+                            TRACK_ART_SZ,
+                            3.0,
+                        );
+                        fill_rounded(
+                            title_x,
+                            ry + 15.5,
+                            title_max * SKELETON_WIDTHS[i % SKELETON_WIDTHS.len()],
+                            9.0,
+                            3.0,
+                        );
+                        fill_rounded(
+                            artist_x,
+                            ry + 15.5,
+                            artist_max * SKELETON_WIDTHS[(i + 2) % SKELETON_WIDTHS.len()],
+                            9.0,
+                            3.0,
+                        );
+                        if !hide_album {
+                            fill_rounded(
+                                album_x,
+                                ry + 15.5,
+                                album_max * SKELETON_WIDTHS[(i + 4) % SKELETON_WIDTHS.len()],
+                                9.0,
+                                3.0,
+                            );
+                        }
+                        fill_rounded(
+                            scroll_x + scroll_w - TRACK_ROW_PAD_X - dur_w,
+                            ry + 16.5,
+                            dur_w,
+                            7.0,
+                            3.0,
+                        );
+                    }
+                }
             }
         }
     }
 );
 
+impl SkeletonView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let left_heading = make_label(mtm, "Quick picks", &font_semibold(15.0), &ink());
+        let right_heading = make_label(mtm, "Trending", &font_semibold(15.0), &ink());
+        let this = Self::alloc(mtm).set_ivars(SkeletonViewIvars {
+            kind: Cell::new(SkeletonKind::Home),
+            left_heading: left_heading.clone(),
+            right_heading: right_heading.clone(),
+        });
+        let view: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::ZERO]
+        };
+        view.setAccessibilityIdentifier(Some(ns_string!("content.loading")));
+        view.setAccessibilityElement(true);
+        view.setHidden(true);
+        view.addSubview(&left_heading);
+        view.addSubview(&right_heading);
+        view
+    }
+
+    fn configure(&self, kind: SkeletonKind, label: &str) {
+        self.ivars().kind.set(kind);
+        self.setAccessibilityLabel(Some(&NSString::from_str(label)));
+        self.layout_headings();
+        self.setNeedsDisplay(true);
+    }
+
+    fn layout_headings(&self) {
+        let w = self.bounds().size.width;
+        let show_home = self.ivars().kind.get() == SkeletonKind::Home;
+        let two_col = w >= HOME_TWO_COL_MIN_W;
+        let inner_w = (w - MAIN_PAD_X * 2.0).max(160.0);
+        let col_w = if two_col {
+            (inner_w - HOME_COL_GAP) * 0.5
+        } else {
+            inner_w
+        };
+        let hy = HEADER_TOP_PAD + ((HOME_HEADER_H - 19.0) * 0.5).round();
+        self.ivars().left_heading.setHidden(!show_home);
+        self.ivars().left_heading.setTextColor(Some(&ink()));
+        self.ivars().left_heading.setFrame(NSRect::new(
+            NSPoint::new(MAIN_PAD_X, hy),
+            NSSize::new(col_w, 19.0),
+        ));
+        self.ivars().right_heading.setHidden(!show_home || !two_col);
+        self.ivars().right_heading.setTextColor(Some(&ink()));
+        self.ivars().right_heading.setFrame(NSRect::new(
+            NSPoint::new(MAIN_PAD_X + col_w + HOME_COL_GAP, hy),
+            NSSize::new(col_w, 19.0),
+        ));
+    }
+}
+
+fn fill_rounded(x: f64, y: f64, w: f64, h: f64, r: f64) {
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)),
+        r,
+        r,
+    )
+    .fill();
+}
+
+type CbSlot<T> = Rc<RefCell<Option<Box<T>>>>;
+type StateAction<'a> = (&'a str, ButtonStyle, Box<dyn Fn()>);
+
+#[derive(Clone, PartialEq, Eq)]
+enum PageKey {
+    Home,
+    Search(u64),
+    Playlist(PlaylistId),
+    Catalog(u64),
+}
+
 pub struct MainPanel {
     send: Rc<dyn Fn(Message)>,
     art_cache: ArtCache,
     pub view: Retained<SurfaceView>,
-    home: HomeView,
+    pub(super) home: HomeView,
     // Banner
     banner_view: Retained<SurfaceView>,
+    banner_top_line: Retained<SurfaceView>,
+    banner_bottom_line: Retained<SurfaceView>,
     banner_icon: Retained<NSImageView>,
     banner_label: Retained<NSTextField>,
     pub(super) banner_action_btn: Retained<ActionButton>,
     pub(super) banner_close_btn: Retained<ActionButton>,
     // Header
-    header_view: Retained<SurfaceView>,
+    list_clip: Retained<SurfaceView>,
+    header_view: Retained<ScrollHeaderView>,
     search_title_label: Retained<NSTextField>,
     search_subtitle_label: Retained<NSTextField>,
-    match_btns: Vec<Retained<ActionButton>>,
-    back_btn: Retained<ActionButton>,
+    pub(super) match_btns: Vec<Retained<SearchMatchView>>,
     playlist_cover: Retained<ArtView>,
     playlist_kind_label: Retained<NSTextField>,
     playlist_title_label: Retained<NSTextField>,
     playlist_summary_label: Retained<NSTextField>,
     pub play_playlist_btn: Retained<ActionButton>,
+    pub(super) shuffle_playlist_btn: Retained<ActionButton>,
     pub(super) playlist_more_btn: Retained<ActionButton>,
     // Table column header
-    col_header_view: Retained<SurfaceView>,
+    col_header_view: Retained<ScrollHeaderView>,
     col_hdr_num: Retained<NSTextField>,
     col_hdr_title: Retained<NSTextField>,
+    col_hdr_artist: Retained<NSTextField>,
     col_hdr_album: Retained<NSTextField>,
-    col_hdr_clock: Retained<NSImageView>,
+    col_hdr_time: Retained<NSTextField>,
     col_hdr_divider: Retained<SurfaceView>,
     // Table & scroll
     scroll_view: Retained<NSScrollView>,
@@ -1351,34 +2004,42 @@ pub struct MainPanel {
     table_delegate: Retained<TrackTableDelegate>,
     // Continuation footer
     footer_view: Retained<SurfaceView>,
-    footer_spinner: Retained<NSProgressIndicator>,
-    footer_error_label: Retained<NSTextField>,
+    footer_label: Retained<NSTextField>,
     pub(super) footer_retry_btn: Retained<ActionButton>,
-    // Centered state
+    // Loading skeleton and empty/error state
+    skeleton_view: Retained<SkeletonView>,
     state_view: Retained<SurfaceView>,
-    state_icon: Retained<NSImageView>,
-    state_spinner: Retained<NSProgressIndicator>,
     state_title: Retained<NSTextField>,
     state_subtitle: Retained<NSTextField>,
     pub(super) state_action_btn: Retained<ActionButton>,
-    // Toast
-    toast_view: Retained<SurfaceView>,
-    toast_label: Retained<NSTextField>,
-    toast_timer: RefCell<Option<Retained<NSTimer>>>,
-    // Spinner 250 ms delay
-    loading_since: Cell<Option<Instant>>,
+    // Loading 250 ms delay
+    loading_since: Rc<Cell<Option<Instant>>>,
+    loading_label: Rc<RefCell<String>>,
     spinner_timer: RefCell<Option<Retained<NSTimer>>>,
     // Menu target & observer
-    menu_target: Retained<SongMenuTarget>,
+    menus: Rc<SongMenus>,
     observer: Retained<MainPanelObserver>,
+    // Callbacks
+    on_focus_search: CbSlot<dyn Fn()>,
+    on_announce: CbSlot<dyn Fn(&str)>,
+    on_header_scrolled: CbSlot<dyn Fn(bool)>,
     // State tracking
     has_banner: Cell<bool>,
     has_banner_action: Cell<bool>,
-    is_playlist_mode: Cell<bool>,
-    is_catalog_mode: Cell<bool>,
-    show_table: Cell<bool>,
+    banner_text: RefCell<String>,
+    banner_is_info: Cell<bool>,
+    is_playlist_mode: Rc<Cell<bool>>,
+    show_table: Rc<Cell<bool>>,
+    is_loading: Cell<bool>,
     show_footer: Cell<bool>,
     footer_failed: Cell<bool>,
+    state_action_is_text: Cell<bool>,
+    header_scrolled: Rc<Cell<bool>>,
+    header_block_h: Rc<Cell<f64>>,
+    top_inset: Rc<Cell<f64>>,
+    last_announced_state: RefCell<Option<String>>,
+    last_page_key: RefCell<Option<PageKey>>,
+    last_write_caps: Cell<(bool, bool)>,
     last_increase_contrast: Cell<bool>,
     last_reduce_motion: Cell<bool>,
 }
@@ -1392,106 +2053,108 @@ impl MainPanel {
         on_request_remove: Rc<dyn Fn(RemoveConfirmState)>,
     ) -> Self {
         let view = SurfaceView::new(mtm);
-        view.set_background(Some(color_surface()));
+        view.set_background(Some(canvas()));
         view.set_corner_radius(8.0);
 
         // Banner
         let banner_view = SurfaceView::new(mtm);
-        banner_view.set_background(Some(color_inline_error_bg()));
-        banner_view.set_border(Some(color_inline_error_border()), 1.0);
-        banner_view.set_corner_radius(8.0);
+        banner_view.set_background(None);
+        banner_view.set_corner_radius(0.0);
         banner_view.setAccessibilityIdentifier(Some(ns_string!("banner")));
         banner_view.setHidden(true);
 
+        let banner_top_line = SurfaceView::new(mtm);
+        banner_top_line.set_background(Some(hairline()));
+        let banner_bottom_line = SurfaceView::new(mtm);
+        banner_bottom_line.set_background(Some(hairline()));
+
         let banner_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
-            "exclamationmark.triangle.fill",
-            16.0,
-            unsafe { NSFontWeightSemibold },
-            &color_text(),
-        ) {
-            banner_icon.setImage(Some(&img));
-        }
+        set_tinted_symbol(
+            &banner_icon,
+            "exclamationmark.triangle",
+            14.0,
+            unsafe { NSFontWeightRegular },
+            &ink(),
+        );
         banner_icon.setAccessibilityElement(false);
 
-        let banner_label = make_wrapping_label(
-            mtm,
-            "",
-            &font_medium(13.0),
-            &color_text(),
-            NSTextAlignment::Left,
-        );
-        let banner_action_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
+        let banner_label = make_label(mtm, "", &font_regular(13.0), &ink());
+        banner_label.setMaximumNumberOfLines(1);
+        banner_label.setUsesSingleLineMode(true);
+        let banner_action_btn = ActionButton::new(mtm, ButtonStyle::Text);
+        banner_action_btn.set_primary_text(true);
         banner_action_btn.setAccessibilityIdentifier(Some(ns_string!("banner.action")));
         banner_action_btn.setHidden(true);
 
         let banner_close_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        banner_close_btn.set_symbol("xmark", 13.0, "Dismiss");
+        banner_close_btn.set_symbol("xmark", 12.0, "Dismiss");
         {
             let send = send.clone();
             banner_close_btn.set_on_click(move || send(Message::DismissBanner));
         }
 
+        banner_view.addSubview(&banner_top_line);
+        banner_view.addSubview(&banner_bottom_line);
         banner_view.addSubview(&banner_icon);
         banner_view.addSubview(&banner_label);
         banner_view.addSubview(&banner_action_btn);
         banner_view.addSubview(&banner_close_btn);
 
         // Header
-        let header_view = SurfaceView::new(mtm);
-        header_view.set_background(None);
+        let list_clip = SurfaceView::new(mtm);
+        list_clip.set_background(None);
+        if let Some(layer) = list_clip.layer() {
+            layer.setMasksToBounds(true);
+        }
+        list_clip.setHidden(true);
+
+        let header_view = ScrollHeaderView::new(mtm);
         header_view.setAccessibilityIdentifier(Some(ns_string!("content.header")));
         header_view.setHidden(true);
 
-        let search_title_label = make_label(mtm, "Songs", &font_semibold(22.0), &color_text());
-        let search_subtitle_label = make_label(mtm, "", &font_regular(14.0), &color_subdued());
+        let search_title_label = make_label(mtm, "Songs", &font_semibold(22.0), &ink());
+        let search_subtitle_label = make_label(mtm, "", &font_regular(14.0), &ink2());
 
-        let playlist_cover = ArtView::new(mtm, 6.0);
-        let playlist_kind_label = make_label(mtm, "Playlist", &font_medium(12.0), &color_subdued());
-        let playlist_title_label = make_wrapping_label(
-            mtm,
-            "",
-            &font_semibold(40.0),
-            &color_text(),
-            NSTextAlignment::Left,
-        );
-        playlist_title_label.setMaximumNumberOfLines(2);
-        playlist_title_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        if let Some(cell) = playlist_title_label.cell() {
-            let _: () = unsafe { msg_send![&*cell, setTruncatesLastVisibleLine: true] };
-        }
-        let playlist_summary_label = make_label(mtm, "", &font_regular(13.0), &color_subdued());
+        let playlist_cover = ArtView::new(mtm, 4.0);
+        let playlist_kind_label = make_label(mtm, "Playlist", &font_medium(12.0), &ink2());
+        playlist_kind_label.setHidden(true);
+        let playlist_title_label = make_label(mtm, "", &font_semibold(32.0), &ink());
+        let playlist_summary_label = make_label(mtm, "", &font_regular(13.0), &ink2());
 
-        let play_playlist_btn = ActionButton::new(mtm, ButtonStyle::AccentCircle);
-        play_playlist_btn.set_symbol("play.fill", 20.0, "Play playlist");
+        let play_playlist_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
+        play_playlist_btn.set_label_text("Play");
+        play_playlist_btn.setAccessibilityLabel(Some(ns_string!("Play playlist")));
         play_playlist_btn.setAccessibilityIdentifier(Some(ns_string!("content.play")));
         {
             let send = send.clone();
             play_playlist_btn.set_on_click(move || send(Message::PlayPlaylist));
         }
 
-        let playlist_more_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        playlist_more_btn.set_symbol("ellipsis", 18.0, "Playlist options");
+        let shuffle_playlist_btn = ActionButton::new(mtm, ButtonStyle::Text);
+        shuffle_playlist_btn.set_label_text("Shuffle");
+        shuffle_playlist_btn.setAccessibilityLabel(Some(ns_string!("Shuffle playlist")));
+        shuffle_playlist_btn.setAccessibilityIdentifier(Some(ns_string!("content.shuffle")));
+        {
+            let send = send.clone();
+            shuffle_playlist_btn.set_on_click(move || {
+                send(Message::SetShuffle(true));
+                send(Message::PlayPlaylist);
+            });
+        }
 
-        let match_btns: Vec<Retained<ActionButton>> = (0..MAX_SEARCH_MATCHES)
+        let playlist_more_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        playlist_more_btn.set_symbol("ellipsis", 15.0, "Playlist options");
+        playlist_more_btn.setAccessibilityIdentifier(Some(ns_string!("content.more")));
+
+        let match_btns: Vec<Retained<SearchMatchView>> = (0..MAX_SEARCH_MATCHES.min(2))
             .map(|i| {
-                let btn = ActionButton::new(mtm, ButtonStyle::OutlinedPill);
+                let btn = SearchMatchView::new(mtm);
                 btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("search.match.{i}"))));
                 btn.setHidden(true);
                 header_view.addSubview(&btn);
                 btn
             })
             .collect();
-
-        let back_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        back_btn.set_symbol("chevron.left", 15.0, "Back");
-        back_btn.setAccessibilityIdentifier(Some(ns_string!("content.back")));
-        back_btn.setHidden(true);
-        {
-            let send = send.clone();
-            back_btn.set_on_click(move || send(Message::CatalogBack));
-        }
-        header_view.addSubview(&back_btn);
 
         header_view.addSubview(&search_title_label);
         header_view.addSubview(&search_subtitle_label);
@@ -1500,119 +2163,76 @@ impl MainPanel {
         header_view.addSubview(&playlist_title_label);
         header_view.addSubview(&playlist_summary_label);
         header_view.addSubview(&play_playlist_btn);
+        header_view.addSubview(&shuffle_playlist_btn);
         header_view.addSubview(&playlist_more_btn);
 
         // Column header
-        let col_header_view = SurfaceView::new(mtm);
-        col_header_view.set_background(None);
+        let col_header_view = ScrollHeaderView::new(mtm);
         col_header_view.setHidden(true);
 
-        let col_hdr_num = make_label(mtm, "#", &font_medium(12.0), &color_subdued());
+        let col_hdr_num = make_label(mtm, "#", &font_regular(11.0), &ink2());
         col_hdr_num.setAlignment(NSTextAlignment::Right);
-        let col_hdr_title = make_label(mtm, "Title", &font_medium(12.0), &color_subdued());
-        let col_hdr_album = make_label(mtm, "Album", &font_medium(12.0), &color_subdued());
-        let col_hdr_clock = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
-            "clock",
-            13.0,
-            unsafe { NSFontWeightSemibold },
-            &color_subdued(),
-        ) {
-            col_hdr_clock.setImage(Some(&img));
-        }
-        col_hdr_clock.setAccessibilityElement(false);
+        let col_hdr_title = make_label(mtm, "Title", &font_regular(11.0), &ink2());
+        let col_hdr_artist = make_label(mtm, "Artist", &font_regular(11.0), &ink2());
+        let col_hdr_album = make_label(mtm, "Album", &font_regular(11.0), &ink2());
+        let col_hdr_time = make_label(mtm, "Time", &font_regular(11.0), &ink2());
+        col_hdr_time.setAlignment(NSTextAlignment::Right);
         let col_hdr_divider = SurfaceView::new(mtm);
-        col_hdr_divider.set_background(Some(color_divider()));
+        col_hdr_divider.set_background(Some(hairline()));
 
         col_header_view.addSubview(&col_hdr_num);
         col_header_view.addSubview(&col_hdr_title);
+        col_header_view.addSubview(&col_hdr_artist);
         col_header_view.addSubview(&col_hdr_album);
-        col_header_view.addSubview(&col_hdr_clock);
+        col_header_view.addSubview(&col_hdr_time);
         col_header_view.addSubview(&col_hdr_divider);
 
         // Table
         let table_view = TrackTableView::new(mtm);
         let col_index =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("index"));
-        col_index.setWidth(40.0);
-        col_index.setMinWidth(40.0);
-        col_index.setMaxWidth(40.0);
+        col_index.setWidth(TRACK_COL_INDEX_W);
+        col_index.setMinWidth(TRACK_COL_INDEX_W);
+        col_index.setMaxWidth(TRACK_COL_INDEX_W);
         col_index.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::NoResizing);
 
         let col_title =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("title"));
         col_title.setWidth(240.0);
-        col_title.setMinWidth(180.0);
+        col_title.setMinWidth(100.0);
         col_title.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::AutoresizingMask);
+
+        let col_artist =
+            NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("artist"));
+        col_artist.setWidth(160.0);
+        col_artist.setMinWidth(60.0);
+        col_artist.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::AutoresizingMask);
 
         let col_album =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("album"));
         col_album.setWidth(150.0);
-        col_album.setMinWidth(120.0);
+        col_album.setMinWidth(60.0);
         col_album.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::AutoresizingMask);
 
         let col_dur =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("duration"));
-        col_dur.setWidth(92.0);
-        col_dur.setMinWidth(92.0);
-        col_dur.setMaxWidth(92.0);
+        col_dur.setWidth(TRACK_COL_DUR_W);
+        col_dur.setMinWidth(TRACK_COL_DUR_W);
+        col_dur.setMaxWidth(TRACK_COL_DUR_W);
         col_dur.setResizingMask(objc2_app_kit::NSTableColumnResizingOptions::NoResizing);
 
         table_view.addTableColumn(&col_index);
         table_view.addTableColumn(&col_title);
+        table_view.addTableColumn(&col_artist);
         table_view.addTableColumn(&col_album);
         table_view.addTableColumn(&col_dur);
 
-        let menu_target: Retained<SongMenuTarget> = unsafe {
-            msg_send![
-                super(SongMenuTarget::alloc(mtm).set_ivars(SongMenuTargetIvars {
-                    send: send.clone(),
-                    write_enabled: Cell::new(true),
-                    can_write: Cell::new(false),
-                    writable_playlists: RefCell::new(Vec::new()),
-                    target_songs: RefCell::new(Vec::new()),
-                    target_first_video: RefCell::new(None),
-                    target_playlist: RefCell::new(None),
-                    target_remove_items: RefCell::new(Vec::new()),
-                    target_catalog: RefCell::new(Vec::new()),
-                    on_toast: on_toast.clone(),
-                    on_request_remove: on_request_remove.clone(),
-                })),
-                init
-            ]
-        };
-
-        let tv_weak = Weak::from_retained(&table_view);
-        let mt_weak = Weak::from_retained(&menu_target);
-        let td_holder: Rc<RefCell<Option<Weak<TrackTableDelegate>>>> =
-            Rc::new(RefCell::new(None));
-        let td_holder_more = td_holder.clone();
-
-        let on_row_more: Rc<dyn Fn(&NSView)> = Rc::new(move |anchor| {
-            let (Some(tv), Some(mt), Some(td)) = (
-                tv_weak.load(),
-                mt_weak.load(),
-                td_holder_more.borrow().as_ref().and_then(|w| w.load()),
-            ) else {
-                return;
-            };
-            let Ok(target_row) = usize::try_from(tv.rowForView(anchor)) else {
-                return;
-            };
-            if !tv.isRowSelected(target_row as isize) {
-                let iset = NSIndexSet::indexSetWithIndex(target_row);
-                tv.selectRowIndexes_byExtendingSelection(&iset, false);
-            }
-            if let Some(menu) = build_song_menu_for_selection(mtm, &tv, &td, &mt) {
-                let b = anchor.bounds();
-                menu.popUpMenuPositioningItem_atLocation_inView(
-                    None,
-                    NSPoint::new(0.0, b.size.height + 4.0),
-                    Some(anchor),
-                );
-                tv.refresh_hover();
-            }
-        });
+        let menus = Rc::new(SongMenus::new(
+            send.clone(),
+            art_cache.clone(),
+            on_toast.clone(),
+            on_request_remove.clone(),
+        ));
 
         let table_delegate: Retained<TrackTableDelegate> = unsafe {
             msg_send![
@@ -1623,12 +2243,13 @@ impl MainPanel {
                     rows: RefCell::new(Vec::new()),
                     source: RefCell::new(None),
                     playlist_titles: RefCell::default(),
-                    on_row_more,
+                    on_row_add: RefCell::new(None),
+                    write_enabled: Cell::new(true),
+                    can_write: Cell::new(false),
                 })),
                 init
             ]
         };
-        *td_holder.borrow_mut() = Some(Weak::from_retained(&table_delegate));
 
         let ds: &ProtocolObject<dyn NSTableViewDataSource> =
             ProtocolObject::from_ref(&*table_delegate);
@@ -1678,17 +2299,17 @@ impl MainPanel {
         {
             let tv_w = Weak::from_retained(&table_view);
             let td_w = Weak::from_retained(&table_delegate);
-            let mt_w = Weak::from_retained(&menu_target);
+            let menus = menus.clone();
             let req_rem = on_request_remove.clone();
             *table_view.ivars().on_delete.borrow_mut() = Some(Box::new(move || {
-                let (Some(tv), Some(td), Some(mt)) = (tv_w.load(), td_w.load(), mt_w.load())
-                else {
+                let (Some(tv), Some(td)) = (tv_w.load(), td_w.load()) else {
                     return;
                 };
-                if !mt.ivars().write_enabled.get() || !mt.ivars().can_write.get() {
+                if !menus.write_enabled.get() || !menus.can_write.get() {
                     return;
                 }
-                let Some((pid, ptitle, true)) = mt.ivars().target_playlist.borrow().clone() else {
+                let Some(playlist) = menus.open_playlist.borrow().clone().filter(|p| p.writable)
+                else {
                     return;
                 };
                 let rows = td.ivars().rows.borrow();
@@ -1711,8 +2332,8 @@ impl MainPanel {
                 }
                 if !item_ids.is_empty() {
                     req_rem(RemoveConfirmState {
-                        playlist_id: pid,
-                        playlist_title: ptitle,
+                        playlist_id: playlist.id,
+                        playlist_title: playlist.title,
                         item_ids,
                         first_song_title: first_title.unwrap_or_default(),
                     });
@@ -1728,16 +2349,10 @@ impl MainPanel {
         {
             let tv_w = Weak::from_retained(&table_view);
             let td_w = Weak::from_retained(&table_delegate);
-            let mt_w = Weak::from_retained(&menu_target);
-            *table_view.ivars().on_context_menu.borrow_mut() = Some(Box::new(move |row| {
-                let (Some(tv), Some(td), Some(mt)) = (tv_w.load(), td_w.load(), mt_w.load())
-                else {
-                    return None;
-                };
-                if row < 0 {
-                    return None;
-                }
-                build_song_menu_for_selection(mtm, &tv, &td, &mt)
+            let menus = menus.clone();
+            *table_view.ivars().on_context_menu.borrow_mut() = Some(Box::new(move || {
+                let (tv, td) = (tv_w.load()?, td_w.load()?);
+                Some(menus.song_menu(selected_targets(&tv, &td)))
             }));
         }
 
@@ -1745,79 +2360,13 @@ impl MainPanel {
         {
             let btn_w = Weak::from_retained(&playlist_more_btn);
             let td_w = Weak::from_retained(&table_delegate);
-            let mt_w = Weak::from_retained(&menu_target);
+            let menus = menus.clone();
             playlist_more_btn.set_on_click(move || {
-                let (Some(btn), Some(td), Some(mt)) =
-                    (btn_w.load(), td_w.load(), mt_w.load())
-                else {
+                let (Some(btn), Some(td)) = (btn_w.load(), td_w.load()) else {
                     return;
                 };
-                let songs: Vec<Song> = td
-                    .ivars()
-                    .rows
-                    .borrow()
-                    .iter()
-                    .filter_map(|m| m.song().cloned())
-                    .collect();
-                *mt.ivars().target_songs.borrow_mut() = songs.clone();
-
-                let menu = NSMenu::new(mtm);
-                menu.setAutoenablesItems(false);
-                if let Some(dark) =
-                    NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua })
-                {
-                    let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-                }
-
-                let add_q = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        ns_string!("Add to Queue"),
-                        Some(sel!(playlistAddAllToQueue:)),
-                        ns_string!(""),
-                    )
-                };
-                add_q.setEnabled(!songs.is_empty());
-                if let Some(img) = symbol_image_semibold("text.badge.plus", 13.0) {
-                    add_q.setImage(Some(&img));
-                }
-                unsafe { add_q.setTarget(Some(&*mt)) };
-                menu.addItem(&add_q);
-
-                let reload = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        ns_string!("Reload"),
-                        Some(sel!(playlistReload:)),
-                        ns_string!(""),
-                    )
-                };
-                if let Some(img) = symbol_image_semibold("arrow.clockwise", 13.0) {
-                    reload.setImage(Some(&img));
-                }
-                unsafe { reload.setTarget(Some(&*mt)) };
-                menu.addItem(&reload);
-
-                let open_yt = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        ns_string!("Open on YouTube"),
-                        Some(sel!(playlistOpenOnYouTube:)),
-                        ns_string!(""),
-                    )
-                };
-                if let Some(img) = symbol_image_semibold("arrow.up.right.square", 13.0) {
-                    open_yt.setImage(Some(&img));
-                }
-                unsafe { open_yt.setTarget(Some(&*mt)) };
-                menu.addItem(&open_yt);
-
-                let b = btn.bounds();
-                menu.popUpMenuPositioningItem_atLocation_inView(
-                    None,
-                    NSPoint::new(0.0, b.size.height + 4.0),
-                    Some(&btn),
-                );
+                let songs = td.ivars().rows.borrow().iter().filter_map(|m| m.song().cloned()).collect();
+                menu::open_from_button(&btn, "Playlist", Placement::Below, menus.playlist_menu(songs));
             });
         }
 
@@ -1826,10 +2375,13 @@ impl MainPanel {
         scroll_view.setHasVerticalScroller(true);
         scroll_view.setHasHorizontalScroller(false);
         scroll_view.setAutohidesScrollers(true);
+        scroll_view.setAutomaticallyAdjustsContentInsets(false);
         scroll_view.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
         scroll_view.setDocumentView(Some(&table_view));
         scroll_view.contentView().setPostsBoundsChangedNotifications(true);
         scroll_view.setHidden(true);
+        header_view.set_scroll_target(&scroll_view);
+        col_header_view.set_scroll_target(&scroll_view);
 
         // Continuation footer
         let footer_view = SurfaceView::new(mtm);
@@ -1837,99 +2389,77 @@ impl MainPanel {
         footer_view.setAccessibilityIdentifier(Some(ns_string!("content.footer")));
         footer_view.setHidden(true);
 
-        let footer_spinner = make_spinner(mtm, NSControlSize::Small);
-        let footer_error_label =
-            make_label(mtm, "Couldn’t load more.", &font_regular(13.0), &color_subdued());
-        footer_error_label.setHidden(true);
-        let footer_retry_btn = ActionButton::new(mtm, ButtonStyle::OutlinedPill);
-        footer_retry_btn.set_label_text("Try Again");
+        let footer_label =
+            make_label(mtm, "Couldn't load more.", &font_regular(13.0), &ink2());
+        footer_label.setMaximumNumberOfLines(1);
+        footer_label.setUsesSingleLineMode(true);
+        let footer_retry_btn = ActionButton::new(mtm, ButtonStyle::Text);
+        footer_retry_btn.set_primary_text(true);
+        footer_retry_btn.set_label_text("Try again");
         footer_retry_btn.setHidden(true);
 
-        footer_view.addSubview(&footer_spinner);
-        footer_view.addSubview(&footer_error_label);
+        footer_view.addSubview(&footer_label);
         footer_view.addSubview(&footer_retry_btn);
 
-        // Centered state view
+        // Loading skeleton and left-aligned empty/error state
+        let skeleton_view = SkeletonView::new(mtm);
+
         let state_view = SurfaceView::new(mtm);
         state_view.set_background(None);
         state_view.setAccessibilityIdentifier(Some(ns_string!("content.state")));
-
-        let state_icon = NSImageView::new(mtm);
-        state_icon.setAccessibilityElement(false);
-        let state_spinner = make_spinner(mtm, NSControlSize::Regular);
-        state_spinner.setHidden(true);
+        state_view.setHidden(true);
 
         let state_title = make_wrapping_label(
             mtm,
             "",
-            &font_semibold(22.0),
-            &color_text(),
-            NSTextAlignment::Center,
+            &font_semibold(15.0),
+            &ink(),
+            NSTextAlignment::Left,
         );
         state_title.setAccessibilityIdentifier(Some(ns_string!("content.state.title")));
 
         let state_subtitle = make_wrapping_label(
             mtm,
             "",
-            &font_regular(14.0),
-            &color_subdued(),
-            NSTextAlignment::Center,
+            &font_regular(13.0),
+            &ink2(),
+            NSTextAlignment::Left,
         );
 
         let state_action_btn = ActionButton::new(mtm, ButtonStyle::SolidPill);
         state_action_btn.setAccessibilityIdentifier(Some(ns_string!("content.state.action")));
         state_action_btn.setHidden(true);
 
-        state_view.addSubview(&state_icon);
-        state_view.addSubview(&state_spinner);
         state_view.addSubview(&state_title);
         state_view.addSubview(&state_subtitle);
         state_view.addSubview(&state_action_btn);
 
-        // Toast
-        let toast_view = SurfaceView::new(mtm);
-        toast_view.set_background(Some(color_pill()));
-        toast_view.set_corner_radius(18.0);
-        toast_view.setAccessibilityIdentifier(Some(ns_string!("toast")));
-        toast_view.setHidden(true);
-
-        let toast_label = make_label(mtm, "", &font_medium(13.5), &color_on_pill());
-        toast_label.setAlignment(NSTextAlignment::Center);
-        toast_view.addSubview(&toast_label);
-
         let home = {
-            let target = menu_target.clone();
+            let menus = menus.clone();
             HomeView::new(
                 mtm,
                 send.clone(),
                 art_cache.clone(),
-                Rc::new(move |song: &Song| {
-                    Some(build_song_menu(
-                        mtm,
-                        &target,
-                        vec![song.clone()],
-                        Some(song.video_id.clone()),
-                        Vec::new(),
-                    ))
-                }),
+                Rc::new(move |song: &Song| menus.song_menu(SongTargets::one(song))),
             )
         };
 
+        list_clip.addSubview(&scroll_view);
+        list_clip.addSubview(&header_view);
+        list_clip.addSubview(&col_header_view);
+
         view.addSubview(&banner_view);
-        view.addSubview(&header_view);
-        view.addSubview(&col_header_view);
-        view.addSubview(&scroll_view);
+        view.addSubview(&list_clip);
         view.addSubview(&footer_view);
         view.addSubview(&home.scroll);
+        view.addSubview(&skeleton_view);
         view.addSubview(&state_view);
-        view.addSubview(&toast_view);
 
         let observer: Retained<MainPanelObserver> = unsafe {
             msg_send![
                 super(MainPanelObserver::alloc(mtm).set_ivars(MainPanelObserverIvars {
                     on_bounds_changed: RefCell::new(None),
                     on_spinner_timer: RefCell::new(None),
-                    on_toast_timer: RefCell::new(None),
                 })),
                 init
             ]
@@ -1950,68 +2480,138 @@ impl MainPanel {
             view,
             home,
             banner_view,
+            banner_top_line,
+            banner_bottom_line,
             banner_icon,
             banner_label,
             banner_action_btn,
             banner_close_btn,
+            list_clip,
             header_view,
             search_title_label,
             search_subtitle_label,
             match_btns,
-            back_btn,
             playlist_cover,
             playlist_kind_label,
             playlist_title_label,
             playlist_summary_label,
             play_playlist_btn,
+            shuffle_playlist_btn,
             playlist_more_btn,
             col_header_view,
             col_hdr_num,
             col_hdr_title,
+            col_hdr_artist,
             col_hdr_album,
-            col_hdr_clock,
+            col_hdr_time,
             col_hdr_divider,
             scroll_view,
             table_view,
             table_delegate,
             footer_view,
-            footer_spinner,
-            footer_error_label,
+            footer_label,
             footer_retry_btn,
+            skeleton_view,
             state_view,
-            state_icon,
-            state_spinner,
             state_title,
             state_subtitle,
             state_action_btn,
-            toast_view,
-            toast_label,
-            toast_timer: RefCell::new(None),
-            loading_since: Cell::new(None),
+            loading_since: Rc::new(Cell::new(None)),
+            loading_label: Rc::new(RefCell::new(String::new())),
             spinner_timer: RefCell::new(None),
-            menu_target,
+            menus,
             observer,
+            on_focus_search: Rc::new(RefCell::new(None)),
+            on_announce: Rc::new(RefCell::new(None)),
+            on_header_scrolled: Rc::new(RefCell::new(None)),
             has_banner: Cell::new(false),
             has_banner_action: Cell::new(false),
-            is_playlist_mode: Cell::new(false),
-            is_catalog_mode: Cell::new(false),
-            show_table: Cell::new(false),
+            banner_text: RefCell::new(String::new()),
+            banner_is_info: Cell::new(false),
+            is_playlist_mode: Rc::new(Cell::new(false)),
+            show_table: Rc::new(Cell::new(false)),
+            is_loading: Cell::new(false),
             show_footer: Cell::new(false),
             footer_failed: Cell::new(false),
+            state_action_is_text: Cell::new(false),
+            header_scrolled: Rc::new(Cell::new(false)),
+            header_block_h: Rc::new(Cell::new(0.0)),
+            top_inset: Rc::new(Cell::new(0.0)),
+            last_announced_state: RefCell::new(None),
+            last_page_key: RefCell::new(None),
+            last_write_caps: Cell::new((true, false)),
             last_increase_contrast: Cell::new(increase_contrast()),
             last_reduce_motion: Cell::new(reduce_motion()),
+        }
+    }
+
+    pub fn set_on_add_to_playlist(&self, cb: AddToPlaylistFn) {
+        *self.table_delegate.ivars().on_row_add.borrow_mut() = Some(cb);
+    }
+
+    pub fn set_on_focus_search(&self, cb: impl Fn() + 'static) {
+        *self.on_focus_search.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_on_announce(&self, cb: impl Fn(&str) + 'static) {
+        *self.on_announce.borrow_mut() = Some(Box::new(cb));
+    }
+
+    pub fn set_on_header_scrolled(&self, cb: impl Fn(bool) + 'static) {
+        *self.on_header_scrolled.borrow_mut() = Some(Box::new(cb));
+    }
+
+    fn set_header_scrolled(&self, scrolled: bool) {
+        if self.header_scrolled.replace(scrolled) != scrolled
+            && let Some(cb) = self.on_header_scrolled.borrow().as_ref()
+        {
+            cb(scrolled);
+        }
+    }
+
+    fn announce(&self, text: &str) {
+        if let Some(cb) = self.on_announce.borrow().as_ref() {
+            cb(text);
         }
     }
 
     pub fn install_scroll_continuation_hook(&self, shared: &Rc<RefCell<ContinuationHookState>>) {
         let sv_w = Weak::from_retained(&self.scroll_view);
         let tv_w = Weak::from_retained(&self.table_view);
+        let clip_w = Weak::from_retained(&self.list_clip);
+        let hdr_w = Weak::from_retained(&self.header_view);
+        let col_hdr_w = Weak::from_retained(&self.col_header_view);
+        let show_table_ref = self.show_table.clone();
+        let is_playlist_ref = self.is_playlist_mode.clone();
+        let header_scrolled_ref = self.header_scrolled.clone();
+        let on_header_scrolled_ref = self.on_header_scrolled.clone();
+        let hdr_block_h_ref = self.header_block_h.clone();
+        let top_inset_ref = self.top_inset.clone();
         let send = self.send.clone();
         let st = shared.clone();
         *self.observer.ivars().on_bounds_changed.borrow_mut() = Some(Box::new(move || {
             let (Some(sv), Some(tv)) = (sv_w.load(), tv_w.load()) else {
                 return;
             };
+            if show_table_ref.get()
+                && let (Some(clip), Some(hdr), Some(col_hdr)) =
+                    (clip_w.load(), hdr_w.load(), col_hdr_w.load())
+            {
+                let scrolled = position_scroll_headers(
+                    &sv,
+                    &clip,
+                    &hdr,
+                    &col_hdr,
+                    is_playlist_ref.get(),
+                    hdr_block_h_ref.get(),
+                    top_inset_ref.get(),
+                );
+                if header_scrolled_ref.replace(scrolled) != scrolled
+                    && let Some(cb) = on_header_scrolled_ref.borrow().as_ref()
+                {
+                    cb(scrolled);
+                }
+            }
             let mut guard = st.borrow_mut();
             if guard.updating_table {
                 guard.bounds_changed_during_update = true;
@@ -2039,39 +2639,48 @@ impl MainPanel {
             }
         }));
 
-        let sp_w = Weak::from_retained(&self.state_spinner);
+        let sk_w = Weak::from_retained(&self.skeleton_view);
+        let loading_since_ref = self.loading_since.clone();
+        let loading_label_ref = self.loading_label.clone();
+        let on_announce_ref = self.on_announce.clone();
         *self.observer.ivars().on_spinner_timer.borrow_mut() = Some(Box::new(move || {
-            if let Some(sp) = sp_w.load() {
-                sp.setHidden(false);
-                unsafe { sp.startAnimation(None) };
+            // guard against a stale timer firing after the page already finished loading
+            if loading_since_ref.get().is_none() {
+                return;
             }
-        }));
-
-        let tv_toast_w = Weak::from_retained(&self.toast_view);
-        *self.observer.ivars().on_toast_timer.borrow_mut() = Some(Box::new(move || {
-            if let Some(tv) = tv_toast_w.load() {
-                tv.setHidden(true);
+            if let Some(sk) = sk_w.load() {
+                sk.setHidden(false);
+            }
+            let label = loading_label_ref.borrow();
+            if !label.is_empty()
+                && let Some(cb) = on_announce_ref.borrow().as_ref()
+            {
+                cb(&label);
             }
         }));
     }
 
-    pub fn show_toast(&self, text: &str) {
-        self.toast_label.setStringValue(&NSString::from_str(text));
-        self.toast_view.setHidden(false);
-        self.layout();
-        if let Some(old) = self.toast_timer.borrow_mut().take() {
-            old.invalidate();
+    pub fn sync_accent(&self) {
+        self.home.sync_accent();
+        for r in 0..self.table_view.numberOfRows() {
+            if let Some(rv) = self.table_view.rowViewAtRow_makeIfNecessary(r, false)
+                && let Some(view) = rv.downcast_ref::<TrackRowView>()
+            {
+                let selected = view.isSelected();
+                for sv in view.subviews().iter() {
+                    match sv.downcast::<IndexCellView>() {
+                        Ok(ic) => ic.ivars().eq.sync_accent(),
+                        Err(sv) => {
+                            if let Ok(host) = sv.downcast::<TitleCellHost>()
+                                && let Some(title) = host.title()
+                            {
+                                title.set_selected(selected);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                3.0,
-                &*self.observer,
-                sel!(toastTimerFired:),
-                None,
-                false,
-            )
-        };
-        *self.toast_timer.borrow_mut() = Some(timer);
     }
 
     pub fn focus_table_and_select_first(&self) {
@@ -2095,10 +2704,7 @@ impl MainPanel {
     }
 
     pub fn selected_playlist_items(&self) -> Option<(PlaylistId, String, Vec<(PlaylistItemId, String)>)> {
-        let (pid, ptitle, writable) = self.menu_target.ivars().target_playlist.borrow().clone()?;
-        if !writable {
-            return None;
-        }
+        let playlist = self.menus.open_playlist.borrow().clone().filter(|p| p.writable)?;
         let rows = self.table_delegate.ivars().rows.borrow();
         let items: Vec<(PlaylistItemId, String)> = collect_selected_rows(&self.table_view)
             .into_iter()
@@ -2115,7 +2721,7 @@ impl MainPanel {
         if items.is_empty() {
             None
         } else {
-            Some((pid, ptitle, items))
+            Some((playlist.id, playlist.title, items))
         }
     }
 
@@ -2134,136 +2740,143 @@ impl MainPanel {
             return;
         }
 
-        let narrow = w < 600.0;
-        let hide_album = w < 560.0;
+        let narrow = w <= 600.0;
+        let hide_album = w <= 600.0;
 
-        if let Some(album_col) = self
-            .table_view
-            .tableColumns()
-            .iter()
-            .find(|c| c.identifier().to_string() == "album")
-        {
-            album_col.setHidden(hide_album);
+        for col in self.table_view.tableColumns().iter() {
+            if col.identifier().to_string() == "album" {
+                col.setHidden(hide_album);
+            }
         }
         self.col_hdr_album.setHidden(hide_album);
 
-        let pad_x = 20.0;
+        let pad_x = MAIN_PAD_X;
         let inner_w = (w - pad_x * 2.0).max(200.0);
-        let mut y = 12.0;
+        let mut y = 0.0;
 
         // Banner
         if self.has_banner.get() {
-            let action_w = if self.has_banner_action.get() { 96.0 } else { 0.0 };
-            let text_w = (inner_w - 40.0 - 32.0 - action_w - 12.0).max(80.0);
-            let bsz = self.banner_label.sizeThatFits(NSSize::new(text_w, 100.0));
-            let text_h = bsz.height.ceil();
-            let bh = (text_h + 20.0).max(44.0);
+            let bh = 40.0;
+            let action_w = if self.has_banner_action.get() {
+                (self.banner_action_btn.fitting_width() + 12.0).max(48.0)
+            } else {
+                0.0
+            };
+            let close_sz = 28.0;
+            let icon_sz = 14.0;
+            let gap = 8.0;
+            let text_x = icon_sz + gap;
+            let trailing_w = close_sz + if self.has_banner_action.get() { action_w + 4.0 } else { 0.0 };
+            let text_w = (inner_w - text_x - gap - trailing_w).max(60.0);
+
             self.banner_view.setFrame(NSRect::new(
                 NSPoint::new(pad_x, y),
                 NSSize::new(inner_w, bh),
             ));
+            self.banner_top_line.setFrame(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(inner_w, 1.0),
+            ));
+            self.banner_bottom_line.setFrame(NSRect::new(
+                NSPoint::new(0.0, bh - 1.0),
+                NSSize::new(inner_w, 1.0),
+            ));
             self.banner_icon.setFrame(NSRect::new(
-                NSPoint::new(11.0, ((bh - 20.0) * 0.5).round()),
-                NSSize::new(20.0, 20.0),
+                NSPoint::new(0.0, ((bh - icon_sz) * 0.5).round()),
+                NSSize::new(icon_sz, icon_sz),
             ));
             self.banner_label.setFrame(NSRect::new(
-                NSPoint::new(38.0, ((bh - text_h) * 0.5).round()),
-                NSSize::new(text_w, text_h),
+                NSPoint::new(text_x, ((bh - 17.0) * 0.5).round()),
+                NSSize::new(text_w, 17.0),
             ));
+            let msg = self.banner_text.borrow();
+            let measured = self.banner_label.sizeThatFits(NSSize::new(10000.0, 24.0));
+            if measured.width > text_w {
+                self.banner_label.setToolTip(Some(&NSString::from_str(&msg)));
+            } else {
+                self.banner_label.setToolTip(None);
+            }
             if self.has_banner_action.get() {
                 self.banner_action_btn.setFrame(NSRect::new(
-                    NSPoint::new(inner_w - 36.0 - action_w, (bh - 28.0) * 0.5),
+                    NSPoint::new(inner_w - close_sz - 4.0 - action_w, (bh - 28.0) * 0.5),
                     NSSize::new(action_w, 28.0),
                 ));
             }
             self.banner_close_btn.setFrame(NSRect::new(
-                NSPoint::new(inner_w - 32.0, (bh - 26.0) * 0.5),
-                NSSize::new(26.0, 26.0),
+                NSPoint::new(inner_w - close_sz, (bh - close_sz) * 0.5),
+                NSSize::new(close_sz, close_sz),
             ));
-            y += bh + 10.0;
+            y += bh + 8.0;
         }
 
-        // Header
-        if !self.header_view.isHidden() {
+        // Header geometry (laid out inside list_clip so it scrolls with the table)
+        let hdr_block_h = if !self.header_view.isHidden() {
             if self.is_playlist_mode.get() {
-                let art_sz = if narrow { 112.0 } else { 160.0 };
-                let title_font_sz = if narrow { 28.0 } else { 40.0 };
+                let art_sz = if narrow { 96.0 } else { 128.0 };
+                let title_font_sz = if narrow { 26.0 } else { 32.0 };
+                let title_h = if narrow { 29.0 } else { 36.0 };
+                let summary_gap = if narrow { 6.0 } else { 8.0 };
+                let acts_gap = if narrow { 12.0 } else { 16.0 };
                 self.playlist_title_label.setFont(Some(&font_semibold(title_font_sz)));
 
-                let top = if self.is_catalog_mode.get() { 40.0 } else { 0.0 };
-                self.back_btn
-                    .setFrame(NSRect::new(NSPoint::new(-6.0, 0.0), NSSize::new(32.0, 32.0)));
-                let hero_h = art_sz + 12.0 + top;
-                let action_h = 72.0;
-                let total_hdr_h = hero_h + action_h;
+                let cover_y = HEADER_TOP_PAD;
+                let total_hdr_h = cover_y + art_sz + HEADER_BOTTOM_GAP;
 
-                self.header_view.setFrame(NSRect::new(
-                    NSPoint::new(pad_x, y),
-                    NSSize::new(inner_w, total_hdr_h),
-                ));
                 self.playlist_cover.setFrame(NSRect::new(
-                    NSPoint::new(0.0, 6.0 + top),
+                    NSPoint::new(pad_x, cover_y),
                     NSSize::new(art_sz, art_sz),
                 ));
-                let meta_x = art_sz + 20.0;
-                let meta_w = (inner_w - meta_x).max(100.0);
-                let title_sz = self
-                    .playlist_title_label
-                    .sizeThatFits(NSSize::new(meta_w, 120.0));
-                let bottom_y = 6.0 + top + art_sz;
-                let max_th = (bottom_y - 22.0 - 24.0).max(36.0);
-                let th = title_sz.height.ceil().min(max_th).max(36.0);
-                self.playlist_summary_label.setFrame(NSRect::new(
-                    NSPoint::new(meta_x, bottom_y - 18.0),
-                    NSSize::new(meta_w, 18.0),
-                ));
+                let meta_x = pad_x + art_sz + 20.0;
+                let meta_w = (w - pad_x - meta_x).max(100.0);
+                let bottom_y = cover_y + art_sz;
+                let acts_y = bottom_y - 30.0;
+                let summary_y = acts_y - acts_gap - 17.0;
+                let title_y = summary_y - summary_gap - title_h;
+
                 self.playlist_title_label.setFrame(NSRect::new(
-                    NSPoint::new(meta_x, bottom_y - 22.0 - th),
-                    NSSize::new(meta_w, th),
+                    NSPoint::new(meta_x, title_y),
+                    NSSize::new(meta_w, title_h),
                 ));
-                self.playlist_kind_label.setFrame(NSRect::new(
-                    NSPoint::new(meta_x, (bottom_y - 22.0 - th - 20.0).max(4.0 + top)),
-                    NSSize::new(meta_w, 16.0),
+                self.playlist_summary_label.setFrame(NSRect::new(
+                    NSPoint::new(meta_x, summary_y),
+                    NSSize::new(meta_w, 17.0),
                 ));
 
+                let play_w = (self.play_playlist_btn.fitting_width() + 20.0).max(58.0);
                 self.play_playlist_btn.setFrame(NSRect::new(
-                    NSPoint::new(0.0, hero_h + 8.0),
-                    NSSize::new(56.0, 56.0),
+                    NSPoint::new(meta_x, acts_y),
+                    NSSize::new(play_w, 30.0),
+                ));
+                let shuf_w = self.shuffle_playlist_btn.fitting_width() + 12.0;
+                self.shuffle_playlist_btn.setFrame(NSRect::new(
+                    NSPoint::new(meta_x + play_w + 4.0, acts_y),
+                    NSSize::new(shuf_w, 30.0),
                 ));
                 self.playlist_more_btn.setFrame(NSRect::new(
-                    NSPoint::new(70.0, hero_h + 20.0),
-                    NSSize::new(32.0, 32.0),
+                    NSPoint::new(meta_x + play_w + 4.0 + shuf_w + 2.0, acts_y + 1.0),
+                    NSSize::new(28.0, 28.0),
                 ));
-                y += total_hdr_h + 4.0;
+                total_hdr_h
             } else {
-                let mut x = 0.0;
-                let mut match_y = 62.0;
-                let mut hdr_h = 56.0;
+                let mut x = pad_x;
+                let mut match_y = HEADER_TOP_PAD;
+                let mut hdr_h = 0.0;
                 for btn in self.match_btns.iter().filter(|b| !b.isHidden()) {
-                    let w = (btn.fitting_width() + 20.0).min(inner_w);
-                    if x > 0.0 && x + w > inner_w {
-                        x = 0.0;
-                        match_y += 38.0;
+                    let bw = btn.fitting_width().min(inner_w);
+                    if x > pad_x && x + bw > pad_x + inner_w {
+                        x = pad_x;
+                        match_y += 60.0;
                     }
-                    btn.setFrame(NSRect::new(NSPoint::new(x, match_y), NSSize::new(w, 30.0)));
-                    x += w + 8.0;
-                    hdr_h = match_y + 38.0;
+                    btn.setFrame(NSRect::new(NSPoint::new(x, match_y), NSSize::new(bw, 48.0)));
+                    x += bw + 32.0;
+                    hdr_h = match_y + 48.0 + SEARCH_MATCH_BOTTOM_GAP;
                 }
-                self.header_view.setFrame(NSRect::new(
-                    NSPoint::new(pad_x, y),
-                    NSSize::new(inner_w, hdr_h),
-                ));
-                self.search_title_label.setFrame(NSRect::new(
-                    NSPoint::new(0.0, 4.0),
-                    NSSize::new(inner_w, 28.0),
-                ));
-                self.search_subtitle_label.setFrame(NSRect::new(
-                    NSPoint::new(0.0, 34.0),
-                    NSSize::new(inner_w, 18.0),
-                ));
-                y += hdr_h + 8.0;
+                hdr_h
             }
-        }
+        } else {
+            0.0
+        };
+        self.header_block_h.set(hdr_block_h);
 
         if !self.home.scroll.isHidden() {
             self.home.scroll.setFrame(NSRect::new(
@@ -2273,156 +2886,191 @@ impl MainPanel {
             self.home.layout();
         }
 
-        // Table vs Centered State
+        // Table vs loading skeleton vs left-aligned state
         if self.show_table.get() {
-            let col_hdr_h = 32.0;
-            self.col_header_view.setFrame(NSRect::new(
-                NSPoint::new(pad_x, y),
-                NSSize::new(inner_w, col_hdr_h),
+            let footer_h = if self.show_footer.get() { 48.0 } else { 0.0 };
+            let clip_h = (h - y - footer_h).max(0.0);
+            self.list_clip.setHidden(false);
+            self.list_clip.setFrame(NSRect::new(
+                NSPoint::new(0.0, y),
+                NSSize::new(w, clip_h),
             ));
-            let hdr_y = ((col_hdr_h - 15.0) * 0.5).round();
-            let (title_col_w, album_col_w) = track_flex_column_widths(inner_w + 4.0, hide_album);
-            self.col_hdr_num
-                .setFrame(NSRect::new(NSPoint::new(0.0, hdr_y), NSSize::new(32.0, 15.0)));
-            let clock_x = inner_w - 24.0;
-            self.col_hdr_clock.setFrame(NSRect::new(
-                NSPoint::new(clock_x, ((col_hdr_h - 16.0) * 0.5).round()),
-                NSSize::new(16.0, 16.0),
+
+            let scroll_x = (pad_x - TRACK_ROW_PAD_X).max(0.0);
+            let scroll_w = (w - scroll_x * 2.0).max(200.0);
+            let prev_inset = self.top_inset.get();
+            let new_inset = hdr_block_h + COL_HEADER_H + COL_HEADER_BOTTOM_GAP;
+            let was_at_top =
+                self.scroll_view.contentView().bounds().origin.y + prev_inset <= 1.0;
+
+            self.scroll_view.setFrame(NSRect::new(
+                NSPoint::new(scroll_x, 0.0),
+                NSSize::new(scroll_w, clip_h),
             ));
-            if hide_album {
-                self.col_hdr_title.setFrame(NSRect::new(
-                    NSPoint::new(38.0, hdr_y),
-                    NSSize::new(title_col_w, 15.0),
-                ));
-            } else {
-                self.col_hdr_title.setFrame(NSRect::new(
-                    NSPoint::new(38.0, hdr_y),
-                    NSSize::new(title_col_w - 4.0, 15.0),
-                ));
+            self.scroll_view.setContentInsets(NSEdgeInsets {
+                top: new_inset,
+                left: 0.0,
+                bottom: 0.0,
+                right: 0.0,
+            });
+            self.top_inset.set(new_inset);
+            if (new_inset - prev_inset).abs() > 0.5 && was_at_top {
+                self.scroll_view
+                    .contentView()
+                    .scrollToPoint(NSPoint::new(0.0, -new_inset));
+                self.scroll_view
+                    .reflectScrolledClipView(&self.scroll_view.contentView());
+            }
+
+            self.size_table_columns(scroll_w, hide_album);
+            let (title_w, artist_w, album_w) = track_flex_column_widths(scroll_w, hide_album);
+            let hdr_y = ((COL_HEADER_H - 14.0) * 0.5).round();
+            let title_x = TRACK_COL_INDEX_W + TRACK_ART_SZ + TRACK_GAP;
+            let artist_x = TRACK_COL_INDEX_W + title_w;
+            let album_x = artist_x + artist_w;
+            self.col_hdr_num.setFrame(NSRect::new(
+                NSPoint::new(TRACK_ROW_PAD_X, hdr_y),
+                NSSize::new(24.0, 14.0),
+            ));
+            self.col_hdr_title.setFrame(NSRect::new(
+                NSPoint::new(title_x, hdr_y),
+                NSSize::new((title_w - TRACK_ART_SZ - TRACK_GAP * 2.0).max(20.0), 14.0),
+            ));
+            self.col_hdr_artist.setFrame(NSRect::new(
+                NSPoint::new(artist_x, hdr_y),
+                NSSize::new((artist_w - TRACK_GAP).max(20.0), 14.0),
+            ));
+            if !hide_album {
                 self.col_hdr_album.setFrame(NSRect::new(
-                    NSPoint::new(40.0 + title_col_w, hdr_y),
-                    NSSize::new(album_col_w.min((inner_w - 40.0 - title_col_w - 30.0).max(40.0)), 15.0),
+                    NSPoint::new(album_x, hdr_y),
+                    NSSize::new((album_w - TRACK_GAP).max(20.0), 14.0),
                 ));
             }
+            self.col_hdr_time.setFrame(NSRect::new(
+                NSPoint::new(scroll_w - TRACK_ROW_PAD_X - 44.0, hdr_y),
+                NSSize::new(44.0, 14.0),
+            ));
             self.col_hdr_divider.setFrame(NSRect::new(
-                NSPoint::new(0.0, col_hdr_h - 1.0),
-                NSSize::new(inner_w, 1.0),
+                NSPoint::new(0.0, COL_HEADER_H - 1.0),
+                NSSize::new(scroll_w, 1.0),
             ));
-            y += col_hdr_h + 4.0;
-
-            let footer_h = if self.show_footer.get() { 44.0 } else { 0.0 };
-            let scroll_h = (h - y - footer_h - 8.0).max(0.0);
-            self.scroll_view.setFrame(NSRect::new(
-                NSPoint::new(pad_x - 4.0, y),
-                NSSize::new(inner_w + 8.0, scroll_h),
-            ));
-            self.size_table_columns(inner_w + 4.0, hide_album);
+            let scrolled = position_scroll_headers(
+                &self.scroll_view,
+                &self.list_clip,
+                &self.header_view,
+                &self.col_header_view,
+                self.is_playlist_mode.get(),
+                hdr_block_h,
+                new_inset,
+            );
+            self.set_header_scrolled(scrolled);
+            self.table_view.refresh_hover();
 
             if self.show_footer.get() {
-                let fy = y + scroll_h;
+                let fy = y + clip_h;
                 self.footer_view.setFrame(NSRect::new(
                     NSPoint::new(pad_x, fy),
                     NSSize::new(inner_w, footer_h),
                 ));
-                if self.footer_failed.get() {
-                    let lbl_w = self
-                        .footer_error_label
-                        .sizeThatFits(NSSize::new((inner_w - 110.0).max(80.0), 24.0))
-                        .width
-                        .ceil()
-                        .clamp(80.0, (inner_w - 110.0).max(80.0));
-                    let btn_w = 90.0;
-                    let tot = lbl_w + 10.0 + btn_w;
-                    let sx = ((inner_w - tot) * 0.5).round();
-                    self.footer_error_label.setFrame(NSRect::new(
-                        NSPoint::new(sx, ((footer_h - 16.0) * 0.5).round()),
-                        NSSize::new(lbl_w, 16.0),
-                    ));
-                    self.footer_retry_btn.setFrame(NSRect::new(
-                        NSPoint::new(sx + lbl_w + 10.0, 8.0),
-                        NSSize::new(btn_w, 28.0),
-                    ));
+                let lbl_max = if self.footer_failed.get() {
+                    (inner_w - 96.0).max(80.0)
                 } else {
-                    self.footer_spinner.setFrame(NSRect::new(
-                        NSPoint::new((inner_w - 18.0) * 0.5, 13.0),
-                        NSSize::new(18.0, 18.0),
+                    inner_w
+                };
+                let lbl_w = self
+                    .footer_label
+                    .sizeThatFits(NSSize::new(lbl_max, 24.0))
+                    .width
+                    .ceil()
+                    .clamp(40.0, lbl_max);
+                self.footer_label.setFrame(NSRect::new(
+                    NSPoint::new(0.0, ((footer_h - 17.0) * 0.5).round()),
+                    NSSize::new(lbl_w, 17.0),
+                ));
+                if self.footer_failed.get() {
+                    let btn_w = (self.footer_retry_btn.fitting_width() + 8.0).max(48.0);
+                    self.footer_retry_btn.setFrame(NSRect::new(
+                        NSPoint::new(lbl_w + 8.0, (footer_h - 28.0) * 0.5),
+                        NSSize::new(btn_w, 28.0),
                     ));
                 }
             }
         } else {
-            let state_h = (h - y - 12.0).max(160.0);
-            self.state_view.setFrame(NSRect::new(
-                NSPoint::new(pad_x, y),
-                NSSize::new(inner_w, state_h),
-            ));
-            let max_tw = (inner_w - 40.0).min(420.0);
-            let th = self
-                .state_title
-                .sizeThatFits(NSSize::new(max_tw, 100.0))
-                .height
-                .ceil()
-                .max(28.0);
-            let sh = self
-                .state_subtitle
-                .sizeThatFits(NSSize::new(max_tw, 120.0))
-                .height
-                .ceil()
-                .max(18.0);
-            let has_btn = !self.state_action_btn.isHidden();
-            let block_h = 52.0 + 12.0 + th + 6.0 + sh + if has_btn { 52.0 } else { 0.0 };
-            let mut cy = ((state_h - block_h) * 0.45).round().max(16.0);
-            self.state_icon.setFrame(NSRect::new(
-                NSPoint::new(((inner_w - 52.0) * 0.5).round(), cy),
-                NSSize::new(52.0, 52.0),
-            ));
-            self.state_spinner.setFrame(NSRect::new(
-                NSPoint::new(((inner_w - 28.0) * 0.5).round(), cy + 12.0),
-                NSSize::new(28.0, 28.0),
-            ));
-            cy += 58.0;
-            self.state_title.setFrame(NSRect::new(
-                NSPoint::new((inner_w - max_tw) * 0.5, cy),
-                NSSize::new(max_tw, th),
-            ));
-            cy += th + 6.0;
-            self.state_subtitle.setFrame(NSRect::new(
-                NSPoint::new((inner_w - max_tw) * 0.5, cy),
-                NSSize::new(max_tw, sh),
-            ));
-            cy += sh + 18.0;
-            if has_btn {
-                let bw = 112.0;
-                self.state_action_btn.setFrame(NSRect::new(
-                    NSPoint::new((inner_w - bw) * 0.5, cy),
-                    NSSize::new(bw, 34.0),
+            self.set_header_scrolled(false);
+            if !self.header_view.isHidden() {
+                self.list_clip.setHidden(false);
+                self.list_clip.setFrame(NSRect::new(
+                    NSPoint::new(0.0, y),
+                    NSSize::new(w, hdr_block_h),
                 ));
+                self.header_view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(w, hdr_block_h),
+                ));
+                y += hdr_block_h;
+            } else {
+                self.list_clip.setHidden(true);
             }
-        }
-
-        // Toast centered 16 pt above bottom edge
-        if !self.toast_view.isHidden() {
-            let tsz = self
-                .toast_label
-                .sizeThatFits(NSSize::new((w - 64.0).max(120.0), 40.0));
-            let tw = (tsz.width.ceil() + 36.0).clamp(110.0, (w - 32.0).max(110.0));
-            let th = 36.0;
-            self.toast_view.setFrame(NSRect::new(
-                NSPoint::new(((w - tw) * 0.5).round(), (h - th - 16.0).max(8.0)),
-                NSSize::new(tw, th),
-            ));
-            self.toast_label.setFrame(NSRect::new(
-                NSPoint::new(14.0, ((th - 17.0) * 0.5).round()),
-                NSSize::new((tw - 28.0).max(40.0), 17.0),
-            ));
+            if self.is_loading.get() {
+                self.skeleton_view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, y),
+                    NSSize::new(w, (h - y).max(0.0)),
+                ));
+                self.skeleton_view.layout_headings();
+                self.skeleton_view.setNeedsDisplay(true);
+            } else {
+                let state_h = (h - y - 12.0).max(120.0);
+                self.state_view.setFrame(NSRect::new(
+                    NSPoint::new(pad_x, y),
+                    NSSize::new(inner_w, state_h),
+                ));
+                let max_tw = inner_w.min(380.0);
+                let top_gap = if self.header_view.isHidden() { 72.0 } else { 0.0 };
+                let th = self
+                    .state_title
+                    .sizeThatFits(NSSize::new(max_tw, 100.0))
+                    .height
+                    .ceil()
+                    .max(20.0);
+                let sh = self
+                    .state_subtitle
+                    .sizeThatFits(NSSize::new(max_tw, 120.0))
+                    .height
+                    .ceil()
+                    .max(18.0);
+                let mut cy = top_gap;
+                self.state_title.setFrame(NSRect::new(
+                    NSPoint::new(0.0, cy),
+                    NSSize::new(max_tw, th),
+                ));
+                cy += th + 6.0;
+                self.state_subtitle.setFrame(NSRect::new(
+                    NSPoint::new(0.0, cy),
+                    NSSize::new(max_tw, sh),
+                ));
+                cy += sh + 16.0;
+                if !self.state_action_btn.isHidden() {
+                    let is_text = self.state_action_is_text.get();
+                    let pad = if is_text { 0.0 } else { 20.0 };
+                    let min_w = if is_text { 40.0 } else { 64.0 };
+                    let bw = (self.state_action_btn.fitting_width() + pad).clamp(min_w, max_tw);
+                    let bx = if is_text { -4.0 } else { 0.0 };
+                    self.state_action_btn.setFrame(NSRect::new(
+                        NSPoint::new(bx, cy),
+                        NSSize::new(bw, 30.0),
+                    ));
+                }
+            }
         }
     }
 
     fn size_table_columns(&self, avail_w: f64, hide_album: bool) {
         let cols = self.table_view.tableColumns();
-        let (title_w, album_w) = track_flex_column_widths(avail_w, hide_album);
+        let (title_w, artist_w, album_w) = track_flex_column_widths(avail_w, hide_album);
         for col in cols.iter() {
             match col.identifier().to_string().as_str() {
                 "title" => col.setWidth(title_w),
+                "artist" => col.setWidth(artist_w),
                 "album" if !hide_album => col.setWidth(album_w),
                 _ => {}
             }
@@ -2436,51 +3084,60 @@ impl MainPanel {
         let ax_changed = self.last_increase_contrast.get() != cur_contrast
             || self.last_reduce_motion.get() != cur_reduce_motion;
         if self.last_increase_contrast.get() != cur_contrast {
-            self.col_hdr_num.setTextColor(Some(&color_subdued()));
-            self.col_hdr_title.setTextColor(Some(&color_subdued()));
-            self.col_hdr_album.setTextColor(Some(&color_subdued()));
-            if let Some(img) = symbol_with_color(
-                "clock",
-                13.0,
-                unsafe { NSFontWeightSemibold },
-                &color_subdued(),
-            ) {
-                self.col_hdr_clock.setImage(Some(&img));
-            }
-            self.col_hdr_divider.set_background(Some(color_divider()));
-            self.playlist_kind_label.setTextColor(Some(&color_subdued()));
-            self.footer_error_label.setTextColor(Some(&color_subdued()));
+            self.col_hdr_num.setTextColor(Some(&ink2()));
+            self.col_hdr_title.setTextColor(Some(&ink2()));
+            self.col_hdr_artist.setTextColor(Some(&ink2()));
+            self.col_hdr_album.setTextColor(Some(&ink2()));
+            self.col_hdr_time.setTextColor(Some(&ink2()));
+            self.col_hdr_divider.set_background(Some(hairline()));
+            self.banner_top_line.set_background(Some(hairline()));
+            self.banner_bottom_line.set_background(Some(hairline()));
+            self.playlist_kind_label.setTextColor(Some(&ink2()));
+            self.footer_label.setTextColor(Some(&ink2()));
             self.playlist_cover.setNeedsDisplay(true);
+            self.skeleton_view.layout_headings();
+            self.skeleton_view.setNeedsDisplay(true);
+            self.table_view.ivars().highlight.update_appearance(&self.table_view);
         }
         self.last_increase_contrast.set(cur_contrast);
         self.last_reduce_motion.set(cur_reduce_motion);
 
         // Menu target capabilities
+        let write_caps = (app.write_enabled, app.can_write_playlists());
+        let write_caps_changed = self.last_write_caps.replace(write_caps) != write_caps;
         {
-            let mt = self.menu_target.ivars();
-            mt.write_enabled.set(app.write_enabled);
-            mt.can_write.set(app.can_write_playlists());
-            *mt.writable_playlists.borrow_mut() = app
-                .writable_playlists()
-                .into_iter()
-                .cloned()
-                .collect();
+            self.menus.sync(app);
+            let td = self.table_delegate.ivars();
+            td.write_enabled.set(write_caps.0);
+            td.can_write.set(write_caps.1);
         }
 
         // 1. Banner
         if let Some(b) = &app.banner {
             self.has_banner.set(true);
             self.banner_view.setHidden(false);
-            let (bg, border) = match b.kind {
-                BannerKind::Info => (color_elevated(), color_divider()),
-                BannerKind::Warning => (color_highlight(), color_divider()),
-                BannerKind::Error => (color_inline_error_bg(), color_inline_error_border()),
-            };
-            self.banner_view.set_background(Some(bg));
-            self.banner_view.set_border(Some(border), 1.0);
+            let is_info = matches!(b.kind, BannerKind::Info);
+            if self.banner_is_info.replace(is_info) != is_info || ax_changed {
+                let sym = if is_info {
+                    "info.circle"
+                } else {
+                    "exclamationmark.triangle"
+                };
+                let color = if is_info { ink2() } else { ink() };
+                set_tinted_symbol(
+                    &self.banner_icon,
+                    sym,
+                    14.0,
+                    unsafe { NSFontWeightRegular },
+                    &color,
+                );
+            }
+            self.banner_top_line.set_background(Some(hairline()));
+            self.banner_bottom_line.set_background(Some(hairline()));
+            *self.banner_text.borrow_mut() = b.message.clone();
             self.banner_label
                 .setStringValue(&NSString::from_str(&b.message));
-            self.banner_label.setTextColor(Some(&color_text()));
+            self.banner_label.setTextColor(Some(&ink()));
 
             if let Some(act) = &b.action {
                 self.has_banner_action.set(true);
@@ -2493,7 +3150,7 @@ impl MainPanel {
                             .set_on_click(move || send(Message::StartSignIn));
                     }
                     BannerAction::RetryPlaylistMutation { playlist_id } => {
-                        self.banner_action_btn.set_label_text("Try Again");
+                        self.banner_action_btn.set_label_text("Try again");
                         let pid = playlist_id.clone();
                         let send = self.send.clone();
                         self.banner_action_btn.set_on_click(move || {
@@ -2510,8 +3167,16 @@ impl MainPanel {
         } else {
             self.has_banner.set(false);
             self.has_banner_action.set(false);
+            self.banner_text.borrow_mut().clear();
             self.banner_view.setHidden(true);
         }
+
+        let page_key = match (app.catalog.last(), &app.sidebar_selection) {
+            (Some(view), _) => PageKey::Catalog(view.generation.0),
+            (None, SidebarSelection::Home) => PageKey::Home,
+            (None, SidebarSelection::Search) => PageKey::Search(app.search_gen.0),
+            (None, SidebarSelection::Playlist(pid)) => PageKey::Playlist(pid.clone()),
+        };
 
         // 2. Main content based on sidebar_selection
         let current_vid = app.now_playing().map(|e| e.song.video_id.clone());
@@ -2522,28 +3187,39 @@ impl MainPanel {
 
         let mut new_rows: Vec<TrackRowModel> = Vec::new();
         let mut is_loading = false;
+        let mut loading_kind = SkeletonKind::Tracks;
+        let mut loading_ax = String::new();
+        let mut state_announce: Option<(String, String)> = None;
         let mut source = None;
         let mut show_home = false;
 
         if app.catalog.is_empty() {
-            self.is_catalog_mode.set(false);
-            self.back_btn.setHidden(true);
             self.playlist_kind_label.setStringValue(ns_string!("Playlist"));
-            self.play_playlist_btn.set_symbol("play.fill", 20.0, "Play playlist");
+            self.play_playlist_btn.set_label_text("Play");
+            self.play_playlist_btn
+                .setAccessibilityLabel(Some(ns_string!("Play playlist")));
+            self.play_playlist_btn.setToolTip(Some(ns_string!("Play playlist")));
             let send = self.send.clone();
             self.play_playlist_btn.set_on_click(move || send(Message::PlayPlaylist));
+            self.shuffle_playlist_btn
+                .setAccessibilityLabel(Some(ns_string!("Shuffle playlist")));
+            self.shuffle_playlist_btn
+                .setToolTip(Some(ns_string!("Shuffle playlist")));
+            let send = self.send.clone();
+            self.shuffle_playlist_btn.set_on_click(move || {
+                send(Message::SetShuffle(true));
+                send(Message::PlayPlaylist);
+            });
         }
 
         match (app.catalog.last(), &app.sidebar_selection) {
             (Some(view), _) => {
                 self.is_playlist_mode.set(true);
-                self.is_catalog_mode.set(true);
                 self.set_search_header_widgets(false);
                 self.set_playlist_header_widgets(true);
                 self.playlist_more_btn.setHidden(true);
-                self.back_btn.setHidden(false);
                 self.header_view.setHidden(false);
-                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+                *self.menus.open_playlist.borrow_mut() = None;
 
                 let kind = view.request.kind();
                 let page = match &view.content {
@@ -2558,28 +3234,35 @@ impl MainPanel {
                 self.art_cache.bind_art_sized(&self.playlist_cover, thumbnail, 544, ArtFallbackKind::Playlist);
                 self.playlist_kind_label.setStringValue(&NSString::from_str(kind.label()));
                 self.playlist_title_label.setStringValue(&NSString::from_str(view.title()));
-                self.playlist_title_label.setTextColor(Some(&color_text()));
-                let summary = page.map(|page| {
-                    let count = page.songs.len();
-                    let unit = if count == 1 { "song" } else { "songs" };
-                    match &page.target.subtitle {
-                        Some(sub) => format!("{sub} • {count} {unit}"),
-                        None => format!("{count} {unit}"),
-                    }
-                });
+                self.playlist_title_label.setTextColor(Some(&ink()));
+                let summary = page.map(format_catalog_facts);
                 self.playlist_summary_label
                     .setStringValue(&NSString::from_str(summary.as_deref().unwrap_or("")));
-                self.playlist_summary_label.setTextColor(Some(&color_subdued()));
-                let play_label = match kind {
-                    CatalogKind::Artist => "Play artist",
-                    CatalogKind::Album => "Play album",
+                self.playlist_summary_label.setTextColor(Some(&ink2()));
+                let (play_label, shuffle_label) = match kind {
+                    CatalogKind::Artist => ("Play artist", "Shuffle artist"),
+                    CatalogKind::Album => ("Play album", "Shuffle album"),
                 };
-                self.play_playlist_btn.set_symbol("play.fill", 20.0, play_label);
+                self.play_playlist_btn.set_label_text("Play");
+                self.play_playlist_btn
+                    .setAccessibilityLabel(Some(&NSString::from_str(play_label)));
+                self.play_playlist_btn
+                    .setToolTip(Some(&NSString::from_str(play_label)));
                 let send = self.send.clone();
                 self.play_playlist_btn.set_on_click(move || send(Message::PlayCatalog));
+                self.shuffle_playlist_btn
+                    .setAccessibilityLabel(Some(&NSString::from_str(shuffle_label)));
+                self.shuffle_playlist_btn
+                    .setToolTip(Some(&NSString::from_str(shuffle_label)));
+                let send = self.send.clone();
+                self.shuffle_playlist_btn.set_on_click(move || {
+                    send(Message::SetShuffle(true));
+                    send(Message::PlayCatalog);
+                });
                 self.play_playlist_btn.set_loading(false);
-                self.play_playlist_btn
-                    .setEnabled(page.is_some_and(|page| !page.songs.is_empty()));
+                let has_songs = page.is_some_and(|page| !page.songs.is_empty());
+                self.play_playlist_btn.setEnabled(has_songs);
+                self.shuffle_playlist_btn.setEnabled(has_songs);
                 self.show_footer.set(false);
                 self.footer_view.setHidden(true);
                 cont_hook.borrow_mut().eligible_is_search = None;
@@ -2587,43 +3270,48 @@ impl MainPanel {
                 match &view.content {
                     CatalogContent::Loading => {
                         is_loading = true;
-                        self.play_playlist_btn.set_loading(true);
+                        loading_kind = SkeletonKind::Tracks;
+                        loading_ax = format!("Loading {}", view.title());
                         self.show_table.set(false);
-                        self.show_state_card(None, true, &format!("Loading “{}”…", view.title()), "", None);
+                        self.state_view.setHidden(true);
                     }
                     CatalogContent::Error(error) => {
                         self.show_table.set(false);
-                        let not_found = format!("Couldn’t find “{}”", view.title());
-                        let (title, sub) = match error {
-                            CatalogErrorKind::Network => (
-                                "Can’t reach YouTube Music",
-                                "Check your connection and try again.",
-                            ),
-                            CatalogErrorKind::UnreadableResponse => (
-                                "This page isn’t working right now",
-                                "YouTube Music sent a page this version can’t read.",
-                            ),
+                        let not_found = format!("Couldn't find \"{}\"", view.title());
+                        let (title, sub, action): (&str, &str, Option<StateAction<'_>>) = match error {
+                            CatalogErrorKind::Network => {
+                                let send = self.send.clone();
+                                (
+                                    "Can't reach YouTube Music",
+                                    "Check your connection and try again. Anything already playing will keep going.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::RetryCatalog)))),
+                                )
+                            }
+                            CatalogErrorKind::UnreadableResponse => {
+                                let send = self.send.clone();
+                                (
+                                    "This page isn't working right now",
+                                    "YouTube Music sent a page this version can't read.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::RetryCatalog)))),
+                                )
+                            }
                             CatalogErrorKind::NotFound => (
                                 not_found.as_str(),
                                 "YouTube Music has no page that matches this name.",
+                                None,
                             ),
                         };
-                        let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
-                            title,
-                            sub,
-                            Some(("Try Again", Box::new(move || send(Message::RetryCatalog)))),
-                        );
+                        state_announce = Some((
+                            format!("catalog_err:{}:{error:?}", view.generation.0),
+                            format!("{title}. {sub}"),
+                        ));
+                        self.show_state_view(title, sub, action);
                     }
                     CatalogContent::Loaded(page) if page.songs.is_empty() => {
                         self.show_table.set(false);
-                        self.show_state_card(
-                            Some("music.note.list"),
-                            false,
+                        self.show_state_view(
                             "No songs here",
-                            "YouTube Music doesn’t list any songs on this page.",
+                            "YouTube Music doesn't list any songs on this page.",
                             None,
                         );
                     }
@@ -2649,7 +3337,7 @@ impl MainPanel {
             }
             (None, SidebarSelection::Home) => {
                 self.is_playlist_mode.set(false);
-                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
+                *self.menus.open_playlist.borrow_mut() = None;
                 self.set_search_header_widgets(false);
                 self.header_view.setHidden(true);
                 self.show_table.set(false);
@@ -2659,32 +3347,26 @@ impl MainPanel {
                 match &app.home {
                     HomeState::Idle | HomeState::Loading => {
                         is_loading = true;
-                        self.show_state_card(
-                            None,
-                            true,
-                            "Loading Home",
-                            "Checking what’s trending on YouTube Music.",
-                            None,
-                        );
+                        loading_kind = SkeletonKind::Home;
+                        loading_ax = "Loading Home".to_string();
+                        self.state_view.setHidden(true);
                     }
                     HomeState::Error(kind) => {
                         let (title, sub) = match kind {
                             SearchErrorKind::Network => (
-                                "Can’t reach YouTube Music",
-                                "Check your connection and try again.",
+                                "Can't reach YouTube Music",
+                                "Check your connection and try again. Anything already playing will keep going.",
                             ),
                             SearchErrorKind::UnreadableResponse => (
-                                "Home isn’t working right now",
-                                "YouTube Music sent a page this version can’t read.",
+                                "Home isn't working right now",
+                                "YouTube Music sent a page this version can't read.",
                             ),
                         };
                         let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
+                        self.show_state_view(
                             title,
                             sub,
-                            Some(("Try Again", Box::new(move || send(Message::LoadHome)))),
+                            Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::LoadHome)))),
                         );
                     }
                     HomeState::Loaded(_) => {
@@ -2700,38 +3382,16 @@ impl MainPanel {
             }
             (None, SidebarSelection::Search) => {
                 self.is_playlist_mode.set(false);
-                *self.menu_target.ivars().target_playlist.borrow_mut() = None;
-                let query = match &app.search {
-                    SearchState::Idle => None,
-                    SearchState::Loading { query }
-                    | SearchState::Error { query, .. }
-                    | SearchState::Loaded { query, .. } => Some(query),
-                };
+                *self.menus.open_playlist.borrow_mut() = None;
                 let has_matches = !app.search_matches.is_empty();
-                let has_songs = matches!(&app.search, SearchState::Loaded { results, .. } if !results.is_empty());
-                let show_header = has_matches || has_songs;
-                self.set_search_header_widgets(show_header);
-                self.header_view.setHidden(!show_header);
-                if let Some(query) = query.filter(|_| show_header) {
-                    self.search_title_label.setStringValue(if has_songs {
-                        ns_string!("Songs")
-                    } else {
-                        ns_string!("Matches")
-                    });
-                    self.search_subtitle_label.setStringValue(&NSString::from_str(&format!(
-                        "Results for “{query}”"
-                    )));
-                    self.search_subtitle_label.setTextColor(Some(&color_subdued()));
-                }
+                self.set_search_header_widgets(has_matches);
+                self.header_view.setHidden(!has_matches);
                 for (i, btn) in self.match_btns.iter().enumerate() {
                     let Some(target) = app.search_matches.get(i) else {
                         btn.setHidden(true);
                         continue;
                     };
-                    btn.set_label_text(&format!("{} · {}", target.title, target.kind.label()));
-                    let ax = format!("Go to {} {}", target.kind.label().to_lowercase(), target.title);
-                    btn.setAccessibilityLabel(Some(&NSString::from_str(&ax)));
-                    btn.setToolTip(target.subtitle.as_deref().map(NSString::from_str).as_deref());
+                    btn.bind(target, &self.art_cache);
                     btn.setHidden(false);
                     let request = CatalogRequest::Browse(target.clone());
                     let send = self.send.clone();
@@ -2748,15 +3408,11 @@ impl MainPanel {
                     }
                     SearchState::Loading { query } => {
                         is_loading = true;
+                        loading_kind = SkeletonKind::Tracks;
+                        loading_ax = format!("Searching for \"{query}\"");
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        self.show_state_card(
-                            None,
-                            true,
-                            &format!("Searching for “{query}”…"),
-                            "Checking YouTube Music’s catalog.",
-                            None,
-                        );
+                        self.state_view.setHidden(true);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     SearchState::Error { kind, .. } => {
@@ -2764,21 +3420,19 @@ impl MainPanel {
                         self.show_footer.set(false);
                         let (title, sub) = match kind {
                             SearchErrorKind::Network => (
-                                "Can’t reach YouTube Music",
-                                "Check your connection and try again.",
+                                "Can't reach YouTube Music",
+                                "Check your connection and try again. Anything already playing will keep going.",
                             ),
                             SearchErrorKind::UnreadableResponse => (
-                                "Search isn’t working right now",
-                                "YouTube Music sent results this version can’t read.",
+                                "Search isn't working right now",
+                                "YouTube Music sent results this version can't read.",
                             ),
                         };
                         let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
+                        self.show_state_view(
                             title,
                             sub,
-                            Some(("Try Again", Box::new(move || send(Message::RetrySearch)))),
+                            Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::RetrySearch)))),
                         );
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
@@ -2791,11 +3445,9 @@ impl MainPanel {
                         if results.is_empty() {
                             self.show_table.set(false);
                             self.show_footer.set(false);
-                            self.show_state_card(
-                                Some("magnifyingglass"),
-                                false,
+                            self.show_state_view(
                                 "No songs found",
-                                &format!("No tracks matched “{query}”."),
+                                &format!("Nothing matched \"{query}\". Check the spelling or try fewer words."),
                                 None,
                             );
                             cont_hook.borrow_mut().eligible_is_search = None;
@@ -2836,10 +3488,10 @@ impl MainPanel {
                 self.header_view.setHidden(false);
 
                 let summary = app.playlists().iter().find(|p| &p.id == pid);
-                let (title, subtitle) = app.window_title_and_subtitle();
+                let (title, fallback_sub) = app.window_title_and_subtitle();
                 let writable = summary.is_some_and(|s| s.writable) && app.can_write_playlists();
-                *self.menu_target.ivars().target_playlist.borrow_mut() =
-                    Some((pid.clone(), title.clone(), writable));
+                *self.menus.open_playlist.borrow_mut() =
+                    Some(OpenPlaylist { id: pid.clone(), title: title.clone(), writable });
 
                 self.art_cache.bind_art_sized(
                     &self.playlist_cover,
@@ -2849,63 +3501,77 @@ impl MainPanel {
                 );
                 self.playlist_title_label
                     .setStringValue(&NSString::from_str(&title));
-                self.playlist_title_label.setTextColor(Some(&color_text()));
-                self.playlist_summary_label.setStringValue(&NSString::from_str(
-                    subtitle.as_deref().unwrap_or(""),
-                ));
-                self.playlist_summary_label.setTextColor(Some(&color_subdued()));
+                self.playlist_title_label.setTextColor(Some(&ink()));
+                let facts = summary
+                    .map(|s| format_playlist_facts(s, app.playlist_content()))
+                    .or(fallback_sub);
+                self.playlist_summary_label
+                    .setStringValue(&NSString::from_str(facts.as_deref().unwrap_or("")));
+                self.playlist_summary_label.setTextColor(Some(&ink2()));
 
                 match app.playlist_content() {
                     None | Some(PlaylistContentState::Loading) => {
                         is_loading = true;
+                        loading_kind = SkeletonKind::Tracks;
+                        loading_ax = format!("Loading {title}");
                         self.play_playlist_btn.setEnabled(false);
-                        self.play_playlist_btn.set_loading(true);
+                        self.shuffle_playlist_btn.setEnabled(false);
+                        self.play_playlist_btn.set_loading(false);
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        self.show_state_card(
-                            None,
-                            true,
-                            "Loading playlist…",
-                            "",
-                            None,
-                        );
+                        self.state_view.setHidden(true);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     Some(PlaylistContentState::Error(err)) => {
                         self.play_playlist_btn.setEnabled(false);
+                        self.shuffle_playlist_btn.setEnabled(false);
                         self.play_playlist_btn.set_loading(false);
                         self.show_table.set(false);
                         self.show_footer.set(false);
-                        let (et, es) = match err {
-                            PlaylistLoadError::Network => (
-                                "Couldn’t load this playlist",
-                                "Check your connection and try again.",
-                            ),
-                            PlaylistLoadError::AuthExpired => (
-                                "Reconnect your Google account",
-                                "Your access expired or was removed.",
-                            ),
-                            PlaylistLoadError::QuotaExceeded => (
-                                "YouTube request limit reached",
-                                "Try again later.",
-                            ),
+                        let (et, es, action): (&str, &str, Option<StateAction<'_>>) = match err {
+                            PlaylistLoadError::Network => {
+                                let send = self.send.clone();
+                                (
+                                    "Couldn't load this playlist",
+                                    "Check your connection and try again. Anything already playing will keep going.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::Reload)))),
+                                )
+                            }
+                            PlaylistLoadError::AuthExpired => {
+                                let send = self.send.clone();
+                                (
+                                    "Reconnect your Google account",
+                                    "Your access expired or was removed.",
+                                    Some(("Reconnect", ButtonStyle::SolidPill, Box::new(move || send(Message::StartSignIn)))),
+                                )
+                            }
+                            PlaylistLoadError::QuotaExceeded => {
+                                let send = self.send.clone();
+                                (
+                                    "YouTube request limit reached",
+                                    "Try again later.",
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::Reload)))),
+                                )
+                            }
                             PlaylistLoadError::NotFound => (
                                 "Playlist not found",
                                 "It may have been deleted on YouTube.",
+                                None,
                             ),
-                            PlaylistLoadError::Other(msg) => (
-                                "Couldn’t load this playlist",
-                                msg.as_str(),
-                            ),
+                            PlaylistLoadError::Other(msg) => {
+                                let send = self.send.clone();
+                                (
+                                    "Couldn't load this playlist",
+                                    msg.as_str(),
+                                    Some(("Try again", ButtonStyle::SolidPill, Box::new(move || send(Message::Reload)))),
+                                )
+                            }
                         };
-                        let send = self.send.clone();
-                        self.show_state_card(
-                            Some("exclamationmark.triangle"),
-                            false,
-                            et,
-                            es,
-                            Some(("Try Again", Box::new(move || send(Message::Reload)))),
-                        );
+                        state_announce = Some((
+                            format!("pl_err:{}:{}:{err:?}", app.playlist_view_gen.0, pid.0),
+                            format!("{et}. {es}"),
+                        ));
+                        self.show_state_view(et, es, action);
                         cont_hook.borrow_mut().eligible_is_search = None;
                     }
                     Some(PlaylistContentState::Loaded {
@@ -2916,19 +3582,32 @@ impl MainPanel {
                         let has_playable = entries
                             .iter()
                             .any(|e| matches!(e.kind, PlaylistItemKind::Playable(_)));
-                        let is_paginating = matches!(continuation, ContinuationState::Loading { .. });
                         self.play_playlist_btn.setEnabled(has_playable);
-                        self.play_playlist_btn.set_loading(is_paginating);
+                        self.shuffle_playlist_btn.setEnabled(has_playable);
+                        self.play_playlist_btn.set_loading(false);
 
                         if entries.is_empty() {
                             self.show_table.set(false);
                             self.show_footer.set(false);
-                            self.show_state_card(
-                                Some("music.note.list"),
-                                false,
-                                "This playlist is empty",
-                                "Find songs with search, then use Add to Playlist.",
-                                None,
+                            let focus = self.on_focus_search.clone();
+                            let title_txt = "This playlist is empty";
+                            let sub_txt = "Find songs with search, then use Add to playlist.";
+                            state_announce = Some((
+                                format!("pl_empty:{}:{}", app.playlist_view_gen.0, pid.0),
+                                format!("{title_txt}. {sub_txt}"),
+                            ));
+                            self.show_state_view(
+                                title_txt,
+                                sub_txt,
+                                Some((
+                                    "Search",
+                                    ButtonStyle::Text,
+                                    Box::new(move || {
+                                        if let Some(cb) = focus.borrow().as_ref() {
+                                            cb();
+                                        }
+                                    }),
+                                )),
                             );
                             cont_hook.borrow_mut().eligible_is_search = None;
                         } else {
@@ -2952,19 +3631,31 @@ impl MainPanel {
         }
 
         self.home.set_visible(show_home);
+        self.is_loading.set(is_loading);
 
-        // 250 ms spinner delay handling
+        // announce page-replacing states that app.rs does not already announce, once per transition
+        if let Some((key, announcement)) = state_announce {
+            if self.last_announced_state.borrow().as_deref() != Some(key.as_str()) {
+                *self.last_announced_state.borrow_mut() = Some(key);
+                self.announce(&announcement);
+            }
+        } else if !is_loading {
+            self.last_announced_state.borrow_mut().take();
+        }
+
+        // 250 ms loading skeleton delay so fast pages never flash
         if is_loading {
+            self.skeleton_view.configure(loading_kind, &loading_ax);
+            *self.loading_label.borrow_mut() = loading_ax;
             if self.loading_since.get().is_none() {
                 self.loading_since.set(Some(Instant::now()));
-                unsafe { self.state_spinner.stopAnimation(None) };
-                self.state_spinner.setHidden(true);
+                self.skeleton_view.setHidden(true);
                 if let Some(old) = self.spinner_timer.borrow_mut().take() {
                     old.invalidate();
                 }
                 let timer = unsafe {
                     NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                        0.26,
+                        0.25,
                         &*self.observer,
                         sel!(spinnerTimerFired:),
                         None,
@@ -2977,16 +3668,15 @@ impl MainPanel {
                 .get()
                 .is_some_and(|t| t.elapsed().as_millis() >= 250)
             {
-                self.state_spinner.setHidden(false);
-                unsafe { self.state_spinner.startAnimation(None) };
+                self.skeleton_view.setHidden(false);
             }
         } else {
             self.loading_since.set(None);
+            self.loading_label.borrow_mut().clear();
             if let Some(old) = self.spinner_timer.borrow_mut().take() {
                 old.invalidate();
             }
-            unsafe { self.state_spinner.stopAnimation(None) };
-            self.state_spinner.setHidden(true);
+            self.skeleton_view.setHidden(true);
         }
 
         let delegate = self.table_delegate.ivars();
@@ -2997,6 +3687,7 @@ impl MainPanel {
                 cache.account_gen = Some(app.account_gen);
             }
         }
+        let mut reset_scroll = false;
         let same_view = *delegate.source.borrow() == source;
         *delegate.source.borrow_mut() = source;
         if !self.show_table.get() {
@@ -3013,16 +3704,18 @@ impl MainPanel {
                 Some(PlaylistContentState::Loaded { entries, .. }),
             ) = (&app.sidebar_selection, app.playlist_content())
         {
+            reset_scroll = !same_view;
             self.render_playlist_rows(
                 entries,
                 pid,
                 app,
                 same_view,
-                ax_changed,
+                ax_changed || write_caps_changed,
                 current_vid.as_ref(),
                 is_playing,
             );
-        } else if !same_view || ax_changed || *delegate.rows.borrow() != new_rows {
+        } else if !same_view || ax_changed || write_caps_changed || *delegate.rows.borrow() != new_rows {
+            reset_scroll = !same_view;
             let selected = same_view.then(|| collect_selected_rows(&self.table_view));
             *delegate.rows.borrow_mut() = new_rows;
             self.table_view.reloadData();
@@ -3036,11 +3729,28 @@ impl MainPanel {
                     .selectRowIndexes_byExtendingSelection(&index_set(&valid), false);
             } else {
                 unsafe { self.table_view.deselectAll(None) };
-                self.table_view.scrollRowToVisible(0);
             }
         }
 
         self.layout();
+        if reset_scroll {
+            let inset = self.top_inset.get();
+            self.scroll_view
+                .contentView()
+                .scrollToPoint(NSPoint::new(0.0, -inset));
+            self.scroll_view
+                .reflectScrolledClipView(&self.scroll_view.contentView());
+            let scrolled = position_scroll_headers(
+                &self.scroll_view,
+                &self.list_clip,
+                &self.header_view,
+                &self.col_header_view,
+                self.is_playlist_mode.get(),
+                self.header_block_h.get(),
+                inset,
+            );
+            self.set_header_scrolled(scrolled);
+        }
         // Batch updates and restoring the scroll anchor can expose a temporary
         // bottom row. Check continuation against the final viewport.
         let check_bounds = {
@@ -3051,6 +3761,12 @@ impl MainPanel {
         if check_bounds && let Some(cb) = self.observer.ivars().on_bounds_changed.borrow().as_ref()
         {
             cb();
+        }
+        let prev_page = self.last_page_key.replace(Some(page_key.clone()));
+        if prev_page.is_some_and(|prev| prev != page_key)
+            && let Some(layer) = self.view.layer()
+        {
+            add_content_enter(&layer);
         }
     }
 
@@ -3081,7 +3797,8 @@ impl MainPanel {
                 }
             }
             let origin = self.scroll_view.contentView().bounds().origin;
-            let top = tv.rowAtPoint(origin);
+            let sample_y = (origin.y + COL_HEADER_H).max(0.0);
+            let top = tv.rowAtPoint(NSPoint::new(origin.x, sample_y));
             if let Some(item) = usize::try_from(top)
                 .ok()
                 .and_then(|idx| rows.get(idx))
@@ -3103,7 +3820,6 @@ impl MainPanel {
         if !same_view {
             tv.reloadData();
             unsafe { tv.deselectAll(None) };
-            tv.scrollRowToVisible(0);
             return;
         }
 
@@ -3171,19 +3887,20 @@ impl MainPanel {
                 );
             }
             let rows = self.table_delegate.ivars().rows.borrow();
+            let hovered_row = tv.ivars().highlight.hovered_row();
             for &idx in &edits.changed {
                 if let Some(rv) = tv.rowViewAtRow_makeIfNecessary(idx as isize, false)
                     && let Some(view) = rv.downcast_ref::<TrackRowView>()
                 {
-                    view.bind(&rows[idx]);
+                    view.bind(&rows[idx], hovered_row == Some(idx as isize));
                 }
             }
         }
     }
 
     fn set_search_header_widgets(&self, show: bool) {
-        self.search_title_label.setHidden(!show);
-        self.search_subtitle_label.setHidden(!show);
+        self.search_title_label.setHidden(true);
+        self.search_subtitle_label.setHidden(true);
         if !show {
             for btn in &self.match_btns {
                 btn.setHidden(true);
@@ -3196,46 +3913,36 @@ impl MainPanel {
 
     fn set_playlist_header_widgets(&self, show: bool) {
         self.playlist_cover.setHidden(!show);
-        self.playlist_kind_label.setHidden(!show);
+        self.playlist_kind_label.setHidden(true);
         self.playlist_title_label.setHidden(!show);
         self.playlist_summary_label.setHidden(!show);
         self.play_playlist_btn.setHidden(!show);
+        self.shuffle_playlist_btn.setHidden(!show);
         self.playlist_more_btn.setHidden(!show);
     }
 
-    fn show_state_card(
+    fn show_state_view(
         &self,
-        symbol: Option<&str>,
-        _spinning: bool,
         title: &str,
         subtitle: &str,
-        action: Option<(&str, Box<dyn Fn()>)>,
+        action: Option<StateAction<'_>>,
     ) {
         self.state_view.setHidden(false);
-        if let Some(sym) = symbol {
-            self.state_icon.setHidden(false);
-            if let Some(img) = symbol_with_color(
-                sym,
-                38.0,
-                unsafe { NSFontWeightSemibold },
-                &color_subdued(),
-            ) {
-                self.state_icon.setImage(Some(&img));
-            }
-        } else {
-            self.state_icon.setHidden(true);
-        }
         self.state_title.setStringValue(&NSString::from_str(title));
-        self.state_title.setTextColor(Some(&color_text()));
+        self.state_title.setTextColor(Some(&ink()));
         self.state_subtitle
             .setStringValue(&NSString::from_str(subtitle));
-        self.state_subtitle.setTextColor(Some(&color_subdued()));
+        self.state_subtitle.setTextColor(Some(&ink2()));
 
-        if let Some((btn_label, cb)) = action {
+        if let Some((btn_label, style, cb)) = action {
+            self.state_action_is_text.set(style == ButtonStyle::Text);
             self.state_action_btn.setHidden(false);
+            self.state_action_btn.set_style(style);
+            self.state_action_btn.set_primary_text(style == ButtonStyle::Text);
             self.state_action_btn.set_label_text(btn_label);
             self.state_action_btn.set_on_click(cb);
         } else {
+            self.state_action_is_text.set(false);
             self.state_action_btn.setHidden(true);
         }
     }
@@ -3251,8 +3958,8 @@ impl MainPanel {
         match (next_token, cont) {
             (Some(tok), ContinuationState::Idle) => {
                 self.show_footer.set(false);
+                self.footer_failed.set(false);
                 self.footer_view.setHidden(true);
-                unsafe { self.footer_spinner.stopAnimation(None) };
                 let mut g = cont_hook.borrow_mut();
                 g.eligible_is_search = Some(is_search);
                 g.current_key = Some(format!("{key_prefix}{tok}"));
@@ -3261,19 +3968,17 @@ impl MainPanel {
                 self.show_footer.set(true);
                 self.footer_failed.set(false);
                 self.footer_view.setHidden(false);
-                self.footer_spinner.setHidden(false);
-                unsafe { self.footer_spinner.startAnimation(None) };
-                self.footer_error_label.setHidden(true);
+                self.footer_label.setStringValue(ns_string!("Loading more..."));
+                self.footer_label.setTextColor(Some(&ink2()));
                 self.footer_retry_btn.setHidden(true);
                 cont_hook.borrow_mut().eligible_is_search = None;
             }
             (_, ContinuationState::Failed) => {
+                let was_failed = self.footer_failed.replace(true);
                 self.show_footer.set(true);
-                self.footer_failed.set(true);
                 self.footer_view.setHidden(false);
-                unsafe { self.footer_spinner.stopAnimation(None) };
-                self.footer_spinner.setHidden(true);
-                self.footer_error_label.setHidden(false);
+                self.footer_label.setStringValue(ns_string!("Couldn't load more."));
+                self.footer_label.setTextColor(Some(&ink2()));
                 self.footer_retry_btn.setHidden(false);
                 let send = self.send.clone();
                 self.footer_retry_btn.set_on_click(move || {
@@ -3284,11 +3989,14 @@ impl MainPanel {
                     }
                 });
                 cont_hook.borrow_mut().eligible_is_search = None;
+                if !was_failed {
+                    self.announce("Couldn't load more.");
+                }
             }
             (None, ContinuationState::Idle) => {
                 self.show_footer.set(false);
+                self.footer_failed.set(false);
                 self.footer_view.setHidden(true);
-                unsafe { self.footer_spinner.stopAnimation(None) };
                 cont_hook.borrow_mut().eligible_is_search = None;
             }
         }
@@ -3323,271 +4031,173 @@ fn collect_selected_rows(tv: &NSTableView) -> Vec<usize> {
     out
 }
 
-fn build_song_menu_for_selection(
-    mtm: MainThreadMarker,
-    tv: &TrackTableView,
-    td: &TrackTableDelegate,
-    target: &SongMenuTarget,
-) -> Option<Retained<NSMenu>> {
-    let selected = collect_selected_rows(tv);
-    if selected.is_empty() {
-        return None;
-    }
+fn selected_targets(tv: &TrackTableView, td: &TrackTableDelegate) -> SongTargets {
     let rows = td.ivars().rows.borrow();
-    let mut songs = Vec::new();
-    let mut first_vid = None;
-    let mut rem_items = Vec::new();
-    for idx in selected {
-        let Some(m) = rows.get(idx) else {
-            continue;
-        };
-        if let Some(s) = m.song() {
-            songs.push(s.clone());
+    let mut targets = SongTargets::default();
+    for model in collect_selected_rows(tv).into_iter().filter_map(|idx| rows.get(idx)) {
+        targets.songs.extend(model.song().cloned());
+        if targets.first_video.is_none() {
+            targets.first_video = model.video_id().cloned();
         }
-        if first_vid.is_none() {
-            first_vid = m.video_id().cloned();
-        }
-        if let Some(iid) = m.playlist_item_id() {
-            let title = m
+        if let Some(id) = model.playlist_item_id() {
+            let title = model
                 .song()
-                .map(|s| s.title.clone())
-                .unwrap_or_else(|| "Unavailable video".to_string());
-            rem_items.push((iid.clone(), title));
+                .map_or_else(|| "Unavailable video".to_string(), |s| s.title.clone());
+            targets.playlist_items.push((id.clone(), title));
         }
     }
-
-    Some(build_song_menu(mtm, target, songs, first_vid, rem_items))
+    targets
 }
 
-fn build_song_menu(
-    mtm: MainThreadMarker,
-    target: &SongMenuTarget,
-    songs: Vec<Song>,
-    first_vid: Option<VideoId>,
-    rem_items: Vec<(PlaylistItemId, String)>,
-) -> Retained<NSMenu> {
-    *target.ivars().target_songs.borrow_mut() = songs.clone();
-    *target.ivars().target_first_video.borrow_mut() = first_vid.clone();
-    *target.ivars().target_remove_items.borrow_mut() = rem_items.clone();
-
-    let menu = NSMenu::new(mtm);
-    menu.setAutoenablesItems(false);
-    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-        let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-    }
-
-    let has_playable = !songs.is_empty();
-
-    let play_now = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Play Now"),
-            Some(sel!(playNow:)),
-            ns_string!(""),
-        )
-    };
-    play_now.setEnabled(has_playable);
-    if let Some(img) = symbol_image_semibold("play.fill", 13.0) {
-        play_now.setImage(Some(&img));
-    }
-    unsafe { play_now.setTarget(Some(target)) };
-    menu.addItem(&play_now);
-
-    let play_next = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Play Next"),
-            Some(sel!(playNext:)),
-            ns_string!(""),
-        )
-    };
-    play_next.setEnabled(has_playable);
-    if let Some(img) = symbol_image_semibold("text.insert", 13.0) {
-        play_next.setImage(Some(&img));
-    }
-    unsafe { play_next.setTarget(Some(target)) };
-    menu.addItem(&play_next);
-
-    let add_q = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Add to Queue"),
-            Some(sel!(addToQueue:)),
-            ns_string!(""),
-        )
-    };
-    add_q.setEnabled(has_playable);
-    if let Some(img) = symbol_image_semibold("text.badge.plus", 13.0) {
-        add_q.setImage(Some(&img));
-    }
-    unsafe { add_q.setTarget(Some(target)) };
-    menu.addItem(&add_q);
-
-    if target.ivars().write_enabled.get() {
-        let add_pl = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                ns_string!("Add to Playlist"),
-                None,
-                ns_string!(""),
-            )
-        };
-        if let Some(img) = symbol_image_semibold("plus.circle", 13.0) {
-            add_pl.setImage(Some(&img));
-        }
-        let can_add = has_playable && target.ivars().can_write.get();
-        add_pl.setEnabled(can_add);
-        if can_add {
-            let sub = NSMenu::new(mtm);
-            sub.setAutoenablesItems(false);
-            if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
-                let _: () = unsafe { msg_send![&*sub, setAppearance: Some(&*dark)] };
-            }
-            let playlists = target.ivars().writable_playlists.borrow();
-            for (idx, pl) in playlists.iter().enumerate() {
-                let pitem = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(&pl.title),
-                        Some(sel!(addToSpecificPlaylist:)),
-                        ns_string!(""),
-                    )
-                };
-                pitem.setTag(idx as isize);
-                if let Some(img) = symbol_image_semibold("music.note.list", 13.0) {
-                    pitem.setImage(Some(&img));
-                }
-                unsafe { pitem.setTarget(Some(target)) };
-                sub.addItem(&pitem);
-            }
-            if !playlists.is_empty() {
-                sub.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-            let new_item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    ns_string!("New Playlist…"),
-                    Some(sel!(newPlaylistWithSongs:)),
-                    ns_string!(""),
-                )
-            };
-            if let Some(img) = symbol_image_semibold("plus", 13.0) {
-                new_item.setImage(Some(&img));
-            }
-            unsafe { new_item.setTarget(Some(target)) };
-            sub.addItem(&new_item);
-            add_pl.setSubmenu(Some(&sub));
-        }
-        menu.addItem(&add_pl);
-
-        if target
-            .ivars()
-            .target_playlist
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, _, w)| *w)
-        {
-            let rem = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    ns_string!("Remove from Playlist"),
-                    Some(sel!(removeFromPlaylist:)),
-                    ns_string!(""),
-                )
-            };
-            rem.setEnabled(!rem_items.is_empty());
-            if let Some(img) = symbol_image_semibold("trash", 13.0) {
-                rem.setImage(Some(&img));
-            }
-            unsafe { rem.setTarget(Some(target)) };
-            menu.addItem(&rem);
-        }
-    }
-
-    menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-    let mut requests = Vec::new();
-    if let [song] = songs.as_slice() {
-        let artist_requests: Vec<CatalogRequest> =
-            (0..song.artists.len()).filter_map(|i| song.artist_request(i)).collect();
-        let direct = (artist_requests.len() == 1).then_some(0);
-        let go_artist = catalog_menu_item(mtm, target, "Go to Artist", "person.crop.circle", direct);
-        go_artist.setEnabled(!artist_requests.is_empty());
-        if artist_requests.len() > 1 {
-            let sub = NSMenu::new(mtm);
-            sub.setAutoenablesItems(false);
-            for (i, request) in artist_requests.iter().enumerate() {
-                sub.addItem(&catalog_menu_item(mtm, target, request.title(), "person", Some(i)));
-            }
-            go_artist.setSubmenu(Some(&sub));
-        }
-        requests.extend(artist_requests);
-        menu.addItem(&go_artist);
-
-        let album_request = song.album_request();
-        let go_album = catalog_menu_item(
-            mtm,
-            target,
-            "Go to Album",
-            "square.stack",
-            album_request.as_ref().map(|_| requests.len()),
-        );
-        go_album.setEnabled(album_request.is_some());
-        requests.extend(album_request);
-        menu.addItem(&go_album);
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-    }
-    *target.ivars().target_catalog.borrow_mut() = requests;
-
-    let yt = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Open on YouTube"),
-            Some(sel!(openOnYouTube:)),
-            ns_string!(""),
-        )
-    };
-    yt.setEnabled(first_vid.is_some());
-    if let Some(img) = symbol_image_semibold("arrow.up.right.square", 13.0) {
-        yt.setImage(Some(&img));
-    }
-    unsafe { yt.setTarget(Some(target)) };
-    menu.addItem(&yt);
-
-    menu
-}
-
-fn catalog_menu_item(
-    mtm: MainThreadMarker,
-    target: &SongMenuTarget,
-    title: &str,
-    symbol: &str,
-    tag: Option<usize>,
-) -> Retained<NSMenuItem> {
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            tag.map(|_| sel!(openCatalog:)),
-            ns_string!(""),
-        )
-    };
-    if let Some(tag) = tag {
-        item.setTag(tag as isize);
-    }
-    if let Some(img) = symbol_image_semibold(symbol, 13.0) {
-        item.setImage(Some(&img));
-    }
-    unsafe { item.setTarget(Some(target)) };
-    item
-}
-
-fn track_flex_column_widths(avail_w: f64, hide_album: bool) -> (f64, f64) {
-    let fixed = 40.0 + 92.0 + 10.0;
-    let flex = (avail_w - fixed).max(180.0);
+fn track_flex_column_widths(avail_w: f64, hide_album: bool) -> (f64, f64, f64) {
+    let fixed = TRACK_COL_INDEX_W + TRACK_COL_DUR_W;
+    let text_flex = (avail_w - fixed - TRACK_ART_SZ - TRACK_GAP).max(120.0);
     if hide_album {
-        (flex, 0.0)
+        let title_w = TRACK_ART_SZ + TRACK_GAP + text_flex * (5.0 / 9.0);
+        let artist_w = text_flex * (4.0 / 9.0);
+        (title_w, artist_w, 0.0)
     } else {
-        ((flex * 0.62).max(180.0), (flex * 0.38).max(120.0))
+        let title_w = TRACK_ART_SZ + TRACK_GAP + text_flex * (5.0 / 13.0);
+        let artist_w = text_flex * (4.0 / 13.0);
+        let album_w = text_flex * (4.0 / 13.0);
+        (title_w, artist_w, album_w)
+    }
+}
+
+fn position_scroll_headers(
+    scroll_view: &NSScrollView,
+    list_clip: &SurfaceView,
+    header_view: &ScrollHeaderView,
+    col_header_view: &ScrollHeaderView,
+    is_playlist_mode: bool,
+    hdr_block_h: f64,
+    top_inset: f64,
+) -> bool {
+    let w = list_clip.bounds().size.width;
+    let scroll_x = (MAIN_PAD_X - TRACK_ROW_PAD_X).max(0.0);
+    let scroll_w = (w - scroll_x * 2.0).max(200.0);
+    let scroll_y = scroll_view.contentView().bounds().origin.y + top_inset;
+    if !header_view.isHidden() && hdr_block_h > 0.0 {
+        header_view.setFrame(NSRect::new(
+            NSPoint::new(0.0, -scroll_y),
+            NSSize::new(w, hdr_block_h),
+        ));
+    }
+    let col_y = (hdr_block_h - scroll_y).max(0.0);
+    col_header_view.setFrame(NSRect::new(
+        NSPoint::new(scroll_x, col_y),
+        NSSize::new(scroll_w, COL_HEADER_H),
+    ));
+    is_playlist_mode && hdr_block_h > 0.0 && scroll_y > hdr_block_h - 24.0
+}
+
+fn format_span(total_secs: u64) -> String {
+    let mins = (total_secs as f64 / 60.0).round() as u64;
+    if mins > 59 {
+        let hrs = mins / 60;
+        let rem = mins % 60;
+        if rem == 0 {
+            format!("{hrs} hr")
+        } else {
+            format!("{hrs} hr {rem} min")
+        }
+    } else if mins == 0 {
+        "< 1 min".to_string()
+    } else {
+        format!("{mins} min")
+    }
+}
+
+fn format_song_count(count: u64) -> String {
+    if count == 1 {
+        "1 song".to_string()
+    } else {
+        format!("{count} songs")
+    }
+}
+
+fn format_playlist_facts(summary: &PlaylistSummary, content: Option<&PlaylistContentState>) -> String {
+    let mut parts = vec![summary.privacy.label().to_string()];
+    let (count, total_secs) = match content {
+        Some(PlaylistContentState::Loaded {
+            entries,
+            next_page_token: None,
+            ..
+        }) => {
+            let secs: u64 = entries
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    PlaylistItemKind::Playable(song) => song.duration_secs,
+                    PlaylistItemKind::Unavailable { .. } => None,
+                })
+                .sum();
+            (Some(entries.len() as u64), (secs > 0).then_some(secs))
+        }
+        // an error page must not also claim the playlist has no songs
+        Some(PlaylistContentState::Error(_)) => (summary.item_count.filter(|n| *n > 0), None),
+        _ => (summary.item_count, None),
+    };
+    if let Some(n) = count {
+        if n == 0 {
+            parts.push("no songs yet".to_string());
+        } else {
+            parts.push(format_song_count(n));
+        }
+    }
+    if let Some(secs) = total_secs {
+        parts.push(format_span(secs));
+    }
+    if !summary.writable {
+        parts.push("Read-only".to_string());
+    }
+    parts.join(", ")
+}
+
+fn format_catalog_facts(page: &crate::model::CatalogPage) -> String {
+    let mut parts = Vec::new();
+    if let Some(sub) = &page.target.subtitle {
+        for piece in sub.split(" • ") {
+            let trimmed = piece.trim();
+            if !trimmed.is_empty() && trimmed != page.target.kind.label() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    parts.push(format_song_count(page.songs.len() as u64));
+    let secs: u64 = page.songs.iter().filter_map(|s| s.duration_secs).sum();
+    if secs > 0 && page.target.kind == CatalogKind::Album {
+        parts.push(format_span(secs));
+    }
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ContinuationState, PlaylistLoadError, PlaylistPrivacy};
+    use crate::model::PlaylistId;
+
+    #[test]
+    fn empty_count_shows_only_when_the_playlist_loaded() {
+        let summary = PlaylistSummary {
+            id: PlaylistId("PL1".to_string()),
+            title: "Focus".to_string(),
+            privacy: PlaylistPrivacy::Private,
+            thumbnail_url: None,
+            item_count: Some(0),
+            writable: true,
+        };
+        let failed = PlaylistContentState::Error(PlaylistLoadError::NotFound);
+        assert_eq!(format_playlist_facts(&summary, Some(&failed)), "Private");
+
+        let loaded = PlaylistContentState::Loaded {
+            entries: Vec::new(),
+            next_page_token: None,
+            continuation: ContinuationState::Idle,
+        };
+        assert_eq!(
+            format_playlist_facts(&summary, Some(&loaded)),
+            "Private, no songs yet"
+        );
     }
 }

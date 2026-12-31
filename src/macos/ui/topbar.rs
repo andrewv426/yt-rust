@@ -3,32 +3,44 @@ use std::rc::Rc;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceNameDarkAqua, NSBezierPath,
-    NSControl, NSControlSize, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
-    NSFontWeightMedium, NSImageView, NSMenu, NSMenuItem, NSResponder, NSSearchField,
-    NSSearchFieldCell, NSSearchFieldDelegate, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSAccessibility, NSBezierPath, NSControl, NSControlTextEditingDelegate, NSEvent,
+    NSFocusRingType, NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName,
+    NSImageView, NSResponder, NSSearchField, NSSearchFieldCell, NSSearchFieldDelegate, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSNumber, NSPoint,
+    NSRect, NSSize, NSString, NSTimer, ns_string,
+};
+use objc2_quartz_core::{
+    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
+    kCAMediaTimingFunctionEaseOut,
+};
 
-use crate::app::{AccountState, App, Message, SidebarSelection};
+use crate::app::{App, CatalogContent, Message, PlaylistContentState, PlaylistItemKind, SidebarSelection};
+use crate::model::CatalogKind;
 
 use super::theme::{
-    ActionButton, ButtonStyle, SurfaceView, channel_avatar_color, color_base, color_elevated,
-    color_highlight, color_subdued, color_text, font_medium, font_regular, install_tracking_area,
-    is_pointer_in_view, make_label, make_spinner, symbol_with_color,
+    ActionButton, ButtonStyle, SurfaceView, apply_field_editor_style, hover, ink2, ink,
+    font_regular, font_semibold, increase_contrast, inset_rect, install_tracking_area,
+    is_pointer_in_view, make_label, reduce_motion, set_tinted_symbol,
 };
 
-pub struct SearchPillIvars {
+pub const TOOLBAR_H: f64 = 48.0;
+const COND_FADE_SECS: f64 = 0.12;
+const MIN_SEARCH_W_WITH_TITLE: f64 = 200.0;
+const MIN_COND_W: f64 = 94.0;
+
+pub struct SearchBoxIvars {
     hovered: Cell<bool>,
     focused: Cell<bool>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     on_click: RefCell<Option<Box<dyn Fn()>>>,
 }
 
-impl Default for SearchPillIvars {
+impl Default for SearchBoxIvars {
     fn default() -> Self {
         Self {
             hovered: Cell::new(false),
@@ -42,10 +54,10 @@ impl Default for SearchPillIvars {
 define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = SearchPillIvars]
-    pub struct SearchPillView;
+    #[ivars = SearchBoxIvars]
+    pub struct SearchBoxView;
 
-    impl SearchPillView {
+    impl SearchBoxView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -85,52 +97,72 @@ define_class!(
             }
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.setNeedsDisplay(true);
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let radius = bounds.size.height * 0.5;
-            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            let bg = if self.ivars().hovered.get() {
-                color_highlight()
-            } else {
-                color_elevated()
-            };
-            bg.setFill();
-            path.fill();
-            if self.ivars().focused.get() {
-                super::theme::color_text().setStroke();
-                let inset = super::theme::inset_rect(bounds, 1.0, 1.0);
-                let r = (inset.size.height * 0.5).max(0.0);
-                let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, r, r);
-                ring.setLineWidth(2.0);
+            let focused = self.ivars().focused.get();
+            let hovered = self.ivars().hovered.get();
+            if focused || hovered {
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 7.0, 7.0);
+                hover().setFill();
+                path.fill();
+            }
+            if focused {
+                let inset = inset_rect(bounds, 0.75, 0.75);
+                let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 6.25, 6.25);
+                ink().setStroke();
+                ring.setLineWidth(1.5);
                 ring.stroke();
             }
         }
     }
 );
 
-impl SearchPillView {
+impl SearchBoxView {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(SearchPillIvars::default());
+        let this = Self::alloc(mtm).set_ivars(SearchBoxIvars::default());
         let v: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(400.0, 48.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 32.0))]
         };
         v.setWantsLayer(true);
         v
     }
 
-    fn set_focused(&self, focused: bool) {
+    fn set_focused(&self, focused: bool) -> bool {
         if self.ivars().focused.get() != focused {
             self.ivars().focused.set(focused);
             self.setNeedsDisplay(true);
+            true
+        } else {
+            false
         }
     }
+}
+
+type BoolCallback = RefCell<Option<Box<dyn Fn() -> bool>>>;
+type TextCallback = RefCell<Option<Box<dyn Fn(String)>>>;
+
+pub struct SearchHandlers {
+    pub on_text_change: Box<dyn Fn(String)>,
+    pub on_open: Box<dyn Fn()>,
+    pub on_close: Box<dyn Fn()>,
+    pub on_escape: Box<dyn Fn() -> bool>,
+    pub on_submit: Box<dyn Fn(String)>,
+    pub on_arrow_down: Box<dyn Fn()>,
+    pub on_arrow_up: Box<dyn Fn() -> bool>,
 }
 
 pub struct SearchFieldIvars {
     on_focus: RefCell<Option<Box<dyn Fn(bool)>>>,
     on_mouse_down: RefCell<Option<Box<dyn Fn()>>>,
-    on_text_change: RefCell<Option<Box<dyn Fn(String)>>>,
+    on_text_change: TextCallback,
+    on_open_suggestions: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Default for SearchFieldIvars {
@@ -139,6 +171,7 @@ impl Default for SearchFieldIvars {
             on_focus: RefCell::new(None),
             on_mouse_down: RefCell::new(None),
             on_text_change: RefCell::new(None),
+            on_open_suggestions: RefCell::new(None),
         }
     }
 }
@@ -154,6 +187,11 @@ define_class!(
         fn become_first_responder(&self) -> bool {
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok {
+                if let Some(editor) = self.currentEditor()
+                    && let Ok(tv) = editor.downcast::<NSTextView>()
+                {
+                    apply_field_editor_style(&tv);
+                }
                 if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                     cb(true);
                 }
@@ -164,6 +202,11 @@ define_class!(
         #[unsafe(method(textDidBeginEditing:))]
         fn text_did_begin_editing(&self, notification: &NSNotification) {
             let _: () = unsafe { msg_send![super(self), textDidBeginEditing: notification] };
+            if let Some(editor) = self.currentEditor()
+                && let Ok(tv) = editor.downcast::<NSTextView>()
+            {
+                apply_field_editor_style(&tv);
+            }
             if let Some(cb) = self.ivars().on_focus.borrow().as_ref() {
                 cb(true);
             }
@@ -201,15 +244,32 @@ impl GlobalSearchField {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SearchFieldIvars::default());
         let field: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 24.0))]
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 20.0))]
         };
         field.setBezeled(false);
         field.setBordered(false);
         field.setDrawsBackground(false);
         field.setFocusRingType(NSFocusRingType::None);
-        field.setFont(Some(&font_regular(14.0)));
-        field.setTextColor(Some(&color_text()));
-        field.setPlaceholderString(Some(ns_string!("Search songs")));
+        let font = font_regular(13.0);
+        field.setFont(Some(&font));
+        field.setTextColor(Some(&ink()));
+        let placeholder_color = ink2();
+        let placeholder_attrs = unsafe {
+            let keys: [&NSAttributedStringKey; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
+            let vals: [&objc2::runtime::AnyObject; 2] = [
+                &*(&*font as *const objc2_app_kit::NSFont as *const objc2::runtime::AnyObject),
+                &*(&*placeholder_color as *const objc2_app_kit::NSColor as *const objc2::runtime::AnyObject),
+            ];
+            NSDictionary::from_slices(&keys, &vals)
+        };
+        let placeholder = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                ns_string!("Search songs, artists, albums"),
+                Some(&placeholder_attrs),
+            )
+        };
+        field.setPlaceholderAttributedString(Some(&placeholder));
         field.setSendsWholeSearchString(true);
         field.setSendsSearchStringImmediately(false);
         field.setAccessibilityIdentifier(Some(ns_string!("search.field")));
@@ -226,9 +286,14 @@ impl GlobalSearchField {
 
 pub struct SearchDelegateIvars {
     send: Rc<dyn Fn(Message)>,
-    search_field: objc2::rc::Weak<GlobalSearchField>,
-    pill: objc2::rc::Weak<SearchPillView>,
+    search_field: Weak<GlobalSearchField>,
+    search_box: Weak<SearchBoxView>,
+    search_icon: Weak<NSImageView>,
     on_arrow_down: RefCell<Option<Box<dyn Fn()>>>,
+    on_arrow_up: BoolCallback,
+    on_escape: BoolCallback,
+    on_submit: TextCallback,
+    on_close_suggestions: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 define_class!(
@@ -242,15 +307,19 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for SearchFieldDelegate {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _notification: &NSNotification) {
-            if let Some(field) = self.ivars().search_field.load() {
-                (self.ivars().send)(Message::UpdateSearchInput(field.stringValue().to_string()));
-            }
+            // textDidChange on GlobalSearchField handles typing and selftest updates once
         }
 
         #[unsafe(method(controlTextDidEndEditing:))]
         fn control_text_did_end_editing(&self, _notification: &NSNotification) {
-            if let Some(pill) = self.ivars().pill.load() {
-                pill.set_focused(false);
+            if let Some(cb) = self.ivars().on_close_suggestions.borrow().as_ref() {
+                cb();
+            }
+            if let Some(box_view) = self.ivars().search_box.load()
+                && box_view.set_focused(false)
+                && let Some(icon) = self.ivars().search_icon.load()
+            {
+                set_search_icon_focused(&icon, false);
             }
         }
 
@@ -273,7 +342,11 @@ define_class!(
         fn search_submitted(&self, _sender: Option<&NSObject>) {
             if let Some(field) = self.ivars().search_field.load() {
                 let query = field.stringValue().to_string();
-                (self.ivars().send)(Message::SubmitSearch(query));
+                if let Some(cb) = self.ivars().on_submit.borrow().as_ref() {
+                    cb(query);
+                } else {
+                    (self.ivars().send)(Message::SubmitSearch(query));
+                }
             }
         }
     }
@@ -284,11 +357,20 @@ impl SearchFieldDelegate {
         if command_selector == sel!(insertNewline:) {
             if let Some(field) = self.ivars().search_field.load() {
                 let query = field.stringValue().to_string();
-                (self.ivars().send)(Message::SubmitSearch(query));
+                if let Some(cb) = self.ivars().on_submit.borrow().as_ref() {
+                    cb(query);
+                } else {
+                    (self.ivars().send)(Message::SubmitSearch(query));
+                }
             }
             return true;
         }
         if command_selector == sel!(cancelOperation:) {
+            if let Some(cb) = self.ivars().on_escape.borrow().as_ref()
+                && cb()
+            {
+                return true;
+            }
             if let Some(field) = self.ivars().search_field.load() {
                 field.setStringValue(ns_string!(""));
             }
@@ -301,52 +383,71 @@ impl SearchFieldDelegate {
             }
             return true;
         }
+        if command_selector == sel!(moveUp:) {
+            if let Some(cb) = self.ivars().on_arrow_up.borrow().as_ref() {
+                return cb();
+            }
+            return false;
+        }
+        if command_selector == sel!(insertTab:) || command_selector == sel!(insertBacktab:) {
+            if let Some(cb) = self.ivars().on_close_suggestions.borrow().as_ref() {
+                cb();
+            }
+            return false;
+        }
         false
     }
 }
 
-pub struct AccountMenuTargetIvars {
-    on_disconnect: RefCell<Option<Box<dyn Fn()>>>,
+fn search_placeholder(font: &objc2_app_kit::NSFont) -> Retained<NSAttributedString> {
+    let placeholder_color = ink2();
+    let placeholder_attrs = unsafe {
+        let keys: [&NSAttributedStringKey; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
+        let vals: [&objc2::runtime::AnyObject; 2] = [
+            &*(font as *const objc2_app_kit::NSFont as *const objc2::runtime::AnyObject),
+            &*(&*placeholder_color as *const objc2_app_kit::NSColor as *const objc2::runtime::AnyObject),
+        ];
+        NSDictionary::from_slices(&keys, &vals)
+    };
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            ns_string!("Search songs, artists, albums"),
+            Some(&placeholder_attrs),
+        )
+    }
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = AccountMenuTargetIvars]
-    pub struct AccountMenuTarget;
-
-    impl AccountMenuTarget {
-        #[unsafe(method(disconnectClicked:))]
-        fn disconnect_clicked(&self, _sender: Option<&NSObject>) {
-            if let Some(cb) = self.ivars().on_disconnect.borrow().as_ref() {
-                cb();
-            }
-        }
-    }
-);
+fn set_search_icon_focused(icon: &NSImageView, focused: bool) {
+    let color = if focused { ink() } else { ink2() };
+    set_tinted_symbol(
+        icon,
+        "magnifyingglass",
+        14.0,
+        unsafe { NSFontWeightRegular },
+        &color,
+    );
+}
 
 pub struct TopBar {
-    mtm: MainThreadMarker,
-    send: Rc<dyn Fn(Message)>,
     pub view: Retained<SurfaceView>,
-    home_well: Retained<SurfaceView>,
-    home_btn: Retained<ActionButton>,
-    search_pill: Retained<SearchPillView>,
+    pub back_btn: Retained<ActionButton>,
+    search_box: Retained<SearchBoxView>,
     search_icon: Retained<NSImageView>,
     pub search_field: Retained<GlobalSearchField>,
     #[allow(dead_code)]
     search_delegate: Retained<SearchFieldDelegate>,
-    pub account_button: Retained<ActionButton>,
-    signing_pill: Retained<SurfaceView>,
-    signing_spinner: Retained<objc2_app_kit::NSProgressIndicator>,
-    signing_label: Retained<NSTextField>,
-    cancel_signin_btn: Retained<ActionButton>,
-    account_menu_target: Retained<AccountMenuTarget>,
-    #[allow(dead_code)]
-    on_request_disconnect: Rc<dyn Fn()>,
-    last_sidebar_is_search: Cell<bool>,
-    last_account_key: RefCell<Option<String>>,
-    last_channel_name: RefCell<Option<String>>,
+    cond_view: Retained<SurfaceView>,
+    pub play_btn: Retained<ActionButton>,
+    title_label: Retained<NSTextField>,
+    cond_has_content: Cell<bool>,
+    cond_scrolled_past: Cell<bool>,
+    cond_fits: Cell<bool>,
+    cond_visible: Rc<Cell<bool>>,
+    cond_anim_gen: Rc<Cell<u64>>,
+    cond_is_catalog: Rc<Cell<bool>>,
+    cond_title: RefCell<String>,
+    last_increase_contrast: Cell<bool>,
 }
 
 impl TopBar {
@@ -354,22 +455,24 @@ impl TopBar {
         mtm: MainThreadMarker,
         send: Rc<dyn Fn(Message)>,
         on_arrow_down: impl Fn() + 'static,
-        on_request_disconnect: Rc<dyn Fn()>,
     ) -> Self {
         let view = SurfaceView::new(mtm);
-        view.set_background(Some(color_base()));
+        view.set_background(None);
         view.set_blocks_window_drag(false);
 
-        let search_pill = SearchPillView::new(mtm);
-        let search_icon = NSImageView::new(mtm);
-        if let Some(img) = symbol_with_color(
-            "magnifyingglass",
-            17.0,
-            unsafe { NSFontWeightMedium },
-            &color_subdued(),
-        ) {
-            search_icon.setImage(Some(&img));
+        let back_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        back_btn.set_symbol("chevron.left", 14.0, "Back");
+        back_btn.setAccessibilityIdentifier(Some(ns_string!("content.back")));
+        back_btn.setHidden(true);
+        {
+            let send_back = send.clone();
+            back_btn.set_on_click(move || send_back(Message::CatalogBack));
         }
+        view.addSubview(&back_btn);
+
+        let search_box = SearchBoxView::new(mtm);
+        let search_icon = NSImageView::new(mtm);
+        set_search_icon_focused(&search_icon, false);
         search_icon.setAccessibilityElement(false);
 
         let search_field = GlobalSearchField::new(mtm);
@@ -377,8 +480,13 @@ impl TopBar {
         let search_delegate_ivars = SearchDelegateIvars {
             send: send.clone(),
             search_field: Weak::from_retained(&search_field),
-            pill: Weak::from_retained(&search_pill),
+            search_box: Weak::from_retained(&search_box),
+            search_icon: Weak::from_retained(&search_icon),
             on_arrow_down: RefCell::new(Some(Box::new(on_arrow_down))),
+            on_arrow_up: RefCell::new(None),
+            on_escape: RefCell::new(None),
+            on_submit: RefCell::new(None),
+            on_close_suggestions: RefCell::new(None),
         };
         let search_delegate: Retained<SearchFieldDelegate> = unsafe {
             msg_send![super(SearchFieldDelegate::alloc(mtm).set_ivars(search_delegate_ivars)), init]
@@ -397,214 +505,283 @@ impl TopBar {
             }));
         }
 
-        let pill_weak = Weak::from_retained(&search_pill);
-        let send_focus = send.clone();
-        let last_is_search_flag = Rc::new(Cell::new(true));
-        let last_is_search_for_focus = last_is_search_flag.clone();
-        *search_field.ivars().on_focus.borrow_mut() = Some(Box::new(move |focused| {
-            if let Some(pill) = pill_weak.load() {
-                pill.set_focused(focused);
-            }
-            if focused && !last_is_search_for_focus.get() {
-                send_focus(Message::SelectSidebar(SidebarSelection::Search));
-            }
-        }));
-
-        let send_click = send.clone();
-        let field_weak_for_pill = Weak::from_retained(&search_field);
-        let last_is_search_for_mouse = last_is_search_flag.clone();
-        *search_field.ivars().on_mouse_down.borrow_mut() = Some(Box::new(move || {
-            if !last_is_search_for_mouse.get() {
-                send_click(Message::SelectSidebar(SidebarSelection::Search));
-            }
-        }));
-
-        let send_pill_click = send.clone();
-        *search_pill.ivars().on_click.borrow_mut() = Some(Box::new(move || {
-            if let Some(field) = field_weak_for_pill.load() {
-                if let Some(win) = field.window() {
-                    let _ = win.makeFirstResponder(Some(&field));
-                }
-            }
-            send_pill_click(Message::SelectSidebar(SidebarSelection::Search));
-        }));
-
-        search_pill.addSubview(&search_icon);
-        search_pill.addSubview(&search_field);
-        view.addSubview(&search_pill);
-
-        let home_well = SurfaceView::new(mtm);
-        home_well.set_background(Some(color_elevated()));
-        home_well.set_corner_radius(24.0);
-        let home_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
-        home_btn.set_symbol("house.fill", 19.0, "Home");
-        home_btn.setAccessibilityIdentifier(Some(ns_string!("topbar.home")));
         {
-            let send_home = send.clone();
-            home_btn.set_on_click(move || send_home(Message::SelectSidebar(SidebarSelection::Home)));
+            let box_weak = Weak::from_retained(&search_box);
+            let icon_weak = Weak::from_retained(&search_icon);
+            *search_field.ivars().on_focus.borrow_mut() = Some(Box::new(move |focused| {
+                if let Some(b) = box_weak.load() {
+                    b.set_focused(focused);
+                }
+                if let Some(ic) = icon_weak.load() {
+                    set_search_icon_focused(&ic, focused);
+                }
+            }));
         }
-        home_well.addSubview(&home_btn);
-        view.addSubview(&home_well);
 
-        let account_button = ActionButton::new(mtm, ButtonStyle::SolidPill);
-        account_button.set_label_text("Connect Google Account");
-        account_button.setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
-        view.addSubview(&account_button);
+        {
+            let field_weak = Weak::from_retained(&search_field);
+            *search_field.ivars().on_mouse_down.borrow_mut() = Some(Box::new(move || {
+                if let Some(field) = field_weak.load()
+                    && let Some(cb) = field.ivars().on_open_suggestions.borrow().as_ref()
+                {
+                    cb();
+                }
+            }));
+        }
 
-        let signing_pill = SurfaceView::new(mtm);
-        signing_pill.set_background(Some(color_elevated()));
-        signing_pill.set_corner_radius(16.0);
-        signing_pill.setHidden(true);
+        {
+            let field_weak = Weak::from_retained(&search_field);
+            *search_box.ivars().on_click.borrow_mut() = Some(Box::new(move || {
+                if let Some(field) = field_weak.load() {
+                    if let Some(win) = field.window() {
+                        let _ = win.makeFirstResponder(Some(&field));
+                    }
+                    if let Some(cb) = field.ivars().on_open_suggestions.borrow().as_ref() {
+                        cb();
+                    }
+                }
+            }));
+        }
 
-        let signing_spinner = make_spinner(mtm, NSControlSize::Small);
-        let signing_label =
-            make_label(mtm, "Waiting for browser…", &font_medium(12.5), &color_subdued());
-        signing_pill.addSubview(&signing_spinner);
-        signing_pill.addSubview(&signing_label);
-        view.addSubview(&signing_pill);
+        search_box.addSubview(&search_icon);
+        search_box.addSubview(&search_field);
+        view.addSubview(&search_box);
 
-        let cancel_signin_btn = ActionButton::new(mtm, ButtonStyle::Text);
-        cancel_signin_btn.set_label_text("Cancel");
-        cancel_signin_btn.setHidden(true);
-        let send_cancel = send.clone();
-        cancel_signin_btn.set_on_click(move || send_cancel(Message::CancelSignIn));
-        view.addSubview(&cancel_signin_btn);
+        let cond_view = SurfaceView::new(mtm);
+        cond_view.set_background(None);
+        cond_view.set_blocks_window_drag(false);
+        cond_view.setHidden(true);
+        if let Some(layer) = cond_view.layer() {
+            layer.setOpacity(0.0);
+        }
 
-        let disc_cb = on_request_disconnect.clone();
-        let account_menu_target: Retained<AccountMenuTarget> = unsafe {
-            msg_send![
-                super(AccountMenuTarget::alloc(mtm).set_ivars(AccountMenuTargetIvars {
-                    on_disconnect: RefCell::new(Some(Box::new(move || disc_cb()))),
-                })),
-                init
-            ]
-        };
+        let cond_is_catalog = Rc::new(Cell::new(false));
+        let play_btn = ActionButton::new(mtm, ButtonStyle::RoundIcon);
+        play_btn.set_symbol("play.fill", 12.0, "Play playlist");
+        play_btn.setAccessibilityIdentifier(Some(ns_string!("toolbar.play")));
+        {
+            let send_play = send.clone();
+            let is_cat = cond_is_catalog.clone();
+            play_btn.set_on_click(move || {
+                if is_cat.get() {
+                    send_play(Message::PlayCatalog);
+                } else {
+                    send_play(Message::PlayPlaylist);
+                }
+            });
+        }
 
-        let mut bar = Self {
-            mtm,
-            send,
+        let title_label = make_label(mtm, "", &font_semibold(13.0), &ink());
+        title_label.setMaximumNumberOfLines(1);
+        title_label.setUsesSingleLineMode(true);
+        title_label.setAccessibilityIdentifier(Some(ns_string!("toolbar.title")));
+
+        cond_view.addSubview(&play_btn);
+        cond_view.addSubview(&title_label);
+        view.addSubview(&cond_view);
+
+        Self {
             view,
-            home_well,
-            home_btn,
-            search_pill,
+            back_btn,
+            search_box,
             search_icon,
             search_field,
             search_delegate,
-            account_button,
-            signing_pill,
-            signing_spinner,
-            signing_label,
-            cancel_signin_btn,
-            account_menu_target,
-            on_request_disconnect,
-            last_sidebar_is_search: Cell::new(true),
-            last_account_key: RefCell::new(None),
-            last_channel_name: RefCell::new(None),
-        };
-        bar.wire_account_button();
-        let _ = last_is_search_flag;
-        bar
+            cond_view,
+            play_btn,
+            title_label,
+            cond_has_content: Cell::new(false),
+            cond_scrolled_past: Cell::new(false),
+            cond_fits: Cell::new(false),
+            cond_visible: Rc::new(Cell::new(false)),
+            cond_anim_gen: Rc::new(Cell::new(0)),
+            cond_is_catalog,
+            cond_title: RefCell::new(String::new()),
+            last_increase_contrast: Cell::new(increase_contrast()),
+        }
     }
 
-    fn wire_account_button(&mut self) {
-        // Click behavior is updated dynamically in render() based on AccountState.
+    pub fn search_box_view(&self) -> &NSView {
+        &self.search_box
+    }
+
+    pub fn set_suggestion_handlers(&self, handlers: SearchHandlers) {
+        *self.search_field.ivars().on_text_change.borrow_mut() = Some(handlers.on_text_change);
+        *self.search_field.ivars().on_open_suggestions.borrow_mut() = Some(handlers.on_open);
+        *self.search_delegate.ivars().on_close_suggestions.borrow_mut() = Some(handlers.on_close);
+        *self.search_delegate.ivars().on_escape.borrow_mut() = Some(handlers.on_escape);
+        *self.search_delegate.ivars().on_submit.borrow_mut() = Some(handlers.on_submit);
+        *self.search_delegate.ivars().on_arrow_down.borrow_mut() = Some(handlers.on_arrow_down);
+        *self.search_delegate.ivars().on_arrow_up.borrow_mut() = Some(handlers.on_arrow_up);
     }
 
     pub fn focus_search(&self) {
         if let Some(win) = self.view.window() {
             let _ = win.makeFirstResponder(Some(&self.search_field));
         }
-        self.search_pill.set_focused(true);
+        self.search_box.set_focused(true);
+        set_search_icon_focused(&self.search_icon, true);
     }
 
-    pub fn update_focus_ring(&self) {
-        let is_focused = self.view.window().is_some_and(|w| {
+    fn is_search_focused(&self) -> bool {
+        self.view.window().is_some_and(|w| {
             if let Some(fr) = w.firstResponder() {
                 let ptr = Retained::as_ptr(&fr) as usize;
                 let sf_ptr = Retained::as_ptr(&self.search_field) as usize;
                 if ptr == sf_ptr {
                     return true;
                 }
-                if let Some(editor) = self.search_field.currentEditor() {
-                    if Retained::as_ptr(&editor) as usize == ptr {
-                        return true;
-                    }
+                if let Some(editor) = self.search_field.currentEditor()
+                    && Retained::as_ptr(&editor) as usize == ptr
+                {
+                    return true;
                 }
             }
             false
-        });
-        self.search_pill.set_focused(is_focused);
+        })
+    }
+
+    pub fn update_focus_ring(&self) {
+        let is_focused = self.is_search_focused();
+        self.search_box.set_focused(is_focused);
+        set_search_icon_focused(&self.search_icon, is_focused);
+    }
+
+    pub fn set_header_scrolled(&self, scrolled: bool) {
+        if self.cond_scrolled_past.replace(scrolled) != scrolled {
+            self.layout(self.view.bounds().size.width);
+        }
+    }
+
+    fn sync_cond_visibility(&self) {
+        let want = self.cond_has_content.get() && self.cond_scrolled_past.get() && self.cond_fits.get();
+        if self.cond_visible.replace(want) == want {
+            return;
+        }
+        let next_gen = self.cond_anim_gen.get().wrapping_add(1);
+        self.cond_anim_gen.set(next_gen);
+
+        let Some(layer) = self.cond_view.layer() else {
+            self.cond_view.setHidden(!want);
+            return;
+        };
+        let from_opacity = unsafe {
+            layer
+                .presentationLayer()
+                .map(|p| p.opacity())
+                .unwrap_or_else(|| layer.opacity())
+        };
+        let key = ns_string!("opacity");
+        if reduce_motion() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.removeAnimationForKey(key);
+            layer.setOpacity(if want { 1.0 } else { 0.0 });
+            CATransaction::commit();
+            self.cond_view.setHidden(!want);
+            return;
+        }
+
+        let target = if want { 1.0 } else { 0.0 };
+        if want {
+            self.cond_view.setHidden(false);
+        }
+        add_opacity_fade(&layer, from_opacity, target);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setOpacity(target);
+        CATransaction::commit();
+        if !want {
+            let cv_w = Weak::from_retained(&self.cond_view);
+            let vis_flag = self.cond_visible.clone();
+            let gen_flag = self.cond_anim_gen.clone();
+            let block = block2::RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
+                if gen_flag.get() == next_gen && !vis_flag.get()
+                    && let Some(cv) = cv_w.load()
+                {
+                    cv.setHidden(true);
+                }
+            });
+            unsafe {
+                let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                    COND_FADE_SECS,
+                    false,
+                    &block,
+                );
+            }
+        }
     }
 
     pub fn layout(&self, width: f64) {
-        let h = 64.0;
-        self.view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, h)));
+        self.view
+            .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, TOOLBAR_H)));
 
-        // Right account controls width
-        let right_margin = 16.0;
-        let account_w = if !self.signing_pill.isHidden() {
-            178.0 + 8.0 + 64.0
+        let pad_x = 24.0;
+        let search_x = if self.back_btn.isHidden() {
+            // align the magnifying glass flush with the 24 pt content margin
+            pad_x - 10.0
         } else {
-            match self.last_account_key.borrow().as_deref() {
-                Some("connected") => 32.0,
-                Some("reconnect") => 104.0,
-                _ => 176.0,
-            }
+            self.back_btn.setFrame(NSRect::new(
+                NSPoint::new(pad_x - 6.0, (TOOLBAR_H - 28.0) * 0.5),
+                NSSize::new(28.0, 28.0),
+            ));
+            pad_x - 6.0 + 28.0 + 4.0
         };
 
-        if !self.signing_pill.isHidden() {
-            let cancel_w = 64.0;
-            let pill_w = 178.0;
-            let cancel_x = width - right_margin - cancel_w;
-            let pill_x = cancel_x - 8.0 - pill_w;
-            self.signing_pill
-                .setFrame(NSRect::new(NSPoint::new(pill_x, 16.0), NSSize::new(pill_w, 32.0)));
-            self.signing_spinner
-                .setFrame(NSRect::new(NSPoint::new(10.0, 8.0), NSSize::new(16.0, 16.0)));
-            self.signing_label
-                .setFrame(NSRect::new(NSPoint::new(32.0, 8.0), NSSize::new(138.0, 16.0)));
-            self.cancel_signin_btn
-                .setFrame(NSRect::new(NSPoint::new(cancel_x, 16.0), NSSize::new(cancel_w, 32.0)));
+        let box_w = if self.cond_has_content.get() && self.cond_scrolled_past.get() {
+            let gap = 16.0;
+            let title_w = self.title_label.sizeThatFits(NSSize::new(width, 24.0)).width;
+            let desired = (28.0 + 6.0 + title_w.ceil() + 2.0).min((width * 0.45).floor());
+            let avail_for_cond = width - search_x - pad_x - gap - MIN_SEARCH_W_WITH_TITLE;
+            let cond_w = desired.min(avail_for_cond);
+            if cond_w >= MIN_COND_W {
+                self.cond_fits.set(true);
+                self.cond_view.setFrame(NSRect::new(
+                    NSPoint::new(width - pad_x - cond_w, (TOOLBAR_H - 28.0) * 0.5),
+                    NSSize::new(cond_w, 28.0),
+                ));
+                self.play_btn.setFrame(NSRect::new(
+                    NSPoint::ZERO,
+                    NSSize::new(28.0, 28.0),
+                ));
+                self.title_label.setFrame(NSRect::new(
+                    NSPoint::new(34.0, 5.0),
+                    NSSize::new((cond_w - 34.0).max(0.0), 18.0),
+                ));
+                (width - search_x - pad_x - gap - cond_w).clamp(MIN_SEARCH_W_WITH_TITLE, 420.0)
+            } else {
+                self.cond_fits.set(false);
+                (width - search_x - pad_x).clamp(120.0, 420.0)
+            }
         } else {
-            let btn_h = 32.0;
-            let btn_x = (width - right_margin - account_w).max(0.0);
-            self.account_button
-                .setFrame(NSRect::new(NSPoint::new(btn_x, 16.0), NSSize::new(account_w, btn_h)));
-        }
+            self.cond_fits.set(false);
+            (width - search_x - pad_x).clamp(120.0, 420.0)
+        };
 
-        // Home button and search pill centered as one group, clear of traffic lights (~88 pt) and account control
-        let left_reserve = 92.0;
-        let right_reserve = right_margin + account_w + 16.0;
-        let home_w = 48.0 + 8.0;
-        let max_avail = (width - left_reserve - right_reserve - home_w).max(200.0);
-        let pill_w = max_avail.min(480.0);
-        let group_w = home_w + pill_w;
-        let ideal_x = (width - group_w) * 0.5;
-        let group_x = ideal_x
-            .max(left_reserve)
-            .min((width - right_reserve - group_w).max(left_reserve));
-        let pill_x = group_x + home_w;
-        self.home_well
-            .setFrame(NSRect::new(NSPoint::new(group_x, 8.0), NSSize::new(48.0, 48.0)));
-        self.home_btn
-            .setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(48.0, 48.0)));
-
-        self.search_pill
-            .setFrame(NSRect::new(NSPoint::new(pill_x, 8.0), NSSize::new(pill_w, 48.0)));
-        self.search_icon
-            .setFrame(NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(20.0, 20.0)));
-        self.search_field.setFrame(NSRect::new(
-            NSPoint::new(44.0, 15.0),
-            NSSize::new((pill_w - 58.0).max(80.0), 18.0),
+        self.search_box.setFrame(NSRect::new(
+            NSPoint::new(search_x, (TOOLBAR_H - 32.0) * 0.5),
+            NSSize::new(box_w, 32.0),
         ));
+        self.search_icon
+            .setFrame(NSRect::new(NSPoint::new(10.0, 8.0), NSSize::new(16.0, 16.0)));
+        self.search_field.setFrame(NSRect::new(
+            NSPoint::new(34.0, 7.0),
+            NSSize::new((box_w - 44.0).max(60.0), 18.0),
+        ));
+        self.sync_cond_visibility();
     }
 
     pub fn render(&self, app: &App) {
-        let is_search = matches!(app.sidebar_selection, SidebarSelection::Search);
-        self.last_sidebar_is_search.set(is_search);
-        let is_home = matches!(app.sidebar_selection, SidebarSelection::Home);
-        self.home_btn
-            .set_symbol(if is_home { "house.fill" } else { "house" }, 19.0, "Home");
+        let cur_contrast = increase_contrast();
+        if cur_contrast != self.last_increase_contrast.replace(cur_contrast) {
+            self.search_box.setNeedsDisplay(true);
+            set_search_icon_focused(&self.search_icon, self.is_search_focused());
+            self.search_field
+                .setPlaceholderAttributedString(Some(&search_placeholder(&font_regular(13.0))));
+            self.title_label.setTextColor(Some(&ink()));
+            NSView::setNeedsDisplay(&self.back_btn, true);
+            NSView::setNeedsDisplay(&self.play_btn, true);
+        }
 
         // Sync search field text without disrupting active typing
         let current_ui = self.search_field.stringValue().to_string();
@@ -613,151 +790,70 @@ impl TopBar {
                 .setStringValue(&NSString::from_str(&app.search_input));
         }
 
-        // Refresh focus callback capture via search_field ivars when sidebar changes
-        let send_focus = self.send.clone();
-        let pill_weak = Weak::from_retained(&self.search_pill);
-        *self.search_field.ivars().on_focus.borrow_mut() = Some(Box::new(move |focused| {
-            if let Some(pill) = pill_weak.load() {
-                pill.set_focused(focused);
+        let cond_changed = if let Some(view) = app.catalog.last() {
+            let title = view.title().to_string();
+            let can_play = matches!(&view.content, CatalogContent::Loaded(p) if !p.songs.is_empty());
+            let label = match view.request.kind() {
+                CatalogKind::Artist => "Play artist",
+                CatalogKind::Album => "Play album",
+            };
+            self.cond_is_catalog.set(true);
+            let changed = !self.cond_has_content.replace(true)
+                || *self.cond_title.borrow() != title;
+            *self.cond_title.borrow_mut() = title.clone();
+            self.title_label.setStringValue(&NSString::from_str(&title));
+            self.title_label.setTextColor(Some(&ink()));
+            self.play_btn.set_symbol("play.fill", 12.0, label);
+            self.play_btn.setEnabled(can_play);
+            changed
+        } else if matches!(app.sidebar_selection, SidebarSelection::Playlist(_)) {
+            let (title, _) = app.window_title_and_subtitle();
+            let can_play = matches!(
+                app.playlist_content(),
+                Some(PlaylistContentState::Loaded { entries, .. })
+                    if entries.iter().any(|e| matches!(e.kind, PlaylistItemKind::Playable(_)))
+            );
+            self.cond_is_catalog.set(false);
+            let changed = !self.cond_has_content.replace(true)
+                || *self.cond_title.borrow() != title;
+            *self.cond_title.borrow_mut() = title.clone();
+            self.title_label.setStringValue(&NSString::from_str(&title));
+            self.title_label.setTextColor(Some(&ink()));
+            self.play_btn.set_symbol("play.fill", 12.0, "Play playlist");
+            self.play_btn.setEnabled(can_play);
+            changed
+        } else {
+            let changed = self.cond_has_content.replace(false);
+            if changed {
+                self.cond_title.borrow_mut().clear();
             }
-            if focused && !is_search {
-                send_focus(Message::SelectSidebar(SidebarSelection::Search));
-            }
-        }));
-        let send_md = self.send.clone();
-        *self.search_field.ivars().on_mouse_down.borrow_mut() = Some(Box::new(move || {
-            if !is_search {
-                send_md(Message::SelectSidebar(SidebarSelection::Search));
-            }
-        }));
-
-        let (key, channel) = match &app.account {
-            AccountState::SignedOut | AccountState::TimedOut => ("signed_out", None),
-            AccountState::SigningIn => ("signing_in", None),
-            AccountState::ReconnectRequired => ("reconnect", None),
-            AccountState::Connected { channel_name, .. } => ("connected", channel_name.clone()),
+            changed
         };
 
-        let changed = self.last_account_key.borrow().as_deref() != Some(key)
-            || *self.last_channel_name.borrow() != channel;
-
-        if changed {
-            *self.last_account_key.borrow_mut() = Some(key.to_string());
-            *self.last_channel_name.borrow_mut() = channel.clone();
-
-            match key {
-                "signing_in" => {
-                    self.account_button.setHidden(true);
-                    self.signing_pill.setHidden(false);
-                    self.cancel_signin_btn.setHidden(false);
-                    unsafe { self.signing_spinner.startAnimation(None) };
-                    // Keep AX ID on cancel or signing pill? Put topbar.account on cancel button while signing in
-                    self.cancel_signin_btn
-                        .setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
-                }
-                "reconnect" => {
-                    self.signing_pill.setHidden(true);
-                    unsafe { self.signing_spinner.stopAnimation(None) };
-                    self.cancel_signin_btn.setHidden(true);
-                    self.account_button.setHidden(false);
-                    self.account_button.set_style(ButtonStyle::SolidPill);
-                    self.account_button.set_label_text("Reconnect");
-                    self.account_button
-                        .setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
-                    self.account_button
-                        .setToolTip(Some(ns_string!("Reconnect your Google account")));
-                    let send = self.send.clone();
-                    self.account_button
-                        .set_on_click(move || send(Message::StartSignIn));
-                }
-                "connected" => {
-                    self.signing_pill.setHidden(true);
-                    unsafe { self.signing_spinner.stopAnimation(None) };
-                    self.cancel_signin_btn.setHidden(true);
-                    self.account_button.setHidden(false);
-                    self.account_button.set_style(ButtonStyle::Avatar);
-                    let display_name = channel
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Google Account");
-                    let initial = display_name
-                        .chars()
-                        .next()
-                        .map(|c| c.to_uppercase().to_string())
-                        .unwrap_or_else(|| "G".to_string());
-                    self.account_button.set_label_text(&initial);
-                    self.account_button
-                        .set_avatar_color(channel_avatar_color(display_name));
-                    self.account_button
-                        .setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
-                    self.account_button
-                        .setAccessibilityLabel(Some(&NSString::from_str(display_name)));
-                    self.account_button
-                        .setToolTip(Some(&NSString::from_str(display_name)));
-
-                    let mtm = self.mtm;
-                    let btn_weak = Weak::from_retained(&self.account_button);
-                    let target = self.account_menu_target.clone();
-                    let ch_name = display_name.to_string();
-                    self.account_button.set_on_click(move || {
-                        let Some(btn) = btn_weak.load() else {
-                            return;
-                        };
-                        let menu = NSMenu::new(mtm);
-                        menu.setAutoenablesItems(false);
-                        if let Some(dark) =
-                            NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua })
-                        {
-                            let _: () = unsafe { msg_send![&*menu, setAppearance: Some(&*dark)] };
-                        }
-                        let name_item = unsafe {
-                            NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(mtm),
-                                &NSString::from_str(&ch_name),
-                                None,
-                                ns_string!(""),
-                            )
-                        };
-                        name_item.setEnabled(false);
-                        menu.addItem(&name_item);
-                        menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-                        let disc_item = unsafe {
-                            NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(mtm),
-                                ns_string!("Disconnect…"),
-                                Some(sel!(disconnectClicked:)),
-                                ns_string!(""),
-                            )
-                        };
-                        unsafe {
-                            disc_item.setTarget(Some(&target));
-                        }
-                        menu.addItem(&disc_item);
-
-                        let bounds = btn.bounds();
-                        let pt = NSPoint::new(0.0, bounds.size.height + 4.0);
-                        menu.popUpMenuPositioningItem_atLocation_inView(None, pt, Some(&btn));
-                    });
-                }
-                _ => {
-                    self.signing_pill.setHidden(true);
-                    unsafe { self.signing_spinner.stopAnimation(None) };
-                    self.cancel_signin_btn.setHidden(true);
-                    self.account_button.setHidden(false);
-                    self.account_button.set_style(ButtonStyle::SolidPill);
-                    self.account_button.set_label_text("Connect Google Account");
-                    self.account_button
-                        .setAccessibilityIdentifier(Some(ns_string!("topbar.account")));
-                    self.account_button
-                        .setToolTip(Some(ns_string!("Connect Google Account")));
-                    let send = self.send.clone();
-                    self.account_button
-                        .set_on_click(move || send(Message::StartSignIn));
-                }
-            }
-            self.layout(self.view.bounds().size.width);
+        let show_back = !app.catalog.is_empty();
+        let back_changed = self.back_btn.isHidden() == show_back;
+        if back_changed {
+            self.back_btn.setHidden(!show_back);
         }
+        if back_changed || cond_changed {
+            self.layout(self.view.bounds().size.width);
+        } else {
+            self.sync_cond_visibility();
+        }
+        set_search_icon_focused(&self.search_icon, self.is_search_focused());
+        self.search_box.setNeedsDisplay(true);
     }
+}
+
+fn add_opacity_fade(layer: &CALayer, from: f32, to: f32) {
+    let key = ns_string!("opacity");
+    let anim = CABasicAnimation::animationWithKeyPath(Some(key));
+    anim.setDuration(COND_FADE_SECS);
+    let curve = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+    anim.setTimingFunction(Some(&curve));
+    unsafe {
+        anim.setFromValue(Some(&NSNumber::new_f32(from)));
+        anim.setToValue(Some(&NSNumber::new_f32(to)));
+    }
+    layer.addAnimation_forKey(&anim, Some(key));
 }

@@ -2,10 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::app::{
-    CatalogErrorKind, Effect, Message, PlaylistEntry, PlaylistItemKind, PlaylistPrivacy,
-    PlaylistSummary, SearchErrorKind, UnavailableReason,
+    CatalogErrorKind, CreatePlaylistError, Effect, LoadGeneration, Message, PlaylistEntry,
+    PlaylistItemKind, PlaylistLoadError, PlaylistPrivacy, PlaylistSummary, SearchErrorKind,
+    UnavailableReason,
 };
+use crate::audio::{ObservedPlaybackState, PlayerError, PlayerEvent, PlayerGeneration};
 use crate::catalog;
+use crate::macos::runtime::player_event_message;
 use crate::model::{CatalogPage, CatalogRequest, Credit, Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::song_search;
 
@@ -22,6 +25,7 @@ const MY_MIX_JSON: &str = include_str!("../../../fixtures/mix/my_mix.json");
 
 struct FixtureStore {
     error_once_failed: bool,
+    mock_player: bool,
     sign_in_attempts: usize,
     next_playlist_seq: u64,
     next_item_seq: u64,
@@ -29,6 +33,9 @@ struct FixtureStore {
     playlists: Vec<PlaylistSummary>,
     playlist_entries: HashMap<PlaylistId, Vec<PlaylistEntry>>,
     song_catalog: HashMap<VideoId, Song>,
+    home_pending: bool,
+    home_error: Option<SearchErrorKind>,
+    playlist_load_error: Option<(PlaylistId, PlaylistLoadError)>,
 }
 
 impl FixtureStore {
@@ -93,6 +100,7 @@ impl FixtureStore {
 
         Self {
             error_once_failed: false,
+            mock_player: false,
             sign_in_attempts: 0,
             next_playlist_seq: 999,
             next_item_seq: 500,
@@ -100,6 +108,9 @@ impl FixtureStore {
             playlists,
             playlist_entries,
             song_catalog,
+            home_pending: false,
+            home_error: None,
+            playlist_load_error: None,
         }
     }
 }
@@ -107,6 +118,75 @@ impl FixtureStore {
 fn store() -> &'static Mutex<FixtureStore> {
     static STORE: OnceLock<Mutex<FixtureStore>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(FixtureStore::new()))
+}
+
+#[derive(Debug, Clone)]
+pub enum FixturePlayback {
+    Buffering,
+    Playing,
+    Paused,
+    Error(PlayerError),
+}
+
+pub fn set_mock_player(active: bool) -> bool {
+    let mut guard = store().lock().expect("selftest fixture store poisoned");
+    std::mem::replace(&mut guard.mock_player, active)
+}
+
+pub fn fixture_song() -> Song {
+    Song {
+        video_id: VideoId("FIXTURE_STRIP_01".to_string()),
+        title: "Midnight City".to_string(),
+        thumbnail_url: None,
+        artists: vec![Credit::unlinked("M83")],
+        album: Some(Credit::unlinked("Hurry Up, We're Dreaming")),
+        duration_secs: Some(243),
+    }
+}
+
+/// put the player in `state` via `player_event_message`, without starting a real download
+pub fn apply_player_state(
+    dispatch: &dyn Fn(Message),
+    current_load_gen: &dyn Fn() -> LoadGeneration,
+    song: Song,
+    state: FixturePlayback,
+    position_secs: f64,
+    duration_secs: f64,
+) -> LoadGeneration {
+    let was_mock = store()
+        .lock()
+        .expect("selftest fixture store poisoned")
+        .mock_player;
+    if !was_mock {
+        // stop any earlier real load before we start intercepting player effects
+        dispatch(Message::ClearQueue);
+        set_mock_player(true);
+    }
+    dispatch(Message::PlayNow(vec![song]));
+    let load_gen = current_load_gen();
+    let generation = PlayerGeneration(load_gen.0);
+    dispatch(player_event_message(PlayerEvent::Progress {
+        generation,
+        position_secs,
+        duration_secs,
+    }));
+    let event = match state {
+        FixturePlayback::Buffering => PlayerEvent::StateChanged {
+            generation,
+            state: ObservedPlaybackState::Buffering,
+        },
+        FixturePlayback::Playing => PlayerEvent::StateChanged {
+            generation,
+            state: ObservedPlaybackState::Playing,
+        },
+        FixturePlayback::Paused => PlayerEvent::StateChanged {
+            generation,
+            state: ObservedPlaybackState::Paused,
+        },
+        FixturePlayback::Error(error) => PlayerEvent::Error { generation, error },
+    };
+    dispatch(player_event_message(event));
+    load_gen
 }
 
 pub fn first_page_reads() -> usize {
@@ -119,6 +199,40 @@ pub fn swap_drive_duplicates() {
     entries.swap(0, 1);
     entries[0].position = 1;
     entries[1].position = 2;
+}
+
+pub fn set_home_pending(pending: bool) {
+    store().lock().expect("selftest fixture store poisoned").home_pending = pending;
+}
+
+pub fn set_home_error(error: Option<SearchErrorKind>) {
+    store().lock().expect("selftest fixture store poisoned").home_error = error;
+}
+
+pub fn set_playlist_load_error(error: Option<(PlaylistId, PlaylistLoadError)>) {
+    store().lock().expect("selftest fixture store poisoned").playlist_load_error = error;
+}
+
+pub fn add_extra_playlists() {
+    let mut guard = store().lock().expect("selftest fixture store poisoned");
+    for (idx, title) in ["Running", "Sunday", "Dinner", "Study", "Party", "Rain", "Archive"]
+        .iter()
+        .enumerate()
+    {
+        let id = PlaylistId(format!("PL_EXTRA_{idx}"));
+        if guard.playlists.iter().any(|p| p.id == id) {
+            continue;
+        }
+        guard.playlists.push(PlaylistSummary {
+            id: id.clone(),
+            title: (*title).to_string(),
+            privacy: PlaylistPrivacy::Private,
+            thumbnail_url: None,
+            item_count: Some(0),
+            writable: true,
+        });
+        guard.playlist_entries.insert(id, Vec::new());
+    }
 }
 
 fn playable_test_songs() -> Vec<Song> {
@@ -311,10 +425,21 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             None => Message::CatalogFailed { generation: *generation, kind: CatalogErrorKind::NotFound },
         }]),
 
-        Effect::FetchHome { generation } => Some(vec![Message::HomeLoaded {
-            generation: *generation,
-            feed: crate::explore::parse_explore(EXPLORE_JSON).expect("explore fixture parses"),
-        }]),
+        Effect::FetchHome { generation } => {
+            if guard.home_pending {
+                return Some(Vec::new());
+            }
+            if let Some(kind) = guard.home_error {
+                return Some(vec![Message::HomeFailed {
+                    generation: *generation,
+                    kind,
+                }]);
+            }
+            Some(vec![Message::HomeLoaded {
+                generation: *generation,
+                feed: crate::explore::parse_explore(EXPLORE_JSON).expect("explore fixture parses"),
+            }])
+        }
 
         Effect::FetchForYou { generation } => Some(vec![Message::ForYouLoaded {
             generation: *generation,
@@ -369,6 +494,16 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
             min_items,
         } => {
             if page_token.is_none() {
+                if let Some((err_pid, error)) = &guard.playlist_load_error
+                    && err_pid == playlist_id
+                {
+                    return Some(vec![Message::PlaylistEntriesFailed {
+                        account_gen: *account_gen,
+                        view_gen: *view_gen,
+                        playlist_id: playlist_id.clone(),
+                        error: error.clone(),
+                    }]);
+                }
                 guard.first_page_reads += 1;
             }
             let entries = guard
@@ -427,6 +562,12 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
         }
 
         Effect::CreatePlaylist { account_gen, title } => {
+            if title == "fail-create" {
+                return Some(vec![Message::CreatePlaylistFailed {
+                    account_gen: *account_gen,
+                    error: CreatePlaylistError::Network,
+                }]);
+            }
             let id_num = guard.next_playlist_seq;
             guard.next_playlist_seq += 1;
             let id = PlaylistId(format!("PL_CREATED_{id_num}"));
@@ -524,7 +665,18 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
 
         Effect::OpenExternalUrl(_) => Some(Vec::new()),
 
-        Effect::SetPlayerColumnVisible(_)
+        Effect::LoadVideo { .. }
+        | Effect::PlayPlayer
+        | Effect::PausePlayer
+        | Effect::StopPlayer
+        | Effect::SeekPlayer { .. }
+        | Effect::SetPlayerVolume(_)
+            if guard.mock_player =>
+        {
+            Some(Vec::new())
+        }
+
+        Effect::SetQueueOpen(_)
         | Effect::LoadVideo { .. }
         | Effect::PlayPlayer
         | Effect::PausePlayer
@@ -532,5 +684,61 @@ pub fn fixture(effect: &Effect) -> Option<Vec<Message>> {
         | Effect::SeekPlayer { .. }
         | Effect::SetPlayerVolume(_)
         | Effect::Announce(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use crate::app::{App, PlaybackStatus, PlayerNotice};
+    use super::*;
+
+    #[test]
+    fn apply_player_state_intercepts_loads_and_ignores_stale_generation() {
+        let app = RefCell::new(App::new(true));
+        let forwarded_loads = RefCell::new(0usize);
+        let dispatch = |msg: Message| {
+            let effects = app.borrow_mut().update(msg);
+            for effect in effects {
+                if fixture(&effect).is_none() && matches!(effect, Effect::LoadVideo { .. }) {
+                    *forwarded_loads.borrow_mut() += 1;
+                }
+            }
+        };
+        let load_gen = || app.borrow().player.load_gen;
+
+        let current_gen = apply_player_state(
+            &dispatch,
+            &load_gen,
+            fixture_song(),
+            FixturePlayback::Playing,
+            74.0,
+            243.0,
+        );
+        assert_eq!(*forwarded_loads.borrow(), 0);
+        assert_eq!(app.borrow().player.status, PlaybackStatus::Playing);
+        assert_eq!(app.borrow().player.position_secs, 74.0);
+        assert_eq!(app.borrow().player.duration_secs, Some(243.0));
+
+        // late event from an earlier generation must not undo the playing state
+        let stale = PlayerGeneration(current_gen.0.saturating_sub(1));
+        dispatch(player_event_message(PlayerEvent::Error {
+            generation: stale,
+            error: PlayerError::Unplayable { reason: "old".into() },
+        }));
+        assert_eq!(app.borrow().player.status, PlaybackStatus::Playing);
+        assert!(app.borrow().player.notice.is_none());
+
+        apply_player_state(
+            &dispatch,
+            &load_gen,
+            fixture_song(),
+            FixturePlayback::Error(PlayerError::Unplayable { reason: "blocked".into() }),
+            0.0,
+            243.0,
+        );
+        assert_eq!(app.borrow().player.status, PlaybackStatus::Stopped);
+        assert!(matches!(app.borrow().player.notice, Some(PlayerNotice::Unplayable { .. })));
+        set_mock_player(false);
     }
 }

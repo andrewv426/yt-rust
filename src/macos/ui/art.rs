@@ -18,10 +18,13 @@ use objc2_foundation::{
     NSURLSession,
 };
 
-use super::theme::{color_subdued, color_tile_bg, symbol_with_color};
+use super::theme::{
+    ink2, hover, symbol_with_color,
+};
 
 const MAX_CACHED_IMAGES: usize = 512;
-const ROW_ART_PX: u32 = 120;
+pub const ROW_ART_PX: u32 = 120;
+const HOME_ART_PX: u32 = 80;
 // mqdefault is 320x180 and views aspect-fill into squares, so 180 px is the largest square it covers
 const YTIMG_MQ_PX: u32 = 180;
 
@@ -48,10 +51,13 @@ thread_local! {
     static MAIN_ART_CACHE: RefCell<Option<Weak<RefCell<ArtCacheInner>>>> = const { RefCell::new(None) };
 }
 
+type ArtLoadedCb = Rc<dyn Fn(&str, &NSImage)>;
+
 pub struct ArtCacheInner {
     entries: HashMap<String, CacheEntry>,
     lru_order: VecDeque<String>,
     waiters: HashMap<String, Vec<objc2::rc::Weak<ArtView>>>,
+    on_loaded: RefCell<Option<ArtLoadedCb>>,
     pending_channel: Arc<SharedQueue>,
 }
 
@@ -66,6 +72,7 @@ impl ArtCache {
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
             waiters: HashMap::new(),
+            on_loaded: RefCell::new(None),
             pending_channel: Arc::new(SharedQueue {
                 completed: Mutex::new(Vec::new()),
                 drain_scheduled: AtomicBool::new(false),
@@ -75,6 +82,51 @@ impl ArtCache {
             *slot.borrow_mut() = Some(Rc::downgrade(&inner));
         });
         Self { inner }
+    }
+
+    pub fn set_on_loaded(&self, cb: impl Fn(&str, &NSImage) + 'static) {
+        *self.inner.borrow().on_loaded.borrow_mut() = Some(Rc::new(cb));
+    }
+
+    pub fn cached_small_image(&self, url: &str) -> Option<Retained<NSImage>> {
+        let clean = url.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        for key in [
+            artwork_url_for_px(clean, ROW_ART_PX),
+            artwork_url_for_px(clean, HOME_ART_PX),
+            clean.to_owned(),
+        ] {
+            if let Some(CacheEntry::Loaded(img)) = inner.entries.get(&key) {
+                return Some(img.clone());
+            }
+        }
+        None
+    }
+
+    pub fn ensure_loaded(&self, url: &str, target_px: u32) -> Option<Retained<NSImage>> {
+        let clean = url.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let key = artwork_url_for_px(clean, target_px);
+        let needs_fetch = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.entries.get(&key).cloned() {
+                Some(CacheEntry::Loaded(img)) => return Some(img),
+                Some(CacheEntry::Loading | CacheEntry::Failed) => false,
+                None => {
+                    inner.entries.insert(key.clone(), CacheEntry::Loading);
+                    true
+                }
+            }
+        };
+        if needs_fetch {
+            self.start_fetch(&key);
+        }
+        None
     }
 
     pub fn bind_art(&self, view: &ArtView, url: Option<&str>, fallback: ArtFallbackKind) {
@@ -290,6 +342,10 @@ impl ArtCacheInner {
                     }
                 }
             }
+            let cb = rc.borrow().on_loaded.borrow().clone();
+            if let Some(cb) = cb {
+                cb(&url, &img);
+            }
         }
     }
 }
@@ -300,6 +356,7 @@ pub struct ArtViewIvars {
     fallback: Cell<ArtFallbackKind>,
     corner_radius: Cell<f64>,
     bg_color: RefCell<Retained<NSColor>>,
+    on_image: RefCell<Option<Box<dyn Fn(Option<&NSImage>)>>>,
 }
 
 impl Default for ArtViewIvars {
@@ -309,7 +366,8 @@ impl Default for ArtViewIvars {
             image: RefCell::new(None),
             fallback: Cell::new(ArtFallbackKind::Song),
             corner_radius: Cell::new(4.0),
-            bg_color: RefCell::new(color_tile_bg()),
+            bg_color: RefCell::new(hover()),
+            on_image: RefCell::new(None),
         }
     }
 }
@@ -376,7 +434,7 @@ define_class!(
                     ArtFallbackKind::Unavailable => "exclamationmark.triangle",
                 };
                 let pt = (bounds.size.width.min(bounds.size.height) * 0.42).clamp(12.0, 44.0);
-                let fg = color_subdued();
+                let fg = ink2();
                 if let Some(sym) =
                     symbol_with_color(sym_name, pt, unsafe { NSFontWeightSemibold }, &fg)
                 {
@@ -449,6 +507,10 @@ impl ArtView {
         self.ivars().image.borrow().clone()
     }
 
+    pub fn set_on_image(&self, cb: impl Fn(Option<&NSImage>) + 'static) {
+        *self.ivars().on_image.borrow_mut() = Some(Box::new(cb));
+    }
+
     pub fn set_image(&self, img: Option<Retained<NSImage>>) {
         let changed = {
             let cur = self.ivars().image.borrow();
@@ -459,8 +521,12 @@ impl ArtView {
             }
         };
         if changed {
+            let next = img.clone();
             *self.ivars().image.borrow_mut() = img;
             self.setNeedsDisplay(true);
+            if let Some(cb) = self.ivars().on_image.borrow().as_ref() {
+                cb(next.as_deref());
+            }
         }
     }
 }

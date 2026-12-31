@@ -11,6 +11,11 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 vm=${YTRUST_VM:-flotion-test}
+appearance=${YTRUST_SELFTEST_APPEARANCE:-dark}
+case "$appearance" in
+  dark|light) ;;
+  *) echo "YTRUST_SELFTEST_APPEARANCE must be light or dark" >&2; exit 2 ;;
+esac
 TART=${TART:-tart}
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 
@@ -66,7 +71,7 @@ collect_and_clean() {
   local copy_status=0
   if [[ -n ${run_dir:-} && $run_dir == /tmp/yt-rust.* ]]; then
     if [[ $mode != backend ]]; then
-      guest pkill -f "^$run_dir/YtRust[.]app/Contents/MacOS/" >/dev/null 2>&1 || true
+      guest pkill -f "^(/private)?$run_dir/YtRust[.]app/Contents/MacOS/" >/dev/null 2>&1 || true
     fi
     if guest test -d "$run_dir/results" >/dev/null 2>&1; then
       guest tar -cf - -C "$run_dir/results" . 2>/dev/null | tar -xf - -C "$out" 2>/dev/null || copy_status=1
@@ -217,7 +222,7 @@ else
     cargo clean --package yt-rust
     cargo test --locked 2>&1 | tee results/build.log
     ./Scripts/bundle.sh "$PWD/YtRust.app" 2>&1 | tee -a results/build.log
-    launch_args=(-n -W --env YTRUST_SELFTEST="$PWD/results")
+    launch_args=(-n -W --env YTRUST_SELFTEST="$PWD/results" --env YTRUST_SELFTEST_APPEARANCE="$3")
     if [[ $2 == oauth ]]; then
       /usr/bin/python3 Scripts/probes/oauth-browser.py >results/browser.log 2>&1 &
       provider=$!
@@ -245,10 +250,10 @@ else
       if ! kill -0 "$launch" 2>/dev/null; then wait "$launch"; exit; fi
       sleep 0.2
     done
-    pkill -f "^$PWD/YtRust[.]app/Contents/MacOS/" || true
+    pkill -f "^(/private)?$PWD/YtRust[.]app/Contents/MacOS/" || true
     echo "Foreground self-test timed out." >&2
     exit 1
-  ' bash "$run_dir" "$mode" || status=$?
+  ' bash "$run_dir" "$mode" "$appearance" || status=$?
 fi
 
 collect_and_clean
