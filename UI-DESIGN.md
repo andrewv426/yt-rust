@@ -394,7 +394,7 @@ The self-test finds views by these ids, so renaming one means changing the test 
 | A-5 | Play a playlist with several pages. | Every playable song joins the queue in order. |
 | A-6 | Relaunch while connected. | Search works before the playlists finish loading. |
 | A-7 | Revoke access at Google, then reload a playlist. | The banner and the sidebar both offer Reconnect. |
-| A-8 | Disconnect. | The sidebar is signed out, and the queue keeps playing. |
+| A-8 | Disconnect. | The sidebar is signed out, the saved `google-sign-in` file is gone, and the queue keeps playing. |
 
 ## Not included
 

@@ -3,7 +3,7 @@
 # Modes:
 #   --preflight     check guest desktop session, SDK, Cargo, and rustc only
 #   --backend-only  run cargo test --locked in the guest without GUI/bundle inputs
-#   --player-smoke  run the packaged live player and guest Keychain probe
+#   --player-smoke  run the packaged live player probe
 #   --oauth-smoke   click Connect, follow the guest browser, and verify a denied callback
 #   --foreground    run the full UI self-test on the guest desktop (default)
 #   --verify-image [path]  open a copy of a release DMG’s app in the guest

@@ -12,8 +12,12 @@ use crate::app::{
     SearchGeneration,
 };
 use crate::catalog::{self, CatalogError};
-use crate::auth::{AuthError, OAuthClientConfig, Session};
+use crate::auth::{
+    AuthError, CredentialStore, FileCredentialStore, MemoryCredentialStore, OAuthClientConfig,
+    Session,
+};
 use crate::control::{self, AddError, AddFn};
+use crate::macos::runtime::oauth_config::default_google_sign_in_path;
 use crate::model::{CatalogRequest, Credit, Page, PlaylistId, PlaylistItemId, Song, VideoId};
 use crate::my_mix::MixClient;
 use crate::song_search::{SearchError, SongSearchClient};
@@ -79,7 +83,11 @@ impl WorkerPool {
     }
 
     pub fn set_oauth_config(&self, config: OAuthClientConfig) {
-        let session = Arc::new(Session::new(config));
+        let store: Arc<dyn CredentialStore> = match default_google_sign_in_path() {
+            Some(path) => Arc::new(FileCredentialStore::new(path)),
+            None => Arc::new(MemoryCredentialStore::new()),
+        };
+        let session = Arc::new(Session::with_store(config, store));
         let youtube = YoutubeClient::new(Arc::clone(&session));
         self.set_account_clients(Some(AccountClients { session, youtube }));
     }
@@ -1085,7 +1093,7 @@ pub fn map_mutation_error(err: YoutubeError) -> Option<PlaylistMutationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{MemoryCredentialStore, OAuthScope};
+    use crate::auth::OAuthScope;
     use crate::youtube::{YoutubeConfig, YoutubeClient};
     use std::sync::mpsc;
     use std::time::Duration;

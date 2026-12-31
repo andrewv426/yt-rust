@@ -134,10 +134,10 @@ for entry in "$root/resources/"*; do
   ditto "$entry" "$stage_app/Contents/Resources/$base"
 done
 
-# an ad-hoc signature changes with every build, so Keychain asks for the password again after each one
+# an ad-hoc signature changes with every build, so macOS treats each one as a new app
 identity=${YTRUST_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Apple Development: / && !seen++ { print $2 }')}
 if [[ -z $identity ]]; then
-  echo "No Apple Development certificate found. Signing ad hoc, so Keychain will ask for access after each rebuild." >&2
+  echo "No Apple Development certificate found. Signing ad hoc." >&2
   identity=-
 fi
 codesign --force --sign "$identity" --timestamp=none "$stage_app"
