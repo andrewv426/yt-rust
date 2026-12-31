@@ -1,12 +1,11 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::auth::{AuthError, OAuthClientConfig, OAuthScope};
+use crate::auth::{write_private_file, AuthError, OAuthClientConfig, OAuthScope};
 
 pub const APPLICATION_SUPPORT_SUBDIR: &str = "yt-rust";
 pub const GOOGLE_CLIENT_FILENAME: &str = "google-client.json";
+const GOOGLE_SIGN_IN_FILENAME: &str = "google-sign-in";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigLoadError {
@@ -63,6 +62,10 @@ pub fn default_google_client_dir() -> Option<PathBuf> {
 
 pub fn default_google_client_path() -> Option<PathBuf> {
     default_google_client_dir().map(|dir| dir.join(GOOGLE_CLIENT_FILENAME))
+}
+
+pub fn default_google_sign_in_path() -> Option<PathBuf> {
+    default_google_client_dir().map(|dir| dir.join(GOOGLE_SIGN_IN_FILENAME))
 }
 
 pub fn load_oauth_config(
@@ -170,39 +173,10 @@ fn install_google_client_file_to(
     }
     config.validate()?;
 
-    let parent = dest.parent().ok_or_else(|| {
-        AuthError::InvalidConfig(format!("invalid destination path {}", dest.display()))
-    })?;
-    fs::create_dir_all(parent).map_err(|err| {
-        AuthError::InvalidConfig(format!(
-            "failed to create {}: {err}",
-            parent.display()
-        ))
-    })?;
-
     if source != dest {
-        let tmp_name = format!(
-            ".{}.{}.tmp",
-            GOOGLE_CLIENT_FILENAME,
-            std::process::id()
-        );
-        let tmp_path = parent.join(tmp_name);
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(raw.as_bytes())?;
-            file.sync_all()?;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&tmp_path, perms)?;
-            fs::rename(&tmp_path, dest)?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(AuthError::InvalidConfig(format!(
-                "failed to save {}: {err}",
-                dest.display()
-            )));
-        }
+        write_private_file(dest, raw.as_bytes()).map_err(|err| {
+            AuthError::InvalidConfig(format!("failed to save {}: {err}", dest.display()))
+        })?;
     }
 
     Ok((dest.to_path_buf(), config))
@@ -211,6 +185,7 @@ fn install_google_client_file_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {

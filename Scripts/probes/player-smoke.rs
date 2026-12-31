@@ -11,7 +11,6 @@ use yt_rust::{
         PlayerCommand, PlayerError, PlayerEvent, PlayerGeneration, engine::AudioPlayer,
         resolver::{AudioAuth, StreamResolver},
     },
-    auth::{CredentialStore, KeychainStore},
     model::VideoId,
 };
 
@@ -37,23 +36,6 @@ struct Tally {
 }
 
 fn run_checks(tally: &mut Tally) -> Result<(), Box<dyn Error>> {
-    let store = KeychainStore::new(
-        "app.ytrust.YtRust.integration-probe",
-        std::process::id().to_string(),
-    );
-    if store.load_refresh_token()?.is_some() {
-        return Err("Probe Keychain item already exists".into());
-    }
-    store.save_refresh_token("synthetic-marker")?;
-    let read_result = store.load_refresh_token();
-    store.delete_refresh_token()?;
-    if read_result?.as_deref() != Some("synthetic-marker") || store.load_refresh_token()?.is_some()
-    {
-        return Err("Keychain round-trip failed".into());
-    }
-    tally.pass += 1;
-    println!("pass Keychain save, read, delete");
-
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     let http = reqwest::Client::new();

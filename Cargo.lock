@@ -2466,7 +2466,6 @@ dependencies = [
  "reqwest",
  "rodio",
  "rusty-opus",
- "security-framework",
  "serde",
  "serde_json",
  "sha2",
