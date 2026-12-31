@@ -21,6 +21,9 @@ use objc2_foundation::{
 use super::theme::{color_subdued, color_tile_bg, symbol_with_color};
 
 const MAX_CACHED_IMAGES: usize = 512;
+const ROW_ART_PX: u32 = 120;
+// mqdefault is 320x180 and views aspect-fill into squares, so 180 px is the largest square it covers
+const YTIMG_MQ_PX: u32 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtFallbackKind {
@@ -75,7 +78,7 @@ impl ArtCache {
     }
 
     pub fn bind_art(&self, view: &ArtView, url: Option<&str>, fallback: ArtFallbackKind) {
-        self.bind_art_sized(view, url, 240, fallback);
+        self.bind_art_sized(view, url, ROW_ART_PX, fallback);
     }
 
     pub fn bind_art_sized(
@@ -475,8 +478,22 @@ pub fn aspect_fill_rect(bounds: NSRect, image_size: NSSize) -> NSRect {
     )
 }
 
-/// Request a Retina-appropriate size for Google-hosted YouTube Music artwork (`=wN-hN-...` or `=sN-...`).
+/// Pick a size-appropriate artwork URL for Google-hosted (`=wN-hN-...` or `=sN-...`) and i.ytimg.com thumbnails.
 pub fn artwork_url_for_px(url: &str, target_px: u32) -> String {
+    // signed ?sqp= URLs are bound to their exact filename, so only rewrite plain /vi/<id>/<file>.jpg URLs
+    if target_px <= YTIMG_MQ_PX {
+        if let Some(rest) = url.strip_prefix("https://i.ytimg.com/vi/") {
+            if let Some((id, file)) = rest.split_once('/') {
+                if !rest.contains('?')
+                    && !id.is_empty()
+                    && !file.contains('/')
+                    && file.strip_suffix(".jpg").is_some_and(|stem| !stem.is_empty())
+                {
+                    return format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+                }
+            }
+        }
+    }
     if !url.contains("googleusercontent.com") {
         return url.to_owned();
     }
@@ -532,5 +549,41 @@ mod tests {
         );
         let yt = "https://i.ytimg.com/vi/x/mqdefault.jpg";
         assert_eq!(artwork_url_for_px(yt, 544), yt);
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/maxresdefault.jpg", 120),
+            "https://i.ytimg.com/vi/x/mqdefault.jpg"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/maxresdefault.jpg", 180),
+            "https://i.ytimg.com/vi/x/mqdefault.jpg"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/maxresdefault.jpg", 181),
+            "https://i.ytimg.com/vi/x/maxresdefault.jpg"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/maxresdefault.jpg", 544),
+            "https://i.ytimg.com/vi/x/maxresdefault.jpg"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/maxresdefault.jpg", 1088),
+            "https://i.ytimg.com/vi/x/maxresdefault.jpg"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=abc", 120),
+            "https://i.ytimg.com/vi/x/hqdefault.jpg?sqp=abc"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/pl_c/PL123/studio_square_thumbnail.jpg", 120),
+            "https://i.ytimg.com/pl_c/PL123/studio_square_thumbnail.jpg"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi_webp/x/maxresdefault.webp", 120),
+            "https://i.ytimg.com/vi_webp/x/maxresdefault.webp"
+        );
+        assert_eq!(
+            artwork_url_for_px("https://i.ytimg.com/vi/x/sub/cover.jpg", 120),
+            "https://i.ytimg.com/vi/x/sub/cover.jpg"
+        );
     }
 }
